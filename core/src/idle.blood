@@ -6,9 +6,9 @@
 /// `sp_skip` proves that by interpreting one lap and undoing it, then remembers what the lap depended on.
 namespace gekko
 
-const SP_LONGEST: u32 = 1500 // instructions in a lap
-const SP_SHORTEST: u32 = 2000 // cycles left in a slice that are worth a look
-const SP_LOOPS: u64 = 1024
+const SP_LONGEST: u32 = 400 // instructions in a lap
+const SP_SHORTEST: u32 = 4000 // cycles left in a slice that are worth a look
+const SP_LOOPS: u64 = 4096
 const SP_UNBROKEN: u32 = 90 // instructions without a jump; from 100 on the JIT would split the block
 
 /// What starting at `pc` with stack pointer `sp` led to: a lap of `length` cycles that depends on `cells`,
@@ -41,7 +41,7 @@ fn sp_visit(mut l: SpLoop, mut log: Vec<u64>, c: Cpu, pc: u32, sp: u32, left: u3
         l.sp = sp
         l.length = 0
         l.fails = 0
-        l.rest = 0
+        l.rest = 4
         return
     }
     if l.length == 0 || !sp_same(l.cells) {
@@ -51,7 +51,7 @@ fn sp_visit(mut l: SpLoop, mut log: Vec<u64>, c: Cpu, pc: u32, sp: u32, left: u3
         }
         l.length = sp_lap(mut log, c)
         if l.length == 0 {
-            l.fails = std.num.min(l.fails + 1, 8)
+            l.fails = std.num.min(l.fails + 2, 14)
             l.rest = 1 << l.fails
             return
         }
