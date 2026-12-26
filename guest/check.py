@@ -266,7 +266,7 @@ for n in 'acube', 'lesson06', 'texturetest', 'triangle', 'gxSprites':
 t = run('--lockstep', 100000, dol('bench.dol'))
 report('translator against interpreter', 'ok' in t.lower() and 'mismatch' not in t.lower(), t.strip().splitlines()[-1][:120])
 t = run('--fuzz', 1000, 7, dol('bench.dol'))
-report('random instructions', 'mismatch' not in t.lower(), t.strip().splitlines()[-1][:120])
+report('random instructions', 'fuzz ok' in t, t.strip().splitlines()[-1][:120])
 t = run('--mmu', '--fuzz', 10000, 5, dol('bench.dol'))
 report('random instructions in pages', 'fuzz ok' in t, t.strip().splitlines()[-1][:120])
 sys.exit(failed)

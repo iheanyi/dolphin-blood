@@ -59,28 +59,98 @@ fn color_size(f: u32) -> u32 {
     }
 }
 
-/// Bytes one vertex takes in the command stream.
-@overflow(wrap)
+// What the vertices of a format look like, worked out when the registers that say so change. One plan per
+// format: the registers, the size of a vertex, the number of attributes, then the attributes.
+const SP_PLANS: u64 = O_HW + 0x1A000
+const SP_PLAN: u64 = 512
+const SP_KEY: u64 = 0 // u32 x 5
+const SP_SIZE: u64 = 20
+const SP_COUNT: u64 = 24
+const SP_ATTRS: u64 = 32
+/// An attribute: `n` elements in `format` at `at` in the vertex go to `to`, or if `kind` isn't 1, those `skip`
+/// bytes into the entry of array `array` that the index there selects.
+@derive(Copy) struct SpAttr { at: u32, kind: u32, array: u32, format: u32, n: u32, scale: f32, to: u32, skip: u32 }
+const SP_COLOR: u32 = 8 // added to the format of a colour
+
+@inline(always) @overflow(wrap) fn sp_plan(c: Cpu, vat: u32) -> u64 { c.st + SP_PLANS + vat.to_u64() * SP_PLAN }
+
+/// Bytes one vertex takes in the command stream. Brings the plan of the format up to date.
 pub fn vertex_size(c: Cpu, vat: u32) -> u32 needs { std.Unsafe } {
+    let p = sp_plan(c, vat)
+    // The flag tells a plan from memory that was never written.
+    let key = [cp(c, 0x50) | 0x8000_0000, cp(c, 0x60), cp(c, 0x70 + vat), cp(c, 0x80 + vat), cp(c, 0x90 + vat)]
+    let same = true
+    for k in 0..5u64 { same = same && ld32(p + SP_KEY + k * 4) == key[k] }
+    if !same {
+        for k in 0..5u64 { st32(p + SP_KEY + k * 4, key[k]) }
+        sp_make(c, p, vat)
+    }
+    ld32(p + SP_SIZE)
+}
+
+/// Forgets the plans, after loading a state.
+fn sp_stale(c: Cpu) needs { std.Unsafe } { for v in 0..8u32 { st32(sp_plan(c, v), 0) } }
+
+/// Adds an attribute to the plan and moves past it in the vertex.
+@overflow(wrap)
+fn sp_add(p: u64, a: SpAttr, bytes: u32) needs { std.Unsafe } {
+    let k = ld32(p + SP_COUNT)
+    std.ffi.MutPtr.from_raw<SpAttr>(p + SP_ATTRS + k.to_u64() * 32).write(SpAttr { at: ld32(p + SP_SIZE), ..a })
+    st32(p + SP_COUNT, k + 1)
+    st32(p + SP_SIZE, ld32(p + SP_SIZE) + (if a.kind == 1 { bytes } else { a.kind - 1 }))
+}
+
+@overflow(wrap)
+fn sp_make(c: Cpu, p: u64, vat: u32) needs { std.Unsafe } {
     let lo = cp(c, 0x50)
     let hi = cp(c, 0x60)
     let a = cp(c, 0x70 + vat)
-    let n = (lo & 0x1FF).popcount()
+    st32(p + SP_SIZE, (lo & 0x1FF).popcount())
+    st32(p + SP_COUNT, 0)
     let pos = lo >> 9 & 3
-    n += if pos == 1 { ((a & 1) + 2) * comp_size(a >> 1 & 7) } else if pos != 0 { pos - 1 } else { 0 }
+    if pos != 0 {
+        let f = a >> 1 & 7
+        let n = (a & 1) + 2
+        let scale = if f < 4 { inv_pow2(a >> 4 & 31) } else { 1.0f32 }
+        sp_add(p, SpAttr { at: 0, kind: pos, array: 0, format: f, n, scale, to: I_POS.to_u32(), skip: 0 }, n * comp_size(f))
+    }
     let nrm = lo >> 11 & 3
-    let ntb = (a >> 9 & 1) != 0
-    n += if nrm == 1 { (if ntb { 9 } else { 3 }) * comp_size(a >> 10 & 7) } else if nrm != 0 { (nrm - 1) * (if ntb && (a >> 31) != 0 { 3 } else { 1 }) } else { 0 }
+    if nrm != 0 {
+        let f = a >> 10 & 7
+        let scale = match f {
+            0 => 0.0078125f32,
+            1 => 0.015625f32,
+            2 => 0.000030517578125f32,
+            3 => 0.00006103515625f32,
+            _ => 1.0f32,
+        }
+        let ntb = (a >> 9 & 1) != 0
+        // Normal, tangent and binormal can have an index each.
+        let each = ntb && nrm != 1 && (a >> 31) != 0
+        let n: u32 = if ntb && !each { 9 } else { 3 }
+        for v in 0..(if each { 3u32 } else { 1 }) {
+            sp_add(p, SpAttr { at: 0, kind: nrm, array: 1, format: f, n, scale, to: I_NRM.to_u32() + v * 12, skip: v * 3 * comp_size(f) }, n * comp_size(f))
+        }
+    }
     for k in 0..2u32 {
         let t = lo >> (13 + k * 2) & 3
-        n += if t == 1 { color_size(a >> (14 + k * 4) & 7) } else if t != 0 { t - 1 } else { 0 }
+        if t != 0 {
+            let f = a >> (14 + k * 4) & 7
+            // A lone second colour takes the first one's place.
+            let to = I_COL.to_u32() + (if k == 1 && (lo >> 13 & 3) != 0 { 4 } else { 0 })
+            sp_add(p, SpAttr { at: 0, kind: t, array: 2 + k, format: SP_COLOR + f, n: 1, scale: 1.0, to, skip: 0 }, color_size(f))
+        }
     }
     for k in 0..8u32 {
         let t = hi >> (k * 2) & 3
-        let f = tex_fmt(c, vat, k)
-        n += if t == 1 { ((f & 1) + 1) * comp_size(f >> 1 & 7) } else if t != 0 { t - 1 } else { 0 }
+        if t != 0 {
+            let tf = tex_fmt(c, vat, k)
+            let f = tf >> 1 & 7
+            let n = (tf & 1) + 1
+            let scale = if f < 4 { inv_pow2(tf >> 4) } else { 1.0f32 }
+            sp_add(p, SpAttr { at: 0, kind: t, array: 4 + k, format: f, n, scale, to: I_TEX.to_u32() + k * 8, skip: 0 }, n * comp_size(f))
+        }
     }
-    n
 }
 
 @inline(always)
@@ -122,26 +192,9 @@ fn color(p: u64, f: u32) -> u32 needs { std.Unsafe } {
 }
 @inline(always) pub fn six(v: u32) -> u32 { v << 2 | v >> 4 }
 
-/// Address of an attribute: in the stream, or in the array its index selects. Advances `q`.
-@inline(always) @overflow(wrap)
-fn fetch(c: Cpu, mut q: u64, kind: u32, arr: u32, size: u32) -> u64 needs { std.Unsafe } {
-    if kind == 1 {
-        let p = q
-        q += size.to_u64()
-        return p
-    }
-    let ix = if kind == 2 { ld8(q).to_u32() } else { be16(q) }
-    q += (kind - 1).to_u64()
-    phys(c, cp(c, 0xA0 + arr) + ix * (cp(c, 0xB0 + arr) & 0xFF))
-}
-
-/// Reads one vertex at `p` into the input block. False when its position index marks it as skipped.
+/// Sets what vertices don't bring along, for all vertices of a draw.
 @overflow(wrap)
-fn load_vertex(c: Cpu, p: u64, vat: u32) -> bool needs { std.Unsafe } {
-    let q = p
-    let lo = cp(c, 0x50)
-    let hi = cp(c, 0x60)
-    let a = cp(c, 0x70 + vat)
+fn sp_defaults(c: Cpu) needs { std.Unsafe } {
     let ia = xf(c, 0x1018)
     let ib = xf(c, 0x1019)
     put(c, I_PMTX, ia & 63)
@@ -149,11 +202,35 @@ fn load_vertex(c: Cpu, p: u64, vat: u32) -> bool needs { std.Unsafe } {
         put(c, I_TMTX + k.to_u64() * 4, ia >> (6 + k * 6) & 63)
         put(c, I_TMTX + 16 + k.to_u64() * 4, ib >> (k * 6) & 63)
     }
-    if (lo & 1) != 0 {
-        put(c, I_PMTX, ld8(q).to_u32() & 63)
-        q += 1
-    }
-    if (lo & 0x1FE) != 0 {
+    put(c, I_POS + 8, 0)
+    // Normals repeat the last vertex that had them.
+    for k in 0..9u64 { put(c, I_NRM + k * 4, get(c, G_NCACHE + k * 4)) }
+    put(c, I_COL, 0xFFFF_FFFF)
+    put(c, I_COL + 4, 0xFFFF_FFFF)
+    for k in 0..8u64 { put64(c, I_TEX + k * 8, 0) }
+}
+
+/// Reads the elements of `a` at `p`, whose format is `f`, to `o`.
+@inline(always) @overflow(wrap)
+fn sp_elements(o: u64, p: u64, a: SpAttr, f: u32) needs { std.Unsafe } {
+    let size = comp_size(f).to_u64()
+    stf(o, comp(p, f) * a.scale)
+    if a.n == 1 { return }
+    stf(o + 4, comp(p + size, f) * a.scale)
+    if a.n == 2 { return }
+    for k in 2..a.n.to_u64() { stf(o + k * 4, comp(p + k * size, f) * a.scale) }
+}
+
+/// Reads one vertex at `p` into the input block. False when its position index marks it as skipped.
+@overflow(wrap)
+fn load_vertex(c: Cpu, p: u64, plan: u64) -> bool needs { std.Unsafe } {
+    let lo = cp(c, 0x50)
+    if (lo & 0x1FF) != 0 {
+        let q = p
+        if (lo & 1) != 0 {
+            put(c, I_PMTX, ld8(q).to_u32() & 63)
+            q += 1
+        }
         for k in 0..8u32 {
             if (lo >> (k + 1) & 1) != 0 {
                 put(c, I_TMTX + k.to_u64() * 4, ld8(q).to_u32() & 63)
@@ -161,70 +238,26 @@ fn load_vertex(c: Cpu, p: u64, vat: u32) -> bool needs { std.Unsafe } {
             }
         }
     }
-    // Position.
     let keep = true
-    let kind = lo >> 9 & 3
-    put(c, I_POS + 8, 0)
-    if kind != 0 {
-        let f = a >> 1 & 7
-        let n = (a & 1) + 2
-        let sz = comp_size(f)
-        if kind == 2 { keep = ld8(q) != 0xFF }
-        if kind == 3 { keep = ld16(q) != 0xFFFF }
-        let s = fetch(c, mut q, kind, 0, n * sz)
-        let scale = if f < 4 { inv_pow2(a >> 4 & 31) } else { 1.0f32 }
-        for k in 0..n { stf(c.st + I_POS + k.to_u64() * 4, comp(s + (k * sz).to_u64(), f) * scale) }
-    }
-    // Normal, tangent and binormal. Missing ones repeat the last vertex that had them.
-    let nk = lo >> 11 & 3
-    for k in 0..9u64 { put(c, I_NRM + k * 4, get(c, G_NCACHE + k * 4)) }
-    if nk != 0 {
-        let f = a >> 10 & 7
-        let sz = comp_size(f)
-        let ntb = (a >> 9 & 1) != 0
-        let scale = match f {
-            0 => 0.0078125f32,
-            1 => 0.015625f32,
-            2 => 0.000030517578125f32,
-            3 => 0.00006103515625f32,
-            _ => 1.0f32,
+    let at = plan + SP_ATTRS
+    let end = at + ld32(plan + SP_COUNT).to_u64() * 32
+    while at < end {
+        let a = std.ffi.Ptr.from_raw<SpAttr>(at).read()
+        at += 32
+        let s = p + a.at.to_u64()
+        if a.kind != 1 {
+            let ix = if a.kind == 2 { ld8(s).to_u32() } else { be16(s) }
+            if a.array == 0 { keep = ix != (if a.kind == 2 { 0xFFu32 } else { 0xFFFF }) }
+            s = phys(c, cp(c, 0xA0 + a.array) + ix * (cp(c, 0xB0 + a.array) & 0xFF)) + a.skip.to_u64()
         }
-        let n: u32 = if ntb { 9 } else { 3 }
-        if ntb && nk != 1 && (a >> 31) != 0 {
-            for v in 0..3u32 {
-                let s = fetch(c, mut q, nk, 1, 0)
-                for k in v * 3..v * 3 + 3 { stf(c.st + I_NRM + k.to_u64() * 4, comp(s + (k * sz).to_u64(), f) * scale) }
-            }
-        } else {
-            let s = fetch(c, mut q, nk, 1, n * sz)
-            for k in 0..n { stf(c.st + I_NRM + k.to_u64() * 4, comp(s + (k * sz).to_u64(), f) * scale) }
-        }
-    }
-    // Colours. A lone second colour takes the first one's place.
-    put(c, I_COL, 0xFFFF_FFFF)
-    put(c, I_COL + 4, 0xFFFF_FFFF)
-    for k in 0..2u32 {
-        let t = lo >> (13 + k * 2) & 3
-        if t != 0 {
-            let f = a >> (14 + k * 4) & 7
-            let v = color(fetch(c, mut q, t, 2 + k, color_size(f)), f)
-            put(c, I_COL + (if k == 1 && (lo >> 13 & 3) != 0 { 4 } else { 0 }), v)
-        }
-    }
-    // Texture coordinates.
-    for k in 0..8u32 {
-        let o = c.st + I_TEX + k.to_u64() * 8
-        st64(o, 0)
-        let t = hi >> (k * 2) & 3
-        if t != 0 {
-            let tf = tex_fmt(c, vat, k)
-            let f = tf >> 1 & 7
-            let sz = comp_size(f)
-            let n = (tf & 1) + 1
-            let s = fetch(c, mut q, t, 4 + k, n * sz)
-            let scale = if f < 4 { inv_pow2(tf >> 4) } else { 1.0f32 }
-            stf(o, comp(s, f) * scale)
-            if n == 2 { stf(o + 4, comp(s + sz.to_u64(), f) * scale) }
+        let o = c.st + a.to.to_u64()
+        match a.format {
+            0 => sp_elements(o, s, a, 0),
+            1 => sp_elements(o, s, a, 1),
+            2 => sp_elements(o, s, a, 2),
+            3 => sp_elements(o, s, a, 3),
+            4 | 5 | 6 | 7 => sp_elements(o, s, a, 4),
+            f => st32(o, color(s, f - SP_COLOR)),
         }
     }
     keep
@@ -251,10 +284,34 @@ fn load_vertex(c: Cpu, p: u64, vat: u32) -> bool needs { std.Unsafe } {
 /// Row `m` times (x, y, 1, 1).
 @inline(always) fn row2(m: u64, v: V3) -> f32 needs { std.Unsafe } { fma(ldf(m), v.x, ldf(m + 4) * v.y) + ldf(m + 8) + ldf(m + 12) }
 @inline(always) fn row3(m: u64, v: V3) -> f32 needs { std.Unsafe } { fma(ldf(m + 8), v.z, fma(ldf(m), v.x, ldf(m + 4) * v.y)) }
+@inline(always) fn turn(m: u64, v: V3) -> V3 needs { std.Unsafe } { V3 { x: row3(m, v), y: row3(m + 12, v), z: row3(m + 24, v) } }
 @inline(always) fn nan1(v: f32) -> f32 { if v == v { v } else { 1.0 } }
 
+// What a draw needs of each transformed vertex.
+const SP_NORMAL: u32 = 1
+const SP_TANGENTS: u32 = 2
+const SP_COLOR0: u32 = 4
+const SP_COLOR1: u32 = 8
 @overflow(wrap)
-fn transform(c: Cpu, o: u64) needs { std.Unsafe } {
+fn sp_needs(c: Cpu) -> u32 needs { std.Unsafe } {
+    let colors = bp(c, 0) >> 4 & 7
+    let need = if colors > 1 { SP_COLOR0 | SP_COLOR1 } else if colors == 1 { SP_COLOR0 } else { 0 }
+    for k in 0..std.num.min(xf(c, 0x103F) & 15, 8) {
+        match xf(c, 0x1040 + k) >> 4 & 7 {
+            1 => { need |= SP_TANGENTS }
+            2 => { need |= SP_COLOR0 }
+            3 => { need |= SP_COLOR1 }
+            _ => (),
+        }
+    }
+    for ch in 0..2u32 {
+        if (need & SP_COLOR0 << ch) != 0 && ((xf(c, 0x100E + ch) | xf(c, 0x1010 + ch)) & 2) != 0 { need |= SP_NORMAL }
+    }
+    need
+}
+
+@overflow(wrap)
+fn transform(c: Cpu, o: u64, need: u32) needs { std.Unsafe } {
     let xfm = c.st + G_XF
     let pos = ld3(c.st + I_POS)
     let pm = get(c, I_PMTX)
@@ -279,12 +336,13 @@ fn transform(c: Cpu, o: u64) needs { std.Unsafe } {
         stf(o + V_PJ + 12, 1.0)
     }
     let nm = xfm + (0x400 + (pm & 31) * 3).to_u64() * 4
-    for k in 0..3u64 {
-        let n = ld3(c.st + I_NRM + k * 12)
-        let t = V3 { x: row3(nm, n), y: row3(nm + 12, n), z: row3(nm + 24, n) }
-        st3(o + V_N + k * 12, if k == 0 { unit(t) } else { t })
+    if (need & SP_NORMAL) != 0 { st3(o + V_N, unit(turn(nm, ld3(c.st + I_NRM)))) }
+    if (need & SP_TANGENTS) != 0 {
+        st3(o + V_N + 12, turn(nm, ld3(c.st + I_NRM + 12)))
+        st3(o + V_N + 24, turn(nm, ld3(c.st + I_NRM + 24)))
     }
-    for ch in 0..2u32 { light_channel(c, o, ch) }
+    if (need & SP_COLOR0) != 0 { light_channel(c, o, 0) }
+    if (need & SP_COLOR1) != 0 { light_channel(c, o, 1) }
     texgen(c, o)
 }
 
@@ -339,6 +397,9 @@ fn light_channel(c: Cpu, o: u64, ch: u32) needs { std.Unsafe } {
     let r = mat >> 24
     let g = mat >> 16 & 255
     let b = mat >> 8 & 255
+    // Colour and alpha are often lit in the same way: (attenuation, angle) of each light, and which are known.
+    let known: u32 = 0
+    let had = [(0.0f32, 0.0f32); 8]
     if (cc & 2) != 0 {
         let amb = if (cc >> 6 & 1) != 0 { src } else { amb_reg }
         let s = V3 { x: (amb >> 24).to_f32(), y: (amb >> 16 & 255).to_f32(), z: (amb >> 8 & 255).to_f32() }
@@ -350,6 +411,7 @@ fn light_channel(c: Cpu, o: u64, ch: u32) needs { std.Unsafe } {
                 let d = V3 { x: p.x - mv.x, y: p.y - mv.y, z: p.z - mv.z }
                 let k = attenuation(l, mut d, n, cc)
                 let diff = dot(d, n)
+                had[i.to_u64()] = (k, diff)
                 match cc >> 7 & 3 {
                     1 => { k = k * diff }
                     2 => { k = k * max0(diff) }
@@ -359,6 +421,7 @@ fn light_channel(c: Cpu, o: u64, ch: u32) needs { std.Unsafe } {
                 s = V3 { x: fma((col >> 24).to_f32(), k, s.x), y: fma((col >> 16 & 255).to_f32(), k, s.y), z: fma((col >> 8 & 255).to_f32(), k, s.z) }
             }
         }
+        if ((cc ^ ac) & 0x780) == 0 { known = mask }
         r = lit(r, s.x)
         g = lit(g, s.y)
         b = lit(b, s.z)
@@ -370,10 +433,13 @@ fn light_channel(c: Cpu, o: u64, ch: u32) needs { std.Unsafe } {
         for i in 0..8u32 {
             if (mask >> i & 1) != 0 {
                 let l = c.st + G_XF + (0x600 + i * 16).to_u64() * 4
-                let p = ld3(l + 40)
-                let d = V3 { x: p.x - mv.x, y: p.y - mv.y, z: p.z - mv.z }
-                let k = attenuation(l, mut d, n, ac)
-                let diff = dot(d, n)
+                let (k, diff) = had[i.to_u64()]
+                if (known >> i & 1) == 0 {
+                    let p = ld3(l + 40)
+                    let d = V3 { x: p.x - mv.x, y: p.y - mv.y, z: p.z - mv.z }
+                    k = attenuation(l, mut d, n, ac)
+                    diff = dot(d, n)
+                }
                 let col = (ld32(l + 12) & 255).to_f32()
                 s = match ac >> 7 & 3 {
                     1 => fma(col * k, diff, s),
@@ -463,15 +529,18 @@ pub fn draw(c: Cpu, prim: u32, vat: u32, p: u64, n: u32, size: u32) needs { std.
     put(c, G_DRAWS, get(c, G_DRAWS) + 1)
     let nk = cp(c, 0x50) >> 11 & 3
     let m: u32 = 0 // vertices that weren't skipped
+    let plan = sp_plan(c, vat)
+    let need = sp_needs(c)
+    sp_defaults(c)
     for i in 0..n {
-        if !load_vertex(c, p + (i * size).to_u64(), vat) {
+        if !load_vertex(c, p + (i * size).to_u64(), plan) {
             if i + 1 == n && nk != 0 { save_normals(c, vat) }
             continue
         }
         if i + 1 == n && nk != 0 { save_normals(c, vat) }
         // A list cycles through three slots and a fan keeps its first; the rest need the last four.
         let slot = if prim == 2 { m % 3 } else if prim == 4 && m != 0 { 1 + (m & 1) } else { m & 3 }
-        transform(c, vtx(c, slot))
+        transform(c, vtx(c, slot), need)
         match prim {
             0 | 1 => {
                 if (m & 3) == 3 {
@@ -571,15 +640,12 @@ fn lerp8(a: u8, b: u8, t: f32) -> u8 {
 
 @overflow(wrap)
 fn mix(d: u64, t: f32, a: u64, b: u64) needs { std.Unsafe } {
-    for k in 0..45u64 {
-        // Clip-space position uses the plain formula; colours are bytes.
-        if k >= 3 && k < 7 {
-            let p = ldf(a + k * 4)
-            stf(d + k * 4, fma(ldf(b + k * 4) - p, t, p))
-        } else if k < 19 || k >= 21 {
-            stf(d + k * 4, lerp(ldf(a + k * 4), ldf(b + k * 4), t))
-        }
+    // Nobody looks at the view position and the normals after this. Clip-space position uses the plain formula.
+    for k in V_PJ / 4..V_PJ / 4 + 4 {
+        let p = ldf(a + k * 4)
+        stf(d + k * 4, fma(ldf(b + k * 4) - p, t, p))
     }
+    for k in V_TX / 4..V_TX / 4 + 24 { stf(d + k * 4, lerp(ldf(a + k * 4), ldf(b + k * 4), t)) }
     for k in 0..8u64 { st8(d + V_COL + k, lerp8(ld8(a + V_COL + k), ld8(b + V_COL + k), t)) }
 }
 
