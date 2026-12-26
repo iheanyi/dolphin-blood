@@ -2308,6 +2308,8 @@ fn mend(mut j: Jit) needs { std.Unsafe, Host } {
 @overflow(wrap)
 fn link(mut j: Jit, n: u32) needs { std.Unsafe, Host } {
     let l = j.links[(n - 1).to_u64()]
+    // The end of a time slice comes this way too, mostly from exits that are linked already.
+    if ld32(l.site) != a64.aim(a64.B, l.site, l.site + 4) { return }
     // An interrupt may have come in between, or the target can't be reached: `enter` sees to that.
     if (l.pc & 0xFFFF_FFFC) != get(j.c, O_PC) || (l.pc & 2) != real_mode(j.c) || !mmu_translate(j.c, l.pc & 0xFFFF_FFFC, MMU_PEEK_CODE).ok { return }
     let k = block_key(l.pc, l.key)
