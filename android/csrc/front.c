@@ -93,12 +93,13 @@ void front_present(uint64_t pixels, uint32_t w, uint32_t h, uint32_t stride) {
   pthread_mutex_unlock(&lock);
 }
 
-// The window for the hardware renderer, or 0. It stays until `front_window_done`.
+// The window for the hardware renderer, or 0. It stays until `front_window_done`, without holding up the controls.
+static pthread_mutex_t drawing = PTHREAD_MUTEX_INITIALIZER;
 uint64_t front_window(void) {
-  pthread_mutex_lock(&lock);
+  pthread_mutex_lock(&drawing);
   return (uint64_t)window;
 }
-void front_window_done(void) { pthread_mutex_unlock(&lock); }
+void front_window_done(void) { pthread_mutex_unlock(&drawing); }
 
 struct source { AAudioStream *s; uint32_t rate; };
 static struct source sources[2];
@@ -189,11 +190,13 @@ static void j_stop(JNIEnv *e, jobject self) {
   running = 0;
 }
 static void j_surface(JNIEnv *e, jobject self, jobject s) {
+  pthread_mutex_lock(&drawing);
   pthread_mutex_lock(&lock);
   if (window) ANativeWindow_release(window);
   window = s ? ANativeWindow_fromSurface(e, s) : 0;
   win_w = win_h = 0;
   pthread_mutex_unlock(&lock);
+  pthread_mutex_unlock(&drawing);
 }
 static void j_pad(JNIEnv *e, jobject self, jint port, jboolean there, jint hi, jint lo) {
   pthread_mutex_lock(&lock);
