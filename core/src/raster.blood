@@ -354,7 +354,10 @@ fn slope(o: u64, f0: f32, f1: f32, f2: f32, e: Edges) needs { std.Unsafe } {
 
 @overflow(wrap)
 fn z_slope(c: Cpu, a: u64, b: u64, d: u64, ox: i32, oy: i32) needs { std.Unsafe } {
-    if (bp(c, 0) >> 19 & 1) != 0 { return }
+    if (bp(c, 0) >> 19 & 1) == 0 { sp_slope(c, a, b, d, ox, oy) }
+}
+@overflow(wrap)
+fn sp_slope(c: Cpu, a: u64, b: u64, d: u64, ox: i32, oy: i32) needs { std.Unsafe } {
     let x0 = (snap(ldf(a + V_SC), ox) + 15) >> 4
     let y0 = (snap(ldf(a + V_SC + 4), oy) + 15) >> 4
     let o = c.st + R_Z
@@ -364,12 +367,6 @@ fn z_slope(c: Cpu, a: u64, b: u64, d: u64, ox: i32, oy: i32) needs { std.Unsafe 
     stf(o + 20, x0.to_f32() - (ldf(a + V_SC) - ox.to_f32()) + 0.495f32)
     stf(o + 24, y0.to_f32() - (ldf(a + V_SC + 4) - oy.to_f32()) + 0.495f32)
 }
-@overflow(wrap)
-fn cull_slope(c: Cpu, a: u64, b: u64, d: u64) needs { std.Unsafe } {
-    let off = bp(c, 0x59)
-    z_slope(c, a, b, d, (off & 0x1FF).to_i32() * 2, (off >> 10 & 0x1FF).to_i32() * 2)
-}
-
 @inline(always) fn min3(a: i32, b: i32, d: i32) -> i32 { std.num.min(std.num.min(a, b), d) }
 @inline(always) fn max3(a: i32, b: i32, d: i32) -> i32 { std.num.max(std.num.max(a, b), d) }
 

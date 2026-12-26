@@ -22,6 +22,8 @@ pub const V_SC: u64 = 28 // screen x y z
 pub const V_N: u64 = 40 // normal, tangent, binormal
 pub const V_COL: u64 = 76 // u8 rgba x 2
 pub const V_TX: u64 = 84 // s t q x 8
+const SP_V_STATE: u64 = 180 // u32 clip mask, 64: finished by `sp_finish`, 128: divided
+const SP_V_RAW: u64 = 184 // host address of the vertex as it came
 // Clipper index lists.
 const L_A: u64 = G_WORK + 0x3000
 const L_B: u64 = G_WORK + 0x3080
@@ -74,9 +76,29 @@ const SP_COLOR: u32 = 8 // added to the format of a colour
 
 @inline(always) @overflow(wrap) fn sp_plan(c: Cpu, vat: u32) -> u64 { c.st + SP_PLANS + vat.to_u64() * SP_PLAN }
 
+// What the registers say about how to transform a vertex, worked out again when they change.
+const SP_DRAW: u64 = O_HW + 0x1B000
+pub const SP_FORM: u64 = SP_DRAW // 0 when everything below is out of date
+const SP_VAT: u64 = SP_DRAW + 4 // the format it is for
+pub const SP_MATRICES: u64 = SP_DRAW + 8 // 0 when what depends on matrices is out of date
+const SP_NEED: u64 = SP_DRAW + 12
+const SP_LATE: u64 = SP_DRAW + 16 // attributes `sp_finish` reads
+const SP_NTEX: u64 = SP_DRAW + 20
+const SP_EMBOSS: u64 = SP_DRAW + 24 // some coordinate is made from another
+const SP_PENDING: u64 = SP_DRAW + 28 // SP_CULLED holds a triangle
+const SP_COLORS: u64 = SP_DRAW + 0x40 // of 2 channels: lit, bits taken from the vertex, bits set, unused
+const SP_POSITION: u64 = SP_DRAW + 0x80 // SpAttr
+const SP_REST: u64 = SP_DRAW + 0xA0 // SpAttr x 12
+const SP_TEXGENS: u64 = SP_DRAW + 0x240 // of 8 coordinates, 32 bytes each: what to do, input, info, scale s, scale t
+const SP_COLUMNS: u64 = SP_DRAW + 0x340 // position matrix, column by column
+const SP_CULLED: u64 = SP_DRAW + 0x380 // clip-space positions x 3, viewport (6 words), scissor offset
+const SP_PLAIN: u32 = 1 // texture coordinates that no matrix changes
+const SP_POSTED: u32 = 2 // the second matrix changes nothing
+
 /// Bytes one vertex takes in the command stream. Brings the plan of the format up to date.
 pub fn vertex_size(c: Cpu, vat: u32) -> u32 needs { std.Unsafe } {
     let p = sp_plan(c, vat)
+    if get(c, SP_FORM) != 0 && get(c, SP_VAT) == vat { return ld32(p + SP_SIZE) }
     // The flag tells a plan from memory that was never written.
     let key = [cp(c, 0x50) | 0x8000_0000, cp(c, 0x60), cp(c, 0x70 + vat), cp(c, 0x80 + vat), cp(c, 0x90 + vat)]
     let same = true
@@ -89,7 +111,11 @@ pub fn vertex_size(c: Cpu, vat: u32) -> u32 needs { std.Unsafe } {
 }
 
 /// Forgets the plans, after loading a state.
-fn sp_stale(c: Cpu) needs { std.Unsafe } { for v in 0..8u32 { st32(sp_plan(c, v), 0) } }
+fn sp_stale(c: Cpu) needs { std.Unsafe } {
+    for v in 0..8u32 { st32(sp_plan(c, v), 0) }
+    put(c, SP_FORM, 0)
+    put(c, SP_MATRICES, 0)
+}
 
 /// Adds an attribute to the plan and moves past it in the vertex.
 @overflow(wrap)
@@ -221,47 +247,29 @@ fn sp_elements(o: u64, p: u64, a: SpAttr, f: u32) needs { std.Unsafe } {
     for k in 2..a.n.to_u64() { stf(o + k * 4, comp(p + k * size, f) * a.scale) }
 }
 
-/// Reads one vertex at `p` into the input block. False when its position index marks it as skipped.
-@overflow(wrap)
-fn load_vertex(c: Cpu, p: u64, plan: u64) -> bool needs { std.Unsafe } {
-    let lo = cp(c, 0x50)
-    if (lo & 0x1FF) != 0 {
-        let q = p
-        if (lo & 1) != 0 {
-            put(c, I_PMTX, ld8(q).to_u32() & 63)
-            q += 1
-        }
-        for k in 0..8u32 {
-            if (lo >> (k + 1) & 1) != 0 {
-                put(c, I_TMTX + k.to_u64() * 4, ld8(q).to_u32() & 63)
-                q += 1
-            }
-        }
-    }
+/// Reads attribute `a` of the vertex at `p` into the input block. False if it is an index that marks the vertex
+/// as skipped, which only counts for positions.
+@inline(always) @overflow(wrap)
+fn sp_read(c: Cpu, p: u64, a: SpAttr) -> bool needs { std.Unsafe } {
     let keep = true
-    let at = plan + SP_ATTRS
-    let end = at + ld32(plan + SP_COUNT).to_u64() * 32
-    while at < end {
-        let a = std.ffi.Ptr.from_raw<SpAttr>(at).read()
-        at += 32
-        let s = p + a.at.to_u64()
-        if a.kind != 1 {
-            let ix = if a.kind == 2 { ld8(s).to_u32() } else { be16(s) }
-            if a.array == 0 { keep = ix != (if a.kind == 2 { 0xFFu32 } else { 0xFFFF }) }
-            s = phys(c, cp(c, 0xA0 + a.array) + ix * (cp(c, 0xB0 + a.array) & 0xFF)) + a.skip.to_u64()
-        }
-        let o = c.st + a.to.to_u64()
-        match a.format {
-            0 => sp_elements(o, s, a, 0),
-            1 => sp_elements(o, s, a, 1),
-            2 => sp_elements(o, s, a, 2),
-            3 => sp_elements(o, s, a, 3),
-            4 | 5 | 6 | 7 => sp_elements(o, s, a, 4),
-            f => st32(o, color(s, f - SP_COLOR)),
-        }
+    let s = p + a.at.to_u64()
+    if a.kind != 1 {
+        let ix = if a.kind == 2 { ld8(s).to_u32() } else { be16(s) }
+        keep = ix != (if a.kind == 2 { 0xFFu32 } else { 0xFFFF })
+        s = phys(c, cp(c, 0xA0 + a.array) + ix * (cp(c, 0xB0 + a.array) & 0xFF)) + a.skip.to_u64()
+    }
+    let o = c.st + a.to.to_u64()
+    match a.format {
+        0 => sp_elements(o, s, a, 0),
+        1 => sp_elements(o, s, a, 1),
+        2 => sp_elements(o, s, a, 2),
+        3 => sp_elements(o, s, a, 3),
+        4 | 5 | 6 | 7 => sp_elements(o, s, a, 4),
+        f => st32(o, color(s, f - SP_COLOR)),
     }
     keep
 }
+@inline(always) fn sp_attr(at: u64) -> SpAttr needs { std.Unsafe } { std.ffi.Ptr.from_raw<SpAttr>(at).read() }
 
 // ---- Transform and lighting -----------------------------------------------------------------------
 
@@ -310,14 +318,116 @@ fn sp_needs(c: Cpu) -> u32 needs { std.Unsafe } {
     need
 }
 
+/// Works out how to load and transform vertices of format `vat`.
 @overflow(wrap)
-fn transform(c: Cpu, o: u64, need: u32) needs { std.Unsafe } {
+fn sp_setup(c: Cpu, vat: u32) needs { std.Unsafe } {
+    put(c, SP_FORM, 1)
+    put(c, SP_VAT, vat)
+    put(c, SP_MATRICES, 0)
+    sp_defaults(c)
+    let need = sp_needs(c)
+    put(c, SP_NEED, need)
+    for ch in 0..2u32 {
+        let o = SP_COLORS + ch.to_u64() * 16
+        let cc = xf(c, 0x100E + ch)
+        let ac = xf(c, 0x1010 + ch)
+        let from = (if (cc & 1) != 0 { 0xFFFF_FF00u32 } else { 0 }) | (if (ac & 1) != 0 { 0xFFu32 } else { 0 })
+        put(c, o, (cc | ac) & 2)
+        put(c, o + 4, from)
+        put(c, o + 8, xf(c, 0x100C + ch) & ~from)
+    }
+    // Which inputs are looked at: bits 0-7 coordinates, 8 position, 9 normals, 10 and 11 colours.
+    let used: u32 = (need & (SP_COLOR0 | SP_COLOR1)) << 8
+    if (need & (SP_NORMAL | SP_TANGENTS)) != 0 { used |= 0x200 }
+    let n = std.num.min(xf(c, 0x103F) & 15, 8)
+    put(c, SP_NTEX, n)
+    put(c, SP_EMBOSS, 0)
+    for k in 0..n {
+        let o = SP_TEXGENS + k.to_u64() * 32
+        let info = xf(c, 0x1040 + k)
+        let from = (info >> 7 & 31) - 5 & 7
+        put(c, o + 4, I_TEX.to_u32() + from * 8)
+        put(c, o + 8, info)
+        put(c, o + 12, ((bp(c, 0x30 + k * 2) & 0xFFFF) + 1).to_f32().to_bits())
+        put(c, o + 16, ((bp(c, 0x31 + k * 2) & 0xFFFF) + 1).to_f32().to_bits())
+        match info >> 4 & 7 {
+            0 => {
+                used |= match info >> 7 & 31 {
+                    0 => 0x100,
+                    1 | 3 | 4 => 0x200,
+                    _ => 1 << from,
+                }
+            }
+            1 => put(c, SP_EMBOSS, 1),
+            _ => (),
+        }
+    }
+    let plan = sp_plan(c, vat)
+    let late: u32 = 0
+    for k in 0..ld32(plan + SP_COUNT) {
+        let a = sp_attr(plan + SP_ATTRS + k.to_u64() * 32)
+        if a.array == 0 { std.ffi.MutPtr.from_raw<SpAttr>(c.st + SP_POSITION).write(a) }
+        let bit = if a.array == 0 { 8 } else if a.array == 1 { 9 } else if a.array < 4 { 10 + (a.to - I_COL.to_u32()) / 4 } else { a.array - 4 }
+        if (used >> bit & 1) == 0 { continue }
+        std.ffi.MutPtr.from_raw<SpAttr>(c.st + SP_REST + late.to_u64() * 32).write(a)
+        late += 1
+    }
+    put(c, SP_LATE, late)
+}
+
+/// Whether the rows of the matrix at `m` are x, y and 1 or z.
+fn sp_identity(m: u64) -> bool needs { std.Unsafe } {
+    let same = true
+    for k in 0..12u64 { same = same && ld32(m + k * 4) == (if k % 5 == 0 { 0x3F80_0000u32 } else { 0 }) }
+    same
+}
+
+/// Prepares the position matrix, and finds coordinates that pass matrices unchanged.
+@overflow(wrap)
+fn sp_matrices(c: Cpu) needs { std.Unsafe } {
+    put(c, SP_MATRICES, 1)
     let xfm = c.st + G_XF
+    let lo = cp(c, 0x50)
+    if (lo & 1) == 0 {
+        let m = xfm + (get(c, I_PMTX) * 16).to_u64()
+        for k in 0..4u64 {
+            for r in 0..3u64 { put(c, SP_COLUMNS + k * 16 + r * 4, ld32(m + r * 16 + k * 4)) }
+            put(c, SP_COLUMNS + k * 16 + 12, 0)
+        }
+    }
+    let dual = (xf(c, 0x1012) & 1) != 0
+    for k in 0..get(c, SP_NTEX) {
+        let o = SP_TEXGENS + k.to_u64() * 32
+        let info = get(c, o + 8)
+        let post = xf(c, 0x1050 + k)
+        let how: u32 = 0
+        if (info >> 4 & 7) == 0 && (!dual || ((post >> 8 & 1) == 0 && sp_identity(xfm + (0x500 + (post & 63) * 4).to_u64() * 4))) {
+            let row = info >> 7 & 31
+            if row != 0 && row != 1 && row != 3 && row != 4 && (lo >> (k + 1) & 1) == 0 && sp_identity(xfm + (get(c, I_TMTX + k.to_u64() * 4) * 16).to_u64()) {
+                how = SP_PLAIN
+            } else if dual {
+                how = SP_POSTED
+            }
+        }
+        put(c, o, how)
+    }
+}
+
+/// Reads the position of the vertex at `p` and transforms it. The rest waits until a triangle that is seen needs
+/// it: about half of them face away. False when its position index marks the vertex as skipped.
+@inline(always) @overflow(wrap)
+fn sp_place(c: Cpu, o: u64, p: u64, lo: u32, a: SpAttr) -> bool needs { std.Unsafe } {
+    if (lo & 0x600) != 0 && !sp_read(c, p, a) && a.kind != 1 { return false }
     let pos = ld3(c.st + I_POS)
-    let pm = get(c, I_PMTX)
-    let m = xfm + (pm * 16).to_u64()
-    let mv = V3 { x: row(m, pos), y: row(m + 16, pos), z: row(m + 32, pos) }
-    st3(o + V_MV, mv)
+    if (lo & 1) == 0 {
+        let m = c.st + SP_COLUMNS
+        let v = std.simd.f32x4.fma(vf(m + 32), allf(pos.z), std.simd.f32x4.fma(vf(m), allf(pos.x), vf(m + 16) * allf(pos.y))) + vf(m + 48)
+        svf(o + V_MV, v)
+    } else {
+        let m = c.st + G_XF + ((ld8(p).to_u32() & 63) * 16).to_u64()
+        st3(o + V_MV, V3 { x: row(m, pos), y: row(m + 16, pos), z: row(m + 32, pos) })
+    }
+    let mv = ld3(o + V_MV)
     let p0 = xff(c, 0x1020)
     let p1 = xff(c, 0x1021)
     let p2 = xff(c, 0x1022)
@@ -335,14 +445,56 @@ fn transform(c: Cpu, o: u64, need: u32) needs { std.Unsafe } {
         stf(o + V_PJ + 8, fma(p4, mv.z, p5))
         stf(o + V_PJ + 12, 1.0)
     }
-    let nm = xfm + (0x400 + (pm & 31) * 3).to_u64() * 4
-    if (need & SP_NORMAL) != 0 { st3(o + V_N, unit(turn(nm, ld3(c.st + I_NRM)))) }
-    if (need & SP_TANGENTS) != 0 {
-        st3(o + V_N + 12, turn(nm, ld3(c.st + I_NRM + 12)))
-        st3(o + V_N + 24, turn(nm, ld3(c.st + I_NRM + 24)))
+    st32(o + SP_V_STATE, clip_mask(o))
+    st64(o + SP_V_RAW, p)
+    true
+}
+
+/// Loads and works out everything else about the vertex in slot `o`.
+@overflow(wrap)
+fn sp_finish(c: Cpu, o: u64) needs { std.Unsafe } {
+    let state = ld32(o + SP_V_STATE)
+    if (state & 64) != 0 { return }
+    st32(o + SP_V_STATE, state | 64)
+    let p = ld64(o + SP_V_RAW)
+    let lo = cp(c, 0x50)
+    if (lo & 0x1FF) != 0 {
+        let q = p
+        if (lo & 1) != 0 {
+            put(c, I_PMTX, ld8(q).to_u32() & 63)
+            q += 1
+        }
+        for k in 0..8u32 {
+            if (lo >> (k + 1) & 1) != 0 {
+                put(c, I_TMTX + k.to_u64() * 4, ld8(q).to_u32() & 63)
+                q += 1
+            }
+        }
     }
-    if (need & SP_COLOR0) != 0 { light_channel(c, o, 0) }
-    if (need & SP_COLOR1) != 0 { light_channel(c, o, 1) }
+    let at = c.st + SP_REST
+    let end = at + get(c, SP_LATE).to_u64() * 32
+    while at < end {
+        let _ = sp_read(c, p, sp_attr(at))
+        at += 32
+    }
+    let need = get(c, SP_NEED)
+    if (need & (SP_NORMAL | SP_TANGENTS)) != 0 {
+        let nm = c.st + G_XF + (0x400 + (get(c, I_PMTX) & 31) * 3).to_u64() * 4
+        if (need & SP_NORMAL) != 0 { st3(o + V_N, unit(turn(nm, ld3(c.st + I_NRM)))) }
+        if (need & SP_TANGENTS) != 0 {
+            st3(o + V_N + 12, turn(nm, ld3(c.st + I_NRM + 12)))
+            st3(o + V_N + 24, turn(nm, ld3(c.st + I_NRM + 24)))
+        }
+    }
+    for ch in 0..2u32 {
+        if (need & SP_COLOR0 << ch) == 0 { continue }
+        let k = SP_COLORS + ch.to_u64() * 16
+        if get(c, k) != 0 {
+            light_channel(c, o, ch)
+        } else {
+            st32(o + V_COL + ch.to_u64() * 4, (get(c, I_COL + ch.to_u64() * 4) & get(c, k + 4) | get(c, k + 8)).swap_bytes())
+        }
+    }
     texgen(c, o)
 }
 
@@ -455,13 +607,27 @@ fn light_channel(c: Cpu, o: u64, ch: u32) needs { std.Unsafe } {
 
 @overflow(wrap)
 fn texgen(c: Cpu, o: u64) needs { std.Unsafe } {
-    let n = xf(c, 0x103F) & 15
-    if n > 8 { n = 8 }
+    let n = get(c, SP_NTEX).to_u64()
+    let emboss = get(c, SP_EMBOSS) != 0
     for k in 0..n {
-        let t = o + V_TX + k.to_u64() * 12
-        let info = xf(c, 0x1040 + k)
+        let t = o + V_TX + k * 12
+        let g = c.st + SP_TEXGENS + k * 32
+        let how = ld32(g)
+        if how == SP_PLAIN && !emboss {
+            let i = c.st + ld32(g + 4).to_u64()
+            let x = ldf(i)
+            let y = ldf(i + 4)
+            // Not for infinities and NaN.
+            if (x - x) + (y - y) == 0.0 {
+                stf(t, (x + 0.0) * ldf(g + 12))
+                stf(t + 4, (y + 0.0) * ldf(g + 16))
+                stf(t + 8, 1.0)
+                continue
+            }
+        }
+        let info = ld32(g + 8)
         match info >> 4 & 7 {
-            0 => texgen_matrix(c, o, t, k, info),
+            0 => texgen_matrix(c, t, k.to_u32(), info, how),
             1 => {
                 let l = c.st + G_XF + (0x600 + (info >> 15 & 7) * 16).to_u64() * 4
                 let p = ld3(l + 40)
@@ -476,17 +642,18 @@ fn texgen(c: Cpu, o: u64) needs { std.Unsafe } {
             }
             _ => (),
         }
+        if !emboss { sp_texels(t, g) }
     }
     // Scale to texels only once every coordinate exists: emboss maps read unscaled ones.
-    for k in 0..n {
-        let t = o + V_TX + k.to_u64() * 12
-        stf(t, ldf(t) * ((bp(c, 0x30 + k * 2) & 0xFFFF) + 1).to_f32())
-        stf(t + 4, ldf(t + 4) * ((bp(c, 0x31 + k * 2) & 0xFFFF) + 1).to_f32())
-    }
+    if emboss { for k in 0..n { sp_texels(o + V_TX + k * 12, c.st + SP_TEXGENS + k * 32) } }
+}
+@inline(always) fn sp_texels(t: u64, g: u64) needs { std.Unsafe } {
+    stf(t, ldf(t) * ldf(g + 12))
+    stf(t + 4, ldf(t + 4) * ldf(g + 16))
 }
 
 @overflow(wrap)
-fn texgen_matrix(c: Cpu, o: u64, t: u64, k: u32, info: u32) needs { std.Unsafe } {
+fn texgen_matrix(c: Cpu, t: u64, k: u32, info: u32, how: u32) needs { std.Unsafe } {
     let srow = info >> 7 & 31
     let v = match srow {
         0 => ld3(c.st + I_POS),
@@ -506,7 +673,9 @@ fn texgen_matrix(c: Cpu, o: u64, t: u64, k: u32, info: u32) needs { std.Unsafe }
     } else {
         V3 { x: row(m, v), y: row(m + 16, v), z: if stq { row(m + 32, v) } else { 1.0 } }
     }
-    if (xf(c, 0x1012) & 1) != 0 {
+    if how == SP_POSTED && (r.x - r.x) + (r.y - r.y) + (r.z - r.z) == 0.0 {
+        r = V3 { x: r.x + 0.0, y: r.y + 0.0, z: r.z + 0.0 }
+    } else if (xf(c, 0x1012) & 1) != 0 {
         let post = xf(c, 0x1050 + k)
         let pm = c.st + G_XF + (0x500 + (post & 63) * 4).to_u64() * 4
         let w = if (post >> 8 & 1) != 0 { unit(r) } else { r }
@@ -529,18 +698,15 @@ pub fn draw(c: Cpu, prim: u32, vat: u32, p: u64, n: u32, size: u32) needs { std.
     put(c, G_DRAWS, get(c, G_DRAWS) + 1)
     let nk = cp(c, 0x50) >> 11 & 3
     let m: u32 = 0 // vertices that weren't skipped
-    let plan = sp_plan(c, vat)
-    let need = sp_needs(c)
-    sp_defaults(c)
+    if get(c, SP_FORM) == 0 || get(c, SP_VAT) != vat { sp_setup(c, vat) }
+    if get(c, SP_MATRICES) == 0 { sp_matrices(c) }
+    if (bp(c, 0) >> 19 & 1) != 0 { sp_settle(c) }
+    let lo = cp(c, 0x50)
+    let position = sp_attr(c.st + SP_POSITION)
     for i in 0..n {
-        if !load_vertex(c, p + (i * size).to_u64(), plan) {
-            if i + 1 == n && nk != 0 { save_normals(c, vat) }
-            continue
-        }
-        if i + 1 == n && nk != 0 { save_normals(c, vat) }
         // A list cycles through three slots and a fan keeps its first; the rest need the last four.
         let slot = if prim == 2 { m % 3 } else if prim == 4 && m != 0 { 1 + (m & 1) } else { m & 3 }
-        transform(c, vtx(c, slot), need)
+        if !sp_place(c, vtx(c, slot), p + (i * size).to_u64(), lo, position) { continue }
         match prim {
             0 | 1 => {
                 if (m & 3) == 3 {
@@ -562,21 +728,34 @@ pub fn draw(c: Cpu, prim: u32, vat: u32, p: u64, n: u32, size: u32) needs { std.
                 if m >= 2 { triangle(c, vtx(c, 0), vtx(c, 1 + ((m - 1) & 1)), vtx(c, slot)) }
             }
             5 => {
+                sp_finish(c, vtx(c, slot))
                 if (m & 1) == 1 { line(c, vtx(c, (m - 1) & 3), vtx(c, slot)) }
             }
             6 => {
+                sp_finish(c, vtx(c, slot))
                 if m >= 1 { line(c, vtx(c, (m - 1) & 3), vtx(c, slot)) }
             }
-            _ => point(c, vtx(c, slot)),
+            _ => {
+                sp_finish(c, vtx(c, slot))
+                point(c, vtx(c, slot))
+            }
         }
         m += 1
     }
     // Three left-over quad vertices still make a triangle.
     if prim < 2 && (m & 3) == 3 { triangle(c, vtx(c, 0), vtx(c, 1), vtx(c, 2)) }
+    if nk != 0 { save_normals(c, vat, p + ((n - 1) * size).to_u64()) }
     gpu_kick(c)
 }
 
-fn save_normals(c: Cpu, vat: u32) needs { std.Unsafe } {
+/// Keeps the normals of the vertex at `p`, the last one of a draw.
+@overflow(wrap)
+fn save_normals(c: Cpu, vat: u32, p: u64) needs { std.Unsafe } {
+    let plan = sp_plan(c, vat)
+    for k in 0..std.num.min(ld32(plan + SP_COUNT), 4) {
+        let a = sp_attr(plan + SP_ATTRS + k.to_u64() * 32)
+        if a.array == 1 { let _ = sp_read(c, p, a) }
+    }
     let n: u64 = if (cp(c, 0x70 + vat) >> 9 & 1) != 0 { 9 } else { 3 }
     for k in 0..n { put(c, G_NCACHE + k * 4, get(c, I_NRM + k * 4)) }
 }
@@ -656,11 +835,54 @@ fn divide(c: Cpu, v: u64) needs { std.Unsafe } {
     stf(v + V_SC + 8, fma(ldf(v + V_PJ + 8) * inv, xff(c, 0x101C), xff(c, 0x101F)))
 }
 
+/// `divide`, once for a vertex in several triangles.
+@inline(always)
+fn sp_divide(c: Cpu, v: u64) needs { std.Unsafe } {
+    let state = ld32(v + SP_V_STATE)
+    if (state & 128) != 0 { return }
+    st32(v + SP_V_STATE, state | 128)
+    divide(c, v)
+}
+
+/// Remembers a culled triangle: its depth slope only matters if zfreeze comes on before another is set up.
+fn sp_cull(c: Cpu, a: u64, b: u64, d: u64) needs { std.Unsafe } {
+    let o = c.st + SP_CULLED
+    svf(o, vf(a + V_PJ))
+    svf(o + 16, vf(b + V_PJ))
+    svf(o + 32, vf(d + V_PJ))
+    svf(o + 48, vf(c.st + G_XF + 0x101A * 4))
+    st64(o + 64, ld64(c.st + G_XF + 0x101E * 4))
+    st32(o + 72, bp(c, 0x59))
+    put(c, SP_PENDING, 1)
+}
+/// Works out the slope of the triangle `sp_cull` remembers, for a draw that uses zfreeze.
+@overflow(wrap)
+fn sp_settle(c: Cpu) needs { std.Unsafe } {
+    if get(c, SP_PENDING) == 0 { return }
+    put(c, SP_PENDING, 0)
+    let o = c.st + SP_CULLED
+    for k in 0..3u32 {
+        // Slots 5 to 7 are free. As `divide`, with the viewport of then.
+        let v = vtx(c, 5 + k)
+        let p = o + k.to_u64() * 16
+        let inv = 1.0f32 / ldf(p + 12)
+        for i in 0..3u64 { stf(v + V_SC + i * 4, fma(ldf(p + i * 4) * inv, ldf(o + 48 + i * 4), ldf(o + 60 + i * 4))) }
+    }
+    let off = ld32(o + 72)
+    sp_slope(c, vtx(c, 5), vtx(c, 6), vtx(c, 7), (off & 0x1FF).to_i32() * 2, (off >> 10 & 0x1FF).to_i32() * 2)
+}
+/// Draws a triangle. Its depth slope replaces that of a culled one.
+@inline(always)
+fn sp_raster(c: Cpu, a: u64, b: u64, d: u64) needs { std.Unsafe, Pool } {
+    if get(c, R_SCN) != 0 { put(c, SP_PENDING, 0) }
+    raster(c, a, b, d)
+}
+
 @overflow(wrap)
 fn triangle(c: Cpu, a: u64, p1: u64, p2: u64) needs { std.Unsafe, Pool } {
-    let ma = clip_mask(a)
-    let mb = clip_mask(p1)
-    let mc = clip_mask(p2)
+    let ma = ld32(a + SP_V_STATE) & 63
+    let mb = ld32(p1 + SP_V_STATE) & 63
+    let mc = ld32(p2 + SP_V_STATE) & 63
     if (ma & mb & mc) != 0 { return }
     let b = p1
     let d = p2
@@ -685,19 +907,19 @@ fn triangle(c: Cpu, a: u64, p1: u64, p2: u64) needs { std.Unsafe, Pool } {
     }
     // Culled triangles still set the depth slope that zfreeze reuses.
     if (cull & (if back { 2 } else { 1 })) != 0 {
-        divide(c, a)
-        divide(c, b)
-        divide(c, d)
-        cull_slope(c, a, b, d)
+        if (bp(c, 0) >> 19 & 1) == 0 { sp_cull(c, a, b, d) }
         return
     }
+    sp_finish(c, a)
+    sp_finish(c, b)
+    sp_finish(c, d)
     let mask = ma | mb | mc
     if (xf(c, 0x1005) & 1) != 0 && w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 { mask = 0 }
     if mask == 0 {
-        divide(c, a)
-        divide(c, b)
-        divide(c, d)
-        raster(c, a, b, d)
+        sp_divide(c, a)
+        sp_divide(c, b)
+        sp_divide(c, d)
+        sp_raster(c, a, b, d)
         return
     }
     // Sutherland-Hodgman against each plane some vertex is outside of.
@@ -744,7 +966,7 @@ fn triangle(c: Cpu, a: u64, p1: u64, p2: u64) needs { std.Unsafe, Pool } {
         divide(c, v0)
         divide(c, v1)
         divide(c, v2)
-        raster(c, v0, v1, v2)
+        sp_raster(c, v0, v1, v2)
     }
 }
 
@@ -825,10 +1047,10 @@ fn line(c: Cpu, a: u64, b: u64) needs { std.Unsafe, Pool } {
     corner(q1, v1, px, py, r)
     corner(q2, v1, 0.0f32 - px, 0.0f32 - py, r)
     line_tex(c, q2)
-    raster(c, q2, q1, q0)
+    sp_raster(c, q2, q1, q0)
     corner(q1, v0, 0.0f32 - px, 0.0f32 - py, r)
     line_tex(c, q1)
-    raster(c, q0, q1, q2)
+    sp_raster(c, q0, q1, q2)
 }
 
 @overflow(wrap)
@@ -852,6 +1074,6 @@ fn point(c: Cpu, v: u64) needs { std.Unsafe, Pool } {
             }
         }
     }
-    raster(c, vtx(c, V_QUAD), vtx(c, V_QUAD + 2), vtx(c, V_QUAD + 1))
-    raster(c, vtx(c, V_QUAD + 3), vtx(c, V_QUAD + 1), vtx(c, V_QUAD + 2))
+    sp_raster(c, vtx(c, V_QUAD), vtx(c, V_QUAD + 2), vtx(c, V_QUAD + 1))
+    sp_raster(c, vtx(c, V_QUAD + 3), vtx(c, V_QUAD + 1), vtx(c, V_QUAD + 2))
 }
