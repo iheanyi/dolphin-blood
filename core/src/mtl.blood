@@ -611,6 +611,7 @@ fn mtl_pipeline(m: u64, prog: u32, how: u32) -> u64 needs { std.Unsafe, Pool } {
     }
     ld64(at)
 }
+/// The seed stands for the meaning of the key and has to change with it.
 fn mtl_entry_sum(e: u64) -> u64 needs { std.Unsafe } {
     let h: u64 = 0x4D54_4C31
     for k in 0..MT_ENTRY_BYTES / 8 - 1 { h = stir(h, ld64(e + k * 8)) }
