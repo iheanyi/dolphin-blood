@@ -35,6 +35,9 @@ pub extern service Pool {
     fn gl_show_end() = "gl_show_end";
     fn gl_show_read(to: u64, w: i32, h: i32) = "gl_show_read";
     fn gl_compare(color: u64, depth: u64, six: u32, x: i32, y: i32, w: i32, h: i32, note: u32, about: u64) = "gl_compare";
+    // Not about threads, but wanted wherever guest code runs: see `mmu.blood`.
+    fn view_map(mem: u64, ea: u32, at: u32, len: u64, writable: i32) -> i32 = "host_arena_map";
+    fn zero_again(p: u64, len: u64) -> i32 = "host_zero_again";
     fn gl_differ(color: u64, depth: u64, six: u32, x: i32, y: i32, w: i32, h: i32, note: u32, about: u64, have: u64) = "gl_differ";
     // Metal, for `mtl.blood`. The first ones are functions and the rest are methods, called on their first
     // argument; everything else that is an object is a plain number.
@@ -133,7 +136,10 @@ pub extern service Pool {
     @target(os: "macos") @objc("nextDrawable") fn mtl_next_drawable(o: MtlId) -> u64
     @target(os: "macos") @objc("texture") fn mtl_drawable_texture(o: MtlId) -> u64
 }
-pub extern service PoolSym { @c_symbol("gekko_work") fn work() -> std.ffi.CFn<fn(u64, u64, u32, u32)>; }
+pub extern service PoolSym {
+    @c_symbol("gekko_work") fn work() -> std.ffi.CFn<fn(u64, u64, u32, u32)>;
+    @c_symbol("gekko_read") fn read() -> std.ffi.CFn<fn(u64, u64, u32, u32)>;
+}
 
 pub const G_QUEUE: u64 = G_WORK + 0x4CA8 // host address of the queue, or 0 to draw on the machine's thread
 
@@ -165,6 +171,7 @@ const PIPELINE: [(u64, u64); 11] = [
 /// Starts `n` workers, or a number that suits this computer if `n` is 0.
 @overflow(wrap)
 pub fn gpu_threads(c: Cpu, n: u32) needs { std.Unsafe, Host, Pool, PoolSym } {
+    rt_read_thread(c)
     let count = if n != 0 { std.num.min(n, MOST) } else { limit(Pool.cpus().to_i32() - 3, 0, 7).to_u32() }
     if count == 0 { return }
     let q = Host.zeroed(Q_BLOCKS + BLOCK * count.to_u64())

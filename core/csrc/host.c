@@ -16,13 +16,19 @@
 #include <time.h>
 #include <unistd.h>
 
+// Where translated code lives, for the fault handler.
+static struct { uint64_t at, len; } codes[8];
+static unsigned code_count;
 uint64_t host_code_map(uint64_t len) {
 #if defined(__APPLE__)
   void *p = mmap(0, len, 7, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
 #else
   void *p = mmap(0, len, 7, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 #endif
-  return p == MAP_FAILED ? 0 : (uint64_t)p;
+  if (p == MAP_FAILED) return 0;
+  codes[code_count % 8].at = (uint64_t)p, codes[code_count % 8].len = len;
+  code_count++;
+  return (uint64_t)p;
 }
 void host_code_writable(int32_t on) {
 #if defined(__APPLE__)
@@ -34,13 +40,38 @@ void host_code_writable(int32_t on) {
 void host_code_flush(uint64_t p, uint64_t n) { __builtin___clear_cache((char *)p, (char *)p + n); }
 
 uint64_t host_zeroed(uint64_t len) {
-  void *p = mmap(0, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+  void *p = mmap(0, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
   return p == MAP_FAILED ? 0 : (uint64_t)p;
 }
+// Zeroes whole pages that `host_zeroed` returned by handing them back to the system.
+int32_t host_zero_again(uint64_t p, uint64_t len) {
+  return mmap((void *)p, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0) != MAP_FAILED;
+}
 
-// Reserves the 4 GiB guest address space and maps RAM at its real-mode, cached and uncached
-// addresses, plus the locked cache. Everything else faults.
-uint64_t host_arena(uint64_t ram) {
+// Guest memory: one file, seen through three 4 GiB views that follow each other.
+//   0  for the emulator: physical addresses, plus RAM at 0x80000000 and 0xC0000000
+//   1  for the game with address translation off: physical addresses
+//   2  for the game with address translation on: what the data BATs say (`mmu.blood` fills it in)
+// The file holds 32 MiB of RAM (the last 8 aren't fitted, but Dolphin lets games use them), 32 MiB of
+// pretend virtual memory and the 256 KiB cache that can be locked. The rest of each view faults.
+#define VIEW 0x100100000ull
+#define FILE_FAKE 0x2000000
+#define FILE_L1 0x4000000
+#define FILE_SIZE 0x4040000
+#define MIRRORS 4
+static struct arena {
+  char *base;
+  int fd;
+  uint32_t faults;          // sites waiting for host_fault_take
+  uint64_t site[256];       // address of the site << 8 | bytes from there to the access
+} arenas[8];
+static unsigned arena_count;
+static void catch_faults(void);
+
+static int view_map(struct arena *a, int view, uint64_t ea, uint64_t at, uint64_t len, int prot) {
+  return mmap(a->base + view * VIEW + ea, len, prot, MAP_SHARED | MAP_FIXED, a->fd, (off_t)at) != MAP_FAILED;
+}
+uint64_t host_arena(void) {
 #if defined(__APPLE__)
   char name[] = "/tmp/gekko-ram-XXXXXX";
   int fd = mkstemp(name);
@@ -48,18 +79,44 @@ uint64_t host_arena(uint64_t ram) {
 #else
   int fd = (int)syscall(SYS_memfd_create, "gekko-ram", 0);
 #endif
-  if (fd < 0 || ftruncate(fd, (off_t)ram) != 0) return 0;
-  char *base = mmap(0, 0x100010000ull, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+  if (fd < 0 || ftruncate(fd, FILE_SIZE) != 0) return 0;
+  char *base = mmap(0, 3 * VIEW, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
   if (base == MAP_FAILED) return 0;
-  static const uint64_t at[] = {0x00000000ull, 0x80000000ull, 0xC0000000ull};
-  for (int i = 0; i < 3; i++)
-    if (mmap(base + at[i], ram, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED) return 0;
-  // The GPU reads physical memory without bounds checks; past the end of RAM it sees zeros.
-  if (mmap(base + ram, 0x1000000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == MAP_FAILED) return 0;
-  if (mmap(base + 0xE0000000ull, 0x4000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == MAP_FAILED)
-    return 0;
-  close(fd);
+  struct arena *a = &arenas[arena_count++ % 8];
+  *a = (struct arena){.base = base, .fd = fd};
+  const int rw = PROT_READ | PROT_WRITE;
+  int ok = 1;
+  for (int view = 0; view < 2; view++) {
+    for (uint64_t k = 0; k < MIRRORS; k++) ok &= view_map(a, view, k * FILE_FAKE, 0, FILE_FAKE, rw);
+    ok &= view_map(a, view, 0xE0000000ull, FILE_L1, FILE_SIZE - FILE_L1, rw);
+  }
+  ok &= view_map(a, 0, 0x80000000ull, 0, FILE_FAKE, rw) & view_map(a, 0, 0xC0000000ull, 0, FILE_FAKE, rw);
+  ok &= view_map(a, 0, 0x7E000000ull, FILE_FAKE, FILE_FAKE, rw);
+  if (!ok) return 0;
+  catch_faults();
   return (uint64_t)base;
+}
+static struct arena *arena_of(uint64_t mem) {
+  for (int k = 0; k < 8; k++)
+    if ((uint64_t)arenas[k].base == mem) return &arenas[k];
+  return 0;
+}
+// Shows `len` bytes of the file from `at` at guest address `ea` of the translated view; a length of 0
+// empties that view.
+int32_t host_arena_map(uint64_t mem, uint32_t ea, uint32_t at, uint64_t len, int32_t writable) {
+  struct arena *a = arena_of(mem);
+  if (!a) return 0;
+  if (len == 0) return mmap(a->base + 2 * VIEW, VIEW, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0) != MAP_FAILED;
+  return view_map(a, 2, ea, at, len, writable ? PROT_READ | PROT_WRITE : PROT_READ);
+}
+// Takes one site that faulted, or 0.
+uint64_t host_fault_take(uint64_t mem) {
+  struct arena *a = arena_of(mem);
+  return a && a->faults ? a->site[--a->faults] : 0;
+}
+void host_fault_drop(uint64_t mem) {
+  struct arena *a = arena_of(mem);
+  if (a) a->faults = 0;
 }
 
 void host_copy_in(uint64_t dst, const uint8_t *src, size_t n) { __builtin_memcpy((void *)dst, src, n); }
@@ -242,10 +299,43 @@ static void say(const char *f, ...) {
   if (n > 0) (void)!write(log_fd, b, n < (int)sizeof b ? (size_t)n : sizeof b - 1);
 }
 
+// Translated code touched guest memory that isn't there: carry on at the site's slow path, which knows
+// what should happen, and remember the site so that it stops faulting. A site is a `tbnz w1 or wzr, #27`
+// aimed at the slow path, a few words before the access (`jit.blood`).
+static int guest_fault(uint64_t at, ucontext_t *u) {
+#if defined(__aarch64__)
+#if defined(__APPLE__)
+  uint64_t pc = u->uc_mcontext->__ss.__pc;
+#else
+  uint64_t pc = u->uc_mcontext.pc;
+#endif
+  struct arena *a = 0;
+  for (int k = 0; k < 8; k++)
+    if (arenas[k].base && at - ((uint64_t)arenas[k].base + VIEW) < 2 * VIEW) a = &arenas[k];
+  int ours = 0;
+  for (int k = 0; k < 8; k++) ours |= pc - codes[k].at < codes[k].len;
+  if (!a || !ours) return 0;
+  for (uint64_t p = pc - 4; p > pc - 40; p -= 4) {
+    uint32_t w = *(const uint32_t *)p;
+    if ((w & 0xFFF80000) != 0x37D80000 || ((w & 31) != 1 && (w & 31) != 31)) continue;
+    uint64_t slow = p + (uint64_t)((int64_t)((int32_t)(w << 13) >> 18) * 4);
+#if defined(__APPLE__)
+    u->uc_mcontext->__ss.__pc = slow;
+#else
+    u->uc_mcontext.pc = slow;
+#endif
+    if (a->faults < 256) a->site[a->faults++] = p << 8 | (pc - p);
+    return 1;
+  }
+#endif
+  return 0;
+}
+
 static struct sigaction before[32];
 static void on_crash(int sig, siginfo_t *info, void *context) {
   static volatile sig_atomic_t again;
-  if (!again) {
+  if ((sig == SIGSEGV || sig == SIGBUS) && guest_fault((uint64_t)info->si_addr, context)) return;
+  if (!again && log_fd >= 0) {
     again = 1;
     ucontext_t *u = context;
 #if defined(__APPLE__)
@@ -257,7 +347,8 @@ static void on_crash(int sig, siginfo_t *info, void *context) {
 #endif
     uint64_t at = (uint64_t)info->si_addr;
     say("CRASH: signal %d at host address %llx\n", sig, (unsigned long long)at);
-    if (at >= log_mem && at < log_mem + 0x100010000ull) say("  that is address %08llx in the game's memory\n", (unsigned long long)(at - log_mem));
+    if (at >= log_mem && at < log_mem + 3 * VIEW)
+      say("  that is address %08llx in the game's memory, view %d\n", (unsigned long long)((at - log_mem) % VIEW), (int)((at - log_mem) / VIEW));
     Dl_info d;
     if (dladdr((void *)pc, &d) && d.dli_fbase)
       say("  in the emulator, at +%llx (%s), called from +%llx\n", (unsigned long long)(pc - (uint64_t)d.dli_fbase), d.dli_sname ? d.dli_sname : "?",
@@ -276,6 +367,18 @@ static void on_crash(int sig, siginfo_t *info, void *context) {
   sigaction(sig, &before[sig], 0);
 }
 
+static void catch_signal(int sig) {
+  static int done[32];
+  if (done[sig]) return;
+  done[sig] = 1;
+  struct sigaction a = {.sa_sigaction = on_crash, .sa_flags = SA_SIGINFO | SA_ONSTACK};
+  sigaction(sig, &a, &before[sig]);
+}
+static void catch_faults(void) {
+  catch_signal(SIGSEGV);
+  catch_signal(SIGBUS);
+}
+
 // Starts the log, keeping the one before it as NAME.old, and reports crashes to it.
 void host_log_open(const uint8_t *path, size_t n, uint64_t state, uint64_t mem) {
   char name[4096], old[4104];
@@ -290,7 +393,6 @@ void host_log_open(const uint8_t *path, size_t n, uint64_t state, uint64_t mem) 
   static char stack[65536];
   stack_t s = {.ss_sp = stack, .ss_size = sizeof stack};
   sigaltstack(&s, 0);
-  struct sigaction a = {.sa_sigaction = on_crash, .sa_flags = SA_SIGINFO | SA_ONSTACK};
   static const int which[] = {SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGABRT, SIGFPE};
-  for (unsigned k = 0; k < sizeof which / sizeof *which; k++) sigaction(which[k], &a, &before[which[k]]);
+  for (unsigned k = 0; k < sizeof which / sizeof *which; k++) catch_signal(which[k]);
 }

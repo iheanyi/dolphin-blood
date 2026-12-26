@@ -1,0 +1,117 @@
+/// Single saves in and out of a memory card, as the GCI files that other emulators and card tools use: the
+/// save's 64-byte directory entry, then its blocks. For when no game is running on the card.
+///
+/// F-Zero GX and Phantasy Star Online tie a save to its card, so theirs load only on the card they came from.
+namespace gekko
+
+const RT_CARD_FILES: u64 = 127
+const RT_NO_BLOCK: u32 = 0xFFFF
+
+fn rt_be16_at(p: u64) -> u32 needs { std.Unsafe } { ld16(p).swap_bytes().to_u32() }
+
+/// The newer valid one of the two copies of a table: its first block (1 or 3) and where its counter and sums are.
+@overflow(wrap)
+fn rt_card_table(p: u64, first: u64) -> u64 needs { std.Unsafe } {
+    let best: u64 = 0
+    let count: u32 = 0
+    for k in 0..2u64 {
+        let q = p + (first + k) * 0x2000
+        // Directories end with their sums, block tables begin with them.
+        let at = if first == 1 { q + 0x1FFC } else { q }
+        let want = ld32(at)
+        card_sums(if first == 1 { q } else { q + 4 }, 0x1FFC, at)
+        let ok = ld32(at) == want
+        st32(at, want)
+        let n = rt_be16_at(if first == 1 { q + 0x1FFA } else { q + 4 })
+        if ok && (best == 0 || (n - count & 0x8000) == 0) {
+            best = q
+            count = n
+        }
+    }
+    best
+}
+
+/// Writes the changed copy of a table over the older one's place.
+@overflow(wrap)
+fn rt_card_commit(p: u64, first: u64, now: u64, copy: u64) needs { std.Unsafe } {
+    let a = p + first * 0x2000
+    let to = if now == a { a + 0x2000 } else { a }
+    let count = if first == 1 { copy + 0x1FFA } else { copy + 4 }
+    be16_to(count, rt_be16_at(count) + 1)
+    card_sums(if first == 1 { copy } else { copy + 4 }, 0x1FFC, if first == 1 { copy + 0x1FFC } else { copy })
+    mem_copy(to, copy, 0x2000)
+}
+
+/// Save `n` (0 to 126) on the card in slot `k` as a GCI file; empty if there is none.
+pub fn rt_get_save(c: Cpu, k: u32, n: u64) -> Vec<u8> needs { std.Unsafe } {
+    let m = card(c, k & 1)
+    if ld64(m + M_PTR) == 0 { [] } else { rt_save_export(ld64(m + M_PTR), ld32(m + M_SIZE).to_u64(), n) }
+}
+/// Adds a GCI file to the card in slot `k`. False if it isn't one, is there already or doesn't fit.
+pub fn rt_add_save(c: Cpu, k: u32, gci: [u8]) -> bool needs { std.Unsafe, Host } {
+    let m = card(c, k & 1)
+    ld64(m + M_PTR) != 0 && rt_save_import(ld64(m + M_PTR), ld32(m + M_SIZE).to_u64(), gci)
+}
+
+/// Save `k` as a GCI file; empty if the card is damaged there.
+@overflow(wrap)
+fn rt_save_export(p: u64, size: u64, k: u64) -> Vec<u8> needs { std.Unsafe } {
+    let d = rt_card_table(p, 1)
+    let b = rt_card_table(p, 3)
+    if d == 0 || b == 0 || k >= RT_CARD_FILES { return [] }
+    let e = d + k * 64
+    if ld32(e) == 0xFFFF_FFFF { return [] }
+    let out = bytes_at(e, 64)
+    let at = rt_be16_at(e + 0x36)
+    for _ in 0..rt_be16_at(e + 0x38) {
+        if at < 5 || (at.to_u64() + 1) * 0x2000 > size { return [] }
+        for v in bytes_at(p + at.to_u64() * 0x2000, 0x2000) { out.push(v) }
+        at = rt_be16_at(b + at.to_u64() * 2)
+    }
+    out
+}
+
+/// Adds a GCI file. False, with the card as it was, if it isn't one, is there already or doesn't fit.
+@overflow(wrap)
+fn rt_save_import(p: u64, size: u64, gci: [u8]) -> bool needs { std.Unsafe, Host } {
+    let d = rt_card_table(p, 1)
+    let b = rt_card_table(p, 3)
+    if d == 0 || b == 0 || gci.len() < 64 + 0x2000 { return false }
+    let n = gci[0x38].to_u32() << 8 | gci[0x39].to_u32()
+    if gci.len() != 64 + n.to_u64() * 0x2000 || n > rt_be16_at(b + 6) { return false }
+    let dir = Host.zeroed(0x4000)
+    if dir == 0 { return false }
+    let bat = dir + 0x2000
+    mem_copy(dir, d, 0x2000)
+    mem_copy(bat, b, 0x2000)
+    let free = RT_CARD_FILES
+    for k in 0..RT_CARD_FILES {
+        let e = dir + k * 64
+        if ld32(e) == 0xFFFF_FFFF {
+            if free == RT_CARD_FILES { free = k }
+            continue
+        }
+        // A save is known by its game, maker and file name.
+        let same = true
+        for i in 0..40u64 { if i != 6 && i != 7 && ld8(e + i) != gci[i] { same = false } }
+        if same { return false }
+    }
+    if free == RT_CARD_FILES { return false }
+    let blocks = (size / 0x2000).to_u32()
+    let spots: Vec<u32> = []
+    for k in 5..blocks { if spots.len() < n.to_u64() && rt_be16_at(bat + k.to_u64() * 2) == 0 { spots.push(k) } }
+    if spots.len() < n.to_u64() { return false }
+    let e = dir + free * 64
+    for i in 0..64u64 { st8(e + i, gci[i]) }
+    be16_to(e + 0x36, spots[0])
+    for i in 0..n.to_u64() {
+        be16_to(bat + spots[i].to_u64() * 2, if i + 1 < n.to_u64() { spots[i + 1] } else { RT_NO_BLOCK })
+        for q in 0..0x2000u64 { st8(p + spots[i].to_u64() * 0x2000 + q, gci[64 + i * 0x2000 + q]) }
+    }
+    be16_to(bat + 6, rt_be16_at(bat + 6) - n)
+    be16_to(bat + 8, spots[n.to_u64() - 1])
+    // The data went first and the old tables still stand, so a crash in between loses nothing.
+    rt_card_commit(p, 3, b, bat)
+    rt_card_commit(p, 1, d, dir)
+    true
+}

@@ -978,7 +978,7 @@ fn mtl_show_done(m: u64) -> bool needs { std.Unsafe, Pool } {
 /// Ends the picture and puts it on the window, if there is one.
 fn mtl_show_end(g: u64) needs { std.Unsafe, Pool } {
     let m = ld64(g + GL_METAL)
-    if !mtl_show_done(m) { return }
+    if !mtl_show_done(m) && ld64(m + MT_DRAWABLE) == 0 { return }
     if ld64(m + MT_DRAWABLE) != 0 {
         Pool.mtl_present(mtl_buffer(m), ld64(m + MT_DRAWABLE))
         mtl_throw(m, ld64(m + MT_DRAWABLE))

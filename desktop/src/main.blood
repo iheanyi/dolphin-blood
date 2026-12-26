@@ -42,12 +42,12 @@ const STREAMING: i32 = 1
 const QUIT: u32 = 0x100
 const KEY_DOWN: u32 = 0x300
 
-struct Options { path: str, shot: str, shot_at: u32, pal: bool, threads: Option<u32>, saves: str, splash: bool, renderer: str, scale: u32 }
+struct Options { path: str, shot: str, shot_at: u32, pal: bool, threads: Option<u32>, saves: str, splash: bool, renderer: str, scale: u32, film: str, press: (u32, u32) }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let args = std.os.args()
     let home = std.sys.Env.var("HOME") ?? "."
-    let o = Options { path: "", shot: "", shot_at: 0, pal: false, threads: .None, saves: "$home/.dolphin-blood", splash: true, renderer: "software", scale: 2 }
+    let o = Options { path: "", shot: "", shot_at: 0, pal: false, threads: .None, saves: "$home/.dolphin-blood", splash: true, renderer: "software", scale: 2, film: "", press: (0, 0) }
     let k: u64 = 0
     while k < args.len() {
         let a = args[k].clone()
@@ -69,6 +69,13 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         } else if a == "--scale" && more {
             o.scale = (std.num.parse_u64(args[k]) ?? 1).to_u32()
             k += 1
+        } else if a == "--film" && more {
+            // Every picture the window shows, as files named by the milliseconds since the start.
+            o.film = args[k].clone()
+            k += 1
+        } else if a == "--press" && k + 1 < args.len() {
+            o.press = ((std.num.parse_u64(args[k]) ?? 0).to_u32(), gekko.base16(args[k + 1]))
+            k += 2
         } else if a == "--no-splash" {
             o.splash = false
         } else if a == "--pal" {
@@ -127,7 +134,7 @@ fn open_screen(c: gekko.Cpu, o: Options) -> Screen needs { std.Unsafe, gekko.Hos
         let layer = if window != 0 { Sdl.SDL_Metal_GetLayer(Sdl.SDL_Metal_CreateView(window)) } else { 0 }
         // As below, and 8 for Metal.
         if layer != 0 && gekko.gl_start(c, 1, o.scale, if o.renderer == "metal" { 8 } else { 14 }, std.bytes.of_str(o.saves)) {
-            gekko.mtl_to_window(c, layer, o.shot_at != 0)
+            gekko.mtl_to_window(c, layer, o.shot_at != 0 || o.film != "")
             return Screen { window, ren: 0, sizes, metal: true }
         }
         std.sys.Stdio.eprintln("no usable Metal, so drawing without it")
@@ -158,9 +165,13 @@ fn screen_size(s: Screen) -> (i32, i32) needs { std.Unsafe, Sdl } {
     (gekko.ld32(s.sizes).to_i32(), gekko.ld32(s.sizes + 4).to_i32())
 }
 
+fn film(o: Options, c: gekko.Cpu, w: i32, h: i32) needs { std.Unsafe, gekko.Host, gekko.Pool, std.sys.Stdio, std.sys.Fs } {
+    std.sys.Fs.write("${o.film}${gekko.Host.millis()}.ppm", gekko.gl_shot(c, w.to_u32(), h.to_u32())) catch { _ => std.sys.Stdio.eprintln("could not write the film") }
+}
+
 /// Shows the loading screen while the game starts. The machine stops when it has something to show, until
 /// the loading screen is over; any key ends it. False if the window was closed.
-fn splash(mut j: gekko.Jit, s: Screen, event: u64, mut sound: Sound) -> bool needs { std.Unsafe, gekko.Host, gekko.Code, gekko.Pool, Sdl, Audio, Pads } {
+fn splash(mut j: gekko.Jit, s: Screen, o: Options, event: u64, mut sound: Sound) -> bool needs { std.sys.Stdio, std.sys.Fs, std.Unsafe, gekko.Host, gekko.Code, gekko.Pool, Sdl, Audio, Pads } {
     let c = j.machine()
     let p = gekko.splash_open()
     let ren = s.ren
@@ -179,7 +190,7 @@ fn splash(mut j: gekko.Jit, s: Screen, event: u64, mut sound: Sound) -> bool nee
         if !ready {
             gekko.run_jit(mut j, gekko.get(c, gekko.H_FRAMES) + 1)
             play(mut sound, c)
-            ready = gekko.showing(c)
+            ready = if ren != 0 { gekko.showing(c) } else { gekko.gl_showing(c) }
         }
         let n = ((std.perf.now_ns() - from) * 60 / 1_000_000_000).to_u32()
         if ready && n >= gekko.SPLASH_FRAMES - 20 || n > 600 { left -= 1 }
@@ -192,6 +203,7 @@ fn splash(mut j: gekko.Jit, s: Screen, event: u64, mut sound: Sound) -> bool nee
         } else {
             let (w, h) = screen_size(s)
             let _ = gekko.gl_present_rgba(c, p, gekko.SPLASH_W, gekko.SPLASH_H, w, h)
+            if o.film != "" { film(o, c, w, h) }
             show_screen(c, s)
         }
         // To the next sixtieth of a second.
@@ -220,7 +232,7 @@ fn show(mut j: gekko.Jit, o: Options) -> u8 needs { std.Unsafe, gekko.Host, gekk
     let size = (0u32, 0u32)
     let full = false
     let sound = open_sound()
-    if o.splash && o.shot_at == 0 && !splash(mut j, screen, event, mut sound) { return 0 }
+    if o.splash && o.shot_at == 0 && !splash(mut j, screen, o, event, mut sound) { return 0 }
     let due = std.perf.now_ns()
     let field: u32 = 0
     while !gekko.stopped(c) {
@@ -246,6 +258,8 @@ fn show(mut j: gekko.Jit, o: Options) -> u8 needs { std.Unsafe, gekko.Host, gekk
         }
         if down(keys, 41) { break }
         send_pads(c, ports, keys)
+        let at_field = gekko.get(c, gekko.H_FRAMES)
+        if at_field >= o.press.0 && at_field < o.press.0 + 8 && o.press.0 != 0 { gekko.set_pad(c, 0, o.press.1, 0x8080_0000, 0) }
         field += 1
         gekko.run_jit(mut j, gekko.get(c, gekko.H_FRAMES) + 1)
         gekko.log_field(c)
@@ -266,6 +280,7 @@ fn show(mut j: gekko.Jit, o: Options) -> u8 needs { std.Unsafe, gekko.Host, gekk
                 std.sys.Fs.write(o.shot, gekko.gl_shot(c, w.to_u32(), h.to_u32())) catch { _ => std.sys.Stdio.eprintln("could not save ${o.shot}") }
                 break
             }
+            if there && o.film != "" { film(o, c, w, h) }
             if there { show_screen(c, screen) }
             let then = std.perf.now_ns()
             if due > then { Sdl.SDL_DelayPrecise(due - then) }
