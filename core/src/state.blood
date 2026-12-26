@@ -2,7 +2,9 @@
 /// and hardware callbacks share one layout.
 namespace gekko
 
-/// Handle to a running machine: `st` is the state block, `mem` the 4 GiB guest address arena.
+/// Handle to a running machine: `st` is the state block, `mem` the emulator's view of guest memory:
+/// physical addresses, plus RAM at 0x80000000 and 0xC0000000. The guest's own accesses go through
+/// `mmu.blood` instead of the functions here.
 @derive(Copy) pub struct Cpu { st: u64, mem: u64 }
 
 // State block layout, in bytes. `jit.blood` addresses these directly.
@@ -28,6 +30,17 @@ pub const O_DECAT: u64 = 0x308 // u64 time base at which DEC crosses zero
 pub const O_DECPEND: u64 = 0x310
 pub const O_TABLE: u64 = 0x318 // u64 JIT block table
 pub const O_FPCR: u64 = 0x320 // host FPCR matching the guest FPSCR
+// 0x328 to 0x364 belong to `jit.blood`; the rest up to 0x400 is what `mmu_mode` points at the tables in use.
+pub const O_MMU: u64 = 0x368 // u64 host tables of `mmu.blood`
+pub const O_BASE: u64 = 0x370 // u64 host address of guest address 0 for translated code
+pub const O_DMAP: u64 = 0x378 // u64 128 KiB block table for data
+pub const O_IMAP: u64 = 0x380 // and for instructions
+pub const O_SOFT: u64 = 0x388 // u64 x 3 page tables: reads, writes, writes of whole words
+pub const O_TABLES: u64 = 0x3A0 // u64 both JIT block tables; O_TABLE is the one in use
+pub const O_LINES: u64 = 0x3A8 // u64 which lines hold translated code
+pub const O_MEM: u64 = 0x3B0 // u64 the `mem` of this machine
+pub const O_EXC: u64 = 0x3B8 // nonzero when the instruction just run raised an exception
+pub const O_MMUON: u64 = 0x3BC // nonzero when failed translations raise exceptions
 pub const O_SPR: u64 = 0x400 // u32 x 1024
 pub const O_HW: u64 = 0x2000 // hardware registers, see `hw.blood`
 pub const STATE_SIZE: u64 = 0x200_0000 // GPU from 0x20000 (`gx.blood`), DSP from 0xC0_0000 (`dsp.blood`)

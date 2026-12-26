@@ -34,6 +34,9 @@ pub extern service Pool {
     fn gl_show_end() = "gl_show_end";
     fn gl_show_read(to: u64, w: i32, h: i32) = "gl_show_read";
     fn gl_compare(color: u64, depth: u64, six: u32, x: i32, y: i32, w: i32, h: i32, note: u32, about: u64) = "gl_compare";
+    // Not about threads, but wanted wherever guest code runs: see `mmu.blood`.
+    fn view_map(mem: u64, ea: u32, at: u32, len: u64, writable: i32) -> i32 = "host_arena_map";
+    fn zero_again(p: u64, len: u64) -> i32 = "host_zero_again";
 }
 pub extern service PoolSym { @c_symbol("gekko_work") fn work() -> std.ffi.CFn<fn(u64, u64, u32, u32)>; }
 

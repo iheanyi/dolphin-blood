@@ -70,13 +70,31 @@ for region in 'ntsc', 'pal':
 # Seek times depend on where the last read ended to the nearest sector, hence the slack.
 compare('disc', ref('disc.txt.gz'), run(dol('disctest.iso')), slack=20)
 
+# Address translation and exceptions, without and with Dolphin's MMU option. Dolphin's interpreter and its
+# translator disagree here and there; every result has to be what one of them gives. Its translator stops
+# early, when an interrupt it should take doesn't come. Where both raise an exception some instructions late
+# (alignment, illegal and privileged instructions), ours is on time as on hardware: those are `late`.
+late = {f'd{k:04x}' for k in [*range(0x122E, 0x1232), *range(0x1234, 0x1238), *range(0x1242, 0x1246), *range(0x1247, 0x124A), 0x1306, 0x2001, 0x2002, 0x2004, 0x2005, 0x200D, 0x200E, *range(0x2011, 0x2027, 3)]}
+for name, args in ('off', []), ('on', ['--mmu']):
+    jit, interp = bench(ref(f'mmu_{name}_jit.txt.gz')), bench(ref(f'mmu_{name}_int.txt.gz'))
+    runs = []
+    for how in [], ['--interp']:
+        got = bench(run('--fields', 100, *args, *how, dol('mmutest.dol')))
+        runs.append(got)
+        bad = sorted(k for k in interp if got.get(k) not in (interp[k], jit.get(k)))
+        report(f'MMU {name}' + (', interpreter' if how else ''), len(interp) == 1121 and set(bad) <= late,
+               f"{len(interp)} results, {sum(got.get(k) == v for k, v in interp.items())} as Dolphin's interpreter, {len(bad)} as neither {[k for k in bad if k not in late][:6]}")
+    t = run(*args, '--lockstep', 15000000, dol('mmutest.dol'))
+    report(f'MMU {name}, translator against interpreter', runs[0] == runs[1] and 'lockstep ok' in t, t.strip().splitlines()[-1][:120])
 a, b = lines(ref('gx.txt.gz')), lines(run(dol('gxtest.dol')))
 bad = sorted(k for k in a if a[k] != b.get(k))
 report('graphics', len(a) == 12500 and len(bad) <= 2, f'{len(a)} hashes, {len(bad)} differ {bad[:6]} (2 known)')
 
 # What a renderer hands back to the processor. Dolphin's software renderer ignores pixels written by the
 # processor and its Metal one rounds depths up, so ours has to agree with either. At six pixels both differ
-# because of that and what was drawn next.
+# because of that and what was drawn next. At six more (d0060 to d0062, d00d6 to d00d8), depth copied to a
+# texture, its software renderer has red and blue the other way round from Metal, and ours is as Metal but for
+# the rounding.
 sw, metal, ours, gl, fast = (bench(t) for t in (ref('gl_sw.txt.gz'), ref('gl_metal.txt.gz'), *(run('--fields', 900, '--renderer', r, dol('gltest.dol')) for r in ('software', 'gl', 'gl-fast'))))
 bad = [k for k in sw if ours.get(k) not in (sw[k], metal[k])]
 report('framebuffer access', len(sw) == 236 and len(bad) == len(set(bad) & {'d006a', 'd006c', 'd00a4', 'd00ae', 'd00e0', 'd00e2', 'd0060', 'd0061', 'd0062', 'd00d6', 'd00d7', 'd00d8'}), f'{len(sw)} results, {len(bad)} differ')
@@ -84,7 +102,7 @@ report('framebuffer access', len(sw) == 236 and len(bad) == len(set(bad) & {'d00
 bad = [k for k in sw if ours[k] != gl.get(k) and k not in ('d001c', 'd0092')]
 report('framebuffer access, OpenGL', not bad, f'{len(bad)} differ from the software renderer {bad[:6]}')
 def near(a, b): return abs(a - b) <= 1 or all(abs((a >> s & 255) - (b >> s & 255)) <= 1 for s in (0, 8, 16, 24))
-# In fast mode depths round differently, which two pixels here carry into 6-bit colours.
+# In fast mode depths round differently: two pixels show 0x400000, dithered to 6 bits, instead of 0x3fffff.
 bad = [k for k in sw if not near(gl.get(k, 0), fast.get(k, 99)) and k not in ('d00d7', 'd00d8')]
 report('framebuffer access, fast OpenGL', not bad, f'{len(bad)} differ by more than one step {bad[:6]}')
 
@@ -131,4 +149,6 @@ t = run('--lockstep', 100000, dol('bench.dol'))
 report('translator against interpreter', 'ok' in t.lower() and 'mismatch' not in t.lower(), t.strip().splitlines()[-1][:120])
 t = run('--fuzz', 1000, 7, dol('bench.dol'))
 report('random instructions', 'mismatch' not in t.lower(), t.strip().splitlines()[-1][:120])
+t = run('--mmu', '--fuzz', 10000, 5, dol('bench.dol'))
+report('random instructions in pages', 'fuzz ok' in t, t.strip().splitlines()[-1][:120])
 sys.exit(failed)

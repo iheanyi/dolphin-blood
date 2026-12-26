@@ -9,7 +9,7 @@ const SAVE_VERSION: u64 = 2
 const PAGE: u64 = 0x1000
 
 /// Parts of the state block that hold host addresses: (offset, length).
-const HOST_PARTS: [(u64, u64); 8] = [(GL_AT, 8), (O_TABLE, 8), (O_CB, 24), (G_CACHE, 8), (G_QUEUE, 8), (DISC, 0x100), (M, 16), (M + 256, 16)]
+const HOST_PARTS: [(u64, u64); 9] = [(GL_AT, 8), (O_TABLE, 8), (O_CB, 24), (O_MMU, O_SPR - O_MMU), (G_CACHE, 8), (G_QUEUE, 8), (DISC, 0x100), (M, 16), (M + 256, 16)]
 
 fn page_empty(p: u64) -> bool needs { std.Unsafe } {
     for k in 0..PAGE / 8 { if ld64(p + k * 8) != 0 { return false } }
@@ -67,6 +67,10 @@ pub fn save_state(c: Cpu) -> Vec<u8> needs { std.Unsafe, Pool } {
     save_pages(mut out, c.st, STATE_SIZE)
     save_pages(mut out, c.mem, RAM_SIZE.to_u64())
     save_pages(mut out, c.mem + 0xE000_0000, 0x4000)
+    // Memory that only games with an odd idea of the machine use. States from before this was saved end here.
+    save_pages(mut out, c.mem + RAM_SIZE.to_u64(), 0x80_0000)
+    save_pages(mut out, c.mem + 0x7E00_0000, 0x200_0000)
+    save_pages(mut out, c.mem + 0xE000_4000, 0x3_C000)
     out
 }
 
@@ -85,6 +89,11 @@ pub fn load_state(c: Cpu, b: [u8]) -> bool needs { std.Unsafe, Pool } {
     let k = load_pages(b, 24, c.st, STATE_SIZE)
     if k is .Some(n) { k = load_pages(b, n, c.mem, RAM_SIZE.to_u64()) }
     if k is .Some(n) { k = load_pages(b, n, c.mem + 0xE000_0000, 0x4000) }
+    if k is .Some(n) && n < b.len() {
+        k = load_pages(b, n, c.mem + RAM_SIZE.to_u64(), 0x80_0000)
+        if k is .Some(n) { k = load_pages(b, n, c.mem + 0x7E00_0000, 0x200_0000) }
+        if k is .Some(n) { k = load_pages(b, n, c.mem + 0xE000_4000, 0x3_C000) }
+    }
     let from: u64 = 0
     for h in HOST_PARTS {
         for i in 0..h.1 { st8(c.st + h.0 + i, kept[from + i]) }
@@ -95,6 +104,7 @@ pub fn load_state(c: Cpu, b: [u8]) -> bool needs { std.Unsafe, Pool } {
     gx_dirty(c)
     for k in 0..16u64 { put64(c, R_SEEN + k * 8, 0) }
     cache_stale(c)
+    mmu_refresh(c)
     put(c, O_FLUSH, 1)
     k is .Some(_)
 }
