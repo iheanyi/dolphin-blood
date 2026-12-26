@@ -238,11 +238,15 @@ pub fn rt_disc_eject(c: Cpu) needs { std.Unsafe, Pool } {
 fn rt_disc_ready(c: Cpu, path: str) -> bool needs { std.Unsafe, Host, Pool } {
     let p = Host.file_map(std.bytes.of_str(path))
     let n = Host.file_size()
-    if p == 0 || !is_disc(p, n) { return false }
+    if p == 0 { return false }
     rt_reader_idle(c)
     let old: [u64; 32] = [0; 32]
-    for k in 0..32u64 { old[k] = get64(c, DISC + k * 8) }
-    let ok = blob_open(c, p, n)
+    for k in 0..32u64 {
+        old[k] = get64(c, DISC + k * 8)
+        put64(c, DISC + k * 8, 0)
+    }
+    let ok = app_blob_open(c, p, n)
+    if ok { app_blob_close(c, RT_NEXT) }
     for k in 0..32u64 {
         if ok { put64(c, RT_NEXT + k * 8, get64(c, DISC + k * 8)) }
         put64(c, DISC + k * 8, old[k])

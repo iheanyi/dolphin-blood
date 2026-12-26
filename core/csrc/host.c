@@ -43,6 +43,8 @@ uint64_t host_zeroed(uint64_t len) {
   void *p = mmap(0, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
   return p == MAP_FAILED ? 0 : (uint64_t)p;
 }
+// Gives back what `host_zeroed`, `host_file_map` or `host_card_map` returned.
+void host_unmap(uint64_t p, uint64_t len) { if (p) munmap((void *)p, len); }
 // Zeroes whole pages that `host_zeroed` returned by handing them back to the system.
 int32_t host_zero_again(uint64_t p, uint64_t len) {
   return mmap((void *)p, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0) != MAP_FAILED;
@@ -126,7 +128,7 @@ void host_log(uint64_t p, uint64_t n) {
 }
 
 // Maps a file read-only. Returns its address (0 on failure) and leaves its size for host_file_size.
-static uint64_t file_size;
+static _Thread_local uint64_t file_size;
 uint64_t host_file_map(const uint8_t *path, size_t n) {
   char name[4096];
   struct stat st;
@@ -147,7 +149,7 @@ uint64_t host_file_size(void) { return file_size; }
 
 // Maps a memory card file for reading and writing, creating it `len` bytes long if it is missing.
 // host_file_size gives its length and host_file_new whether it was created.
-static int32_t file_new;
+static _Thread_local int32_t file_new;
 uint64_t host_card_map(const uint8_t *path, size_t n, uint64_t len) {
   char name[4096];
   struct stat st;

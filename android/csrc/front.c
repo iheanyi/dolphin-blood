@@ -12,9 +12,12 @@
 
 extern int32_t gekko_run(const uint8_t *path, size_t, const uint8_t *saves, size_t, const uint8_t *name, size_t, int32_t pal, int32_t renderer, int32_t scale);
 
+// What Java asks for without a game: see `app` in main.blood. The answer comes through front_answer.
+extern void gekko_app(int32_t what, const uint8_t *path, size_t, const uint8_t *data, size_t, int32_t n);
+
 static JavaVM *vm;
 static jobject screen;  // the GameActivity
-static jmethodID m_say, m_rumble;
+static jmethodID m_say, m_rumble, m_want_disc;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 static ANativeWindow *window;
@@ -24,6 +27,8 @@ static uint32_t pads[4][3] = {{1, 0x00808080u, 0x80800000u}};
 static uint32_t tapped[4];
 static uint32_t asked;
 static int paused, fast;
+static int options[3];  // language, component cable, interpreted sound
+static int next_disc = -1;  // the file of the disc to change to
 static pthread_t runner;
 static int running;
 
@@ -64,6 +69,26 @@ void front_say(const uint8_t *s, size_t n) {
   jstring t = (*e)->NewStringUTF(e, b);
   (*e)->CallVoidMethod(e, screen, m_say, t);
   (*e)->DeleteLocalRef(e, t);
+}
+
+int32_t front_option(uint32_t k) { return options[k]; }
+int32_t front_disc(void) {
+  pthread_mutex_lock(&lock);
+  int fd = next_disc;
+  pthread_mutex_unlock(&lock);
+  return fd;
+}
+void front_want_disc(uint32_t now) {
+  JNIEnv *e = env_here();
+  (*e)->CallVoidMethod(e, screen, m_want_disc, (jint)now);
+}
+static _Thread_local uint8_t *answer;
+static _Thread_local size_t answer_len;
+void front_answer(const uint8_t *b, size_t n) {
+  free(answer);
+  answer = malloc(n + 1);
+  answer_len = n;
+  if (answer) memcpy(answer, b, n);
 }
 
 static inline uint32_t clip(int v) { return v < 0 ? 0 : v > 255 ? 255 : (uint32_t)v; }
@@ -174,6 +199,7 @@ static void j_start(JNIEnv *e, jobject self, jstring path, jstring saves, jstrin
   jclass k = (*e)->GetObjectClass(e, self);
   m_say = (*e)->GetMethodID(e, k, "say", "(Ljava/lang/String;)V");
   m_rumble = (*e)->GetMethodID(e, k, "rumble", "(IZ)V");
+  m_want_disc = (*e)->GetMethodID(e, k, "wantDisc", "(I)V");
   struct job *j = malloc(sizeof *j);
   *j = (struct job){text(e, path), text(e, saves), text(e, name), pal, renderer, scale};
   pthread_attr_t a;
@@ -217,6 +243,29 @@ static void j_pause(JNIEnv *e, jobject self, jboolean on) {
   pthread_mutex_unlock(&lock);
 }
 static void j_fast(JNIEnv *e, jobject self, jboolean on) { fast = on; }
+static void j_options(JNIEnv *e, jobject self, jint language, jboolean component, jboolean lle) {
+  options[0] = language, options[1] = component, options[2] = lle;
+}
+static void j_disc(JNIEnv *e, jobject self, jint fd) {
+  pthread_mutex_lock(&lock);
+  next_disc = fd;
+  asked |= 64;
+  pthread_mutex_unlock(&lock);
+}
+static jbyteArray j_call(JNIEnv *e, jclass self, jint what, jstring path, jbyteArray data, jint n) {
+  char *p = text(e, path);
+  jsize len = data ? (*e)->GetArrayLength(e, data) : 0;
+  uint8_t *b = malloc((size_t)len + 1);
+  if (len) (*e)->GetByteArrayRegion(e, data, 0, len, (jbyte *)b);
+  gekko_app(what, (uint8_t *)p, strlen(p), b, (size_t)len, n);
+  free(b);
+  free(p);
+  jbyteArray r = 0;
+  if (answer && (r = (*e)->NewByteArray(e, (jsize)answer_len))) (*e)->SetByteArrayRegion(e, r, 0, (jsize)answer_len, (jbyte *)answer);
+  free(answer);
+  answer = 0;
+  return r;
+}
 
 int32_t front_on_load(uint64_t v) {
   vm = (JavaVM *)v;
@@ -225,8 +274,12 @@ int32_t front_on_load(uint64_t v) {
   static const JNINativeMethod m[] = {
       {"start", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZII)V", j_start}, {"stop", "()V", j_stop},
       {"surface", "(Landroid/view/Surface;)V", j_surface}, {"pad", "(IZII)V", j_pad},
-      {"ask", "(I)V", j_ask}, {"pause", "(Z)V", j_pause}, {"fast", "(Z)V", j_fast}};
+      {"ask", "(I)V", j_ask}, {"pause", "(Z)V", j_pause}, {"fast", "(Z)V", j_fast},
+      {"options", "(IZZ)V", j_options}, {"disc", "(I)V", j_disc}};
   jclass k = (*e)->FindClass(e, "org/dolphinblood/GameActivity");
   if (!k || (*e)->RegisterNatives(e, k, m, sizeof m / sizeof *m) != 0) return -1;
+  static const JNINativeMethod call = {"call", "(ILjava/lang/String;[BI)[B", j_call};
+  k = (*e)->FindClass(e, "org/dolphinblood/Core");
+  if (!k || (*e)->RegisterNatives(e, k, &call, 1) != 0) return -1;
   return JNI_VERSION_1_6;
 }
