@@ -8,17 +8,18 @@ namespace gekko
 
 const SP_LONGEST: u32 = 1500 // instructions in a lap
 const SP_SHORTEST: u32 = 2000 // cycles left in a slice that are worth a look
-const SP_LOOPS: u64 = 256
+const SP_LOOPS: u64 = 1024
 const SP_UNBROKEN: u32 = 90 // instructions without a jump; from 100 on the JIT would split the block
 
-/// What starting at `pc` led to: a lap of `length` cycles that depends on `cells`, pairs of a host address
-/// and the 8 bytes there, or no lap (`length` 0) `fails` times, not to be tried for `rest` more visits.
-struct SpLoop { pc: u32, length: u32, fails: u32, rest: u32, cells: Vec<u64> }
+/// What starting at `pc` with stack pointer `sp` led to: a lap of `length` cycles that depends on `cells`,
+/// pairs of a host address and the 8 bytes there, or no lap (`length` 0) `fails` times. It isn't worth
+/// trying for `rest` more visits.
+struct SpLoop { pc: u32, sp: u32, length: u32, fails: u32, rest: u32, cells: Vec<u64> }
 pub struct SpIdle { loops: Vec<SpLoop>, log: Vec<u64> }
 
 fn SpIdle.new() -> SpIdle {
     let loops: Vec<SpLoop> = []
-    for _ in 0..SP_LOOPS { loops.push(SpLoop { pc: 0, length: 0, fails: 0, rest: 0, cells: [] }) }
+    for _ in 0..SP_LOOPS { loops.push(SpLoop { pc: 0, sp: 0, length: 0, fails: 0, rest: 0, cells: [] }) }
     SpIdle { loops, log: [] }
 }
 
@@ -28,38 +29,36 @@ fn sp_skip(mut s: SpIdle, c: Cpu) needs { std.Unsafe, Pool } {
     let left = get(c, O_DOWN)
     if left.to_i32() < SP_SHORTEST.to_i32() || get(c, O_DECPEND) != 0 || get(c, O_FLUSH) != 0 || get(c, O_STOP) != 0 || get(c, O_PMI) != 0 || irq_line(c) { return }
     let pc = get(c, O_PC)
-    let k = ((pc >> 2 ^ pc >> 10) & 255).to_u64()
-    if s.loops[k].pc != pc {
-        s.loops[k].pc = pc
-        s.loops[k].length = 0
-        s.loops[k].fails = 0
-        s.loops[k].rest = 0
+    let sp = gpr(c, 1)
+    let k = ((pc >> 2 ^ pc >> 11 ^ sp >> 3 ^ sp >> 12).to_u64() * 0x9E37_79B9 >> 12) % SP_LOOPS
+    sp_visit(mut s.loops[k], mut s.log, c, pc, sp, left)
+}
+@overflow(wrap)
+fn sp_visit(mut l: SpLoop, mut log: Vec<u64>, c: Cpu, pc: u32, sp: u32, left: u32) needs { std.Unsafe, Pool } {
+    if l.pc != pc || l.sp != sp {
+        // Busy code comes by most places once, so the first visit is only noted.
+        l.pc = pc
+        l.sp = sp
+        l.length = 0
+        l.fails = 0
+        l.rest = 0
+        return
     }
-    if s.loops[k].length == 0 || !sp_same(s.loops[k].cells) {
-        if s.loops[k].rest != 0 {
-            s.loops[k].rest -= 1
+    if l.length == 0 || !sp_same(l.cells) {
+        if l.rest != 0 {
+            l.rest -= 1
             return
         }
-        let n = sp_lap(mut s.log, c)
-        s.loops[k].length = n
-        if n == 0 {
-            s.loops[k].fails = std.num.min(s.loops[k].fails + 1, 8)
-            s.loops[k].rest = 1 << s.loops[k].fails
+        l.length = sp_lap(mut log, c)
+        if l.length == 0 {
+            l.fails = std.num.min(l.fails + 1, 8)
+            l.rest = 1 << l.fails
             return
         }
-        s.loops[k].fails = 0
-        s.loops[k].cells.clear()
-        let at: u64 = 0
-        while at < s.log.len() {
-            if !sp_seen(s.loops[k].cells, s.log[at]) {
-                s.loops[k].cells.push(s.log[at])
-                s.loops[k].cells.push(s.log[at + 1])
-            }
-            at += 2
-        }
+        l.fails = 0
+        std.mem.swap(mut l.cells, mut log)
     }
-    let n = s.loops[k].length
-    put(c, O_DOWN, left - (left - 1) / n * n)
+    put(c, O_DOWN, left - (left - 1) / l.length * l.length)
 }
 
 @overflow(wrap)
@@ -70,15 +69,6 @@ fn sp_same(cells: [u64]) -> bool needs { std.Unsafe } {
         i += 2
     }
     true
-}
-@overflow(wrap)
-fn sp_seen(cells: [u64], at: u64) -> bool {
-    let i: u64 = 0
-    while i < cells.len() {
-        if cells[i] == at { return true }
-        i += 2
-    }
-    false
 }
 @inline(always) fn sp_note(mut log: Vec<u64>, at: u64) needs { std.Unsafe } {
     log.push(at & ~7u64)
@@ -99,13 +89,18 @@ fn sp_lap(mut log: Vec<u64>, c: Cpu) -> u32 needs { std.Unsafe, Pool } {
     let n: u32 = 0
     let unbroken: u32 = 0
     let back = false
+    let text: u64 = 0 // host address of the code - guest address, in the 128 KiB around `last`
+    let last: u32 = 0
     while !back && n < SP_LONGEST {
         let pc = get(c, O_PC)
         // Other ways to reach memory have tables that a lap could change.
         if (get(c, O_MSR) & 0x30) != 0x30 { break }
-        let p = sp_at(mut log, c, O_IMAP, pc)
-        if p == 0 { break }
-        let i = ld32(p).swap_bytes()
+        if text == 0 || (pc ^ last) >> 17 != 0 {
+            text = sp_at(mut log, c, O_IMAP, pc) - pc.to_u64()
+            if text + pc.to_u64() == 0 { break }
+        }
+        last = pc
+        let i = ld32(text + pc.to_u64()).swap_bytes()
         if !sp_plain(mut log, c, i) { break }
         step(c)
         n += 1
@@ -113,7 +108,7 @@ fn sp_lap(mut log: Vec<u64>, c: Cpu) -> u32 needs { std.Unsafe, Pool } {
         unbroken = if to == pc + 4 { unbroken + 1 } else { 0 }
         if unbroken > SP_UNBROKEN { break }
         // The JIT gives up the rest of the slice in the smallest waiting loops.
-        if to <= pc && (i >> 26 == 16 || i >> 26 == 18) && (to == pc || busy_wait(p - pc.to_u64(), to, pc)) { break }
+        if to <= pc && (i >> 26 == 16 || i >> 26 == 18) && (to == pc || busy_wait(text, to, pc)) { break }
         back = to == start && sp_same(log[0..regs])
     }
     put(c, O_DOWN, down)
