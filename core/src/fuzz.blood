@@ -30,7 +30,7 @@ fn target(mut r: Rng) -> u32 {
 }
 
 /// One of eight float registers, four of which translated code keeps in memory.
-fn one_of_few(n: u32) -> u32 { if (n & 4) != 0 { 14 + (n & 3) } else { n & 3 } }
+fn sp_one_of_few(n: u32) -> u32 { if (n & 4) != 0 { 14 + (n & 3) } else { n & 3 } }
 
 /// `few`: mostly float instructions, which only use a few registers so that they work on each other's results.
 @overflow(wrap)
@@ -46,10 +46,10 @@ fn random_inst(mut r: Rng, few: bool) -> u32 {
     if few && pick(mut r, 3) != 0 { kind = 9 + pick(mut r, 4) }
     let k = pick(mut r, 32)
     if few && kind >= 9 && kind != 13 {
-        a = one_of_few(a)
-        b = one_of_few(b)
-        m = one_of_few(m)
-        k = one_of_few(k)
+        a = sp_one_of_few(a)
+        b = sp_one_of_few(b)
+        m = sp_one_of_few(m)
+        k = sp_one_of_few(k)
     }
     match kind {
         0 | 1 => {
@@ -96,7 +96,7 @@ fn random_inst(mut r: Rng, few: bool) -> u32 {
         13 => {
             match pick(mut r, 8) {
                 0 => 31 << 26 | d << 21 | 1 << 16 | 339 << 1 // XER
-                1 => FUZZ_MTXER
+                1 => SP_FUZZ_MTXER
                 2 => 31 << 26 | a << 21 | (16 + pick(mut r, 2)) << 16 | 28 << 11 | 467 << 1 // GQR0 or 1
                 _ => {
                     let x = CR_X[pick(mut r, 9).to_u64()]
@@ -135,10 +135,10 @@ fn random_word(mut r: Rng) -> u32 {
 }
 
 /// fctiw and fctiwz
-fn makes_int(i: u32) -> bool { i >> 26 == 63 && ((i >> 1 & 0x3FF) == 14 || (i >> 1 & 0x3FF) == 15) }
+fn sp_makes_int(i: u32) -> bool { i >> 26 == 63 && ((i >> 1 & 0x3FF) == 14 || (i >> 1 & 0x3FF) == 15) }
 /// Whether a register holds a NaN, an infinity or a value too small for a normal single, which translated
 /// code treats more simply, as Dolphin's does. `but`: a register that may hold one.
-fn any_odd(c: Cpu, but: u32) -> bool needs { std.Unsafe } {
+fn sp_any_odd(c: Cpu, but: u32) -> bool needs { std.Unsafe } {
     for k in 0..64u64 {
         let v = get64(c, O_PS + k * 8)
         let e = v & 0x7FF0_0000_0000_0000
@@ -148,7 +148,7 @@ fn any_odd(c: Cpu, but: u32) -> bool needs { std.Unsafe } {
 }
 
 // mtxer r13. Compares in translated code leave out XER[SO], so only a base address without it will do.
-const FUZZ_MTXER: u32 = 0x7DA1_03A6
+const SP_FUZZ_MTXER: u32 = 0x7DA1_03A6
 
 // In MMU mode the programs' code and data are in pages, some of them missing: a DSI exception skips the
 // instruction, an ISI exception marks the second code page valid.
@@ -230,7 +230,7 @@ pub fn fuzz(mut j: Jit, b: Cpu, rounds: u64, seed: u64) -> Option<u64> needs { s
         let last: u32 = 0
         for k in 0..len {
             // An integer in a float register is a NaN, where a program stops being compared.
-            if makes_int(last) {
+            if sp_makes_int(last) {
                 words.push(0x6000_0000)
                 continue
             }
@@ -241,11 +241,11 @@ pub fn fuzz(mut j: Jit, b: Cpu, rounds: u64, seed: u64) -> Option<u64> needs { s
                 last = 0
             } else {
                 last = random_inst(mut r, few)
-                words.push(if last == FUZZ_MTXER && !paged { 0x6000_0000 } else { last })
+                words.push(if last == SP_FUZZ_MTXER && !paged { 0x6000_0000 } else { last })
             }
         }
         words.push(0x4800_0000)
-        let int = if makes_int(last) { last >> 21 & 31 } else { 32 }
+        let int = if sp_makes_int(last) { last >> 21 & 31 } else { 32 }
         for k in 0..words.len() { for c in [a, b] { wr32(c, fuzz_real(code + k.to_u32() * 4), words[k]) } }
         for k in 0..32u32 {
             let v = if k == 13 || k == 31 { data } else { random_word(mut r) }
@@ -313,7 +313,7 @@ pub fn fuzz(mut j: Jit, b: Cpu, rounds: u64, seed: u64) -> Option<u64> needs { s
                 put(b, O_SLICE, 1)
                 put(b, O_DOWN, 1)
                 step(b)
-                odd = any_odd(b, int)
+                odd = sp_any_odd(b, int)
             }
             if !odd && (differs(a, b, code, len) || paged && fuzz_faults_differ(a, b, false)) {
                 std.sys.Stdio.eprintln("round $round, seed $seed, free run")
@@ -334,9 +334,9 @@ pub fn fuzz(mut j: Jit, b: Cpu, rounds: u64, seed: u64) -> Option<u64> needs { s
                 put(b, O_SLICE, 1)
                 put(b, O_DOWN, 1)
                 step(b)
-                odd = odd || any_odd(b, int)
+                odd = odd || sp_any_odd(b, int)
             }
-            if odd || any_odd(a, int) {
+            if odd || sp_any_odd(a, int) {
                 odd = true
                 break
             }
