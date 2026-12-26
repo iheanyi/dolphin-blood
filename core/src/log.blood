@@ -23,6 +23,8 @@ pub const BAD_READ: u32 = 6
 pub const BAD_WRITE: u32 = 7
 pub const BAD_ACCESS: u32 = 11
 pub const NOTE_RESET: u32 = 12
+pub const BAD_UCODE: u32 = 20
+pub const BAD_SOUND: u32 = 21
 
 /// Notes something once per different `a`, and again when it has happened 1,000 times.
 @overflow(wrap)
@@ -66,6 +68,8 @@ fn describe(kind: u32, a: u32, b: u32) -> str {
         7 => "write of ${hex8(b)} to hardware register ${hex8(a)}, which does nothing here",
         11 => "access to unmapped address ${hex8(a)}",
         12 => "the game asked for a reset",
+        20 => "unknown sound program with hash ${hex8(a)}, ${hex8(b)} bytes; running it on the DSP interpreter",
+        21 => "odd request $a to the sound program: ${hex8(b)}",
         _ => "note $kind ${hex8(a)} ${hex8(b)}",
     }
 }

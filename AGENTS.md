@@ -24,3 +24,5 @@ Blood 0.0.23, from experience:
 
 State lives in one block at `c.st`; offsets are constants such as `G_WORK + ...`. Anything there is in save
 states: raise `SAVE_VERSION` when it changes, and list host addresses in `HOST_PARTS`.
+
+Sound is high level unless `--dsp lle` is given. References made with the DSP interpreter need that option; `check.py` passes it by default. `guest/hlebuild.sh` builds the high-level sound tests.
