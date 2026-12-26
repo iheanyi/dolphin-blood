@@ -564,7 +564,7 @@ fn vk_objects(v: u64, t: u64) -> bool needs { std.Unsafe, Host, Pool } {
     st64(v + VKO_LAYOUT, vk_make(v, VKF_LAYOUT, vk_put(t, [30, 0, vk_two(0, 2), v + VKO_SET0, 1, push])))
     st64(v + VKO_PLAIN, vk_sampler(v, t, 1 << 31))
     st64(v + VKO_SMOOTH, vk_sampler(v, t, 0x30))
-    for k in 0..22u64 { st64(v + VKO_PASSES + k * 8, vk_pass_kind(v, t, k.to_u32(), 37)) }
+    for k in 0..VKP_WINDOW { st64(v + VKO_PASSES + k * 8, vk_pass_kind(v, t, k.to_u32(), 37)) }
     for k in 0..VK_SLOTS {
         let s = v + VKO_SLOTS + k * VKS_SIZE
         st64(s + VKS_FENCE, vk_make(v, VKF_FENCE, vk_put(t, [8, 0, 0])))
