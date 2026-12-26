@@ -11,6 +11,7 @@
 #include <GLES3/gl3.h>
 #endif
 #include <dlfcn.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -68,6 +69,24 @@ static void (*xTextureBarrier)(void);
 static void (*xGetProgramBinary)(GLuint, GLsizei, GLsizei *, GLenum *, void *);
 static void (*xProgramBinary)(GLuint, GLenum, const void *, GLsizei);
 static void (*xProgramParameteri)(GLuint, GLenum, GLint);
+
+// Writes a line to the game's log and the terminal, or Android's log.
+extern void host_log_line(const uint8_t *s, size_t n);
+static void tell(const char *f, ...) {
+  char b[8192];
+  va_list a;
+  va_start(a, f);
+  vsnprintf(b, sizeof b, f, a);
+  va_end(a);
+  host_log_line((const uint8_t *)b, strlen(b));
+#if defined(__ANDROID__)
+  static int (*write)(int, const char *, const char *);
+  if (!write) write = (int (*)(int, const char *, const char *))dlsym(dlopen("liblog.so", RTLD_NOW), "__android_log_write");
+  if (write) write(4, "dolphin-blood", b);
+#else
+  fprintf(stderr, "%s\n", b);
+#endif
+}
 
 // ---- Context ----------------------------------------------------------------------------------------
 
@@ -134,7 +153,16 @@ static int open_egl(const char *dir) {
   // Window and off-screen surfaces, OpenGL ES 3, 8 bits per colour.
   static const int32_t want[] = {0x3033, 5, 0x3040, 0x40, 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3038};
   static const int32_t version[] = {0x3098, 3, 0x3038}, small[] = {0x3057, 16, 0x3056, 16, 0x3038};
-  if (!choose(edpy, want, &econf, 1, &n) || n < 1) return 0;
+  // The deepest come first, but the picture has 8 bits per colour.
+  unsigned (*attribute)(void *, void *, int32_t, int32_t *) = (unsigned (*)(void *, void *, int32_t, int32_t *))dlsym(lib, "eglGetConfigAttrib");
+  void *all[64];
+  if (!choose(edpy, want, all, 64, &n) || n < 1) return 0;
+  econf = all[0];
+  for (int k = n - 1; k >= 0; k--) {
+    int32_t red = 0, samples = 0;
+    attribute(edpy, all[k], 0x3024, &red), attribute(edpy, all[k], 0x3031, &samples);
+    if (red == 8 && samples == 0) econf = all[k];
+  }
   ectx = context(edpy, econf, 0, version);
   esurf = pbuffer(edpy, econf, small);
   return ectx && eMakeCurrent(edpy, esurf, esurf, ectx);
@@ -193,7 +221,7 @@ static GLuint framebuffer(GLuint color, GLuint depth) {
   xBindFramebuffer(GL_FRAMEBUFFER, f);
   xFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color, 0);
   if (depth) xFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth, 0);
-  if (xCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) fprintf(stderr, "gl: framebuffer %x\n", xCheckFramebufferStatus(GL_FRAMEBUFFER));
+  if (xCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) tell("gl: framebuffer %x", xCheckFramebufferStatus(GL_FRAMEBUFFER));
   return f;
 }
 
@@ -230,7 +258,7 @@ static GLuint compile(GLenum kind, const char *src, GLint n) {
   if (ok) return s;
   if (quietly) return xDeleteShader(s), 0;
   xGetShaderInfoLog(s, sizeof failure, 0, failure);
-  fprintf(stderr, "gl: shader failed\n%s\n%.*s\n", failure, (int)n, src);
+  tell("gl: shader failed\n%s\n%.*s", failure, (int)n, src);
   xDeleteShader(s);
   return 0;
 }
@@ -302,7 +330,7 @@ static GLuint link_program(const char *vs, size_t vn, const char *fs, size_t fn)
   xGetProgramiv(p, GL_LINK_STATUS, &ok);
   if (!ok) {
     xGetProgramInfoLog(p, sizeof failure, 0, failure);
-    fprintf(stderr, "gl: link failed\n%s\n%.*s\n", failure, (int)fn, fs);
+    tell("gl: link failed\n%s\n%.*s", failure, (int)fn, fs);
     return xDeleteProgram(p), 0;
   }
   if (h) keep(h, p);
@@ -328,7 +356,7 @@ static int takes(const char *extension, const char *rest) {
   }
   if (v) xDeleteShader(v);
   if (f) xDeleteShader(f);
-  if (!ok) fprintf(stderr, "gl: %s is announced but refused\n", extension);
+  if (!ok) tell("gl: %s is announced but refused", extension);
   return ok;
 }
 
@@ -409,7 +437,7 @@ uint32_t gl_open(uint32_t how, uint32_t times, const uint8_t *dir, size_t dir_le
   if (how == 0 && !open_egl("")) return 0;
 #endif
 #define LOAD(r, n, p) \
-  if (!(x##n = (r(*) p)load("gl" #n))) return fprintf(stderr, "gl: no gl%s\n", #n), 0;
+  if (!(x##n = (r(*) p)load("gl" #n))) return tell("gl: no gl%s", #n), 0;
   GL_FUNCS(LOAD)
   if (dir_len < sizeof cache_dir) memcpy(cache_dir, dir, dir_len), cache_dir[dir_len] = 0;
   caps = 0;
@@ -504,8 +532,8 @@ uint32_t gl_open(uint32_t how, uint32_t times, const uint8_t *dir, size_t dir_le
   xDisable(0x0BD0);  // GL_DITHER
   xPixelStorei(GL_PACK_ALIGNMENT, 4);
   xPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-  while ((n = (GLint)xGetError())) fprintf(stderr, "gl: error %x while starting\n", n);
-  fprintf(stderr, "gl: %s, %s, capabilities %x, %dx\n", xGetString(GL_RENDERER), xGetString(GL_VERSION), caps, scale);
+  while ((n = (GLint)xGetError())) tell("gl: error %x while starting", n);
+  tell("gl: %s, %s, capabilities %x, %dx", xGetString(GL_RENDERER), xGetString(GL_VERSION), caps, scale);
   return caps | 1u << 31;
 }
 uint32_t gl_scale(void) { return (uint32_t)scale; }
@@ -855,7 +883,12 @@ void gl_show_memory(uint64_t at, uint32_t w, uint32_t h, uint32_t stride, uint32
   show(rgba ? &p_show : &p_yuyv, 0, 1, 1);
 }
 // Puts the picture on an Android window. Elsewhere the front end does it.
-void gl_show_end(void) { if (ewin) eSwapBuffers(edpy, esurf); }
+void gl_show_end(void) {
+  static uint32_t shown, told;
+  if (ewin) eSwapBuffers(edpy, esurf);
+  GLenum e = shown++ % 64 ? 0 : xGetError();
+  if (e && told++ < 8) tell("gl: error %x", e);
+}
 // Reads what the window will show, RGBA with the bottom row first.
 void gl_show_read(uint64_t to, int32_t w, int32_t h) { xReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, (void *)to); }
 

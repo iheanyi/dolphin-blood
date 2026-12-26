@@ -164,6 +164,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let threads: Option<u32> = .None
     let renderer = "software"
     let scale: u32 = 1
+    let programs = ""
     let fields: u32 = 0
     let shot = ""
     let splash = ""
@@ -249,6 +250,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             k += 2
             continue
         }
+        if args[k] == "--programs" && k + 1 < args.len() {
+            programs = args[k + 1].clone()
+            k += 2
+            continue
+        }
         if args[k] == "--scale" && k + 1 < args.len() {
             scale = (std.num.parse_u64(args[k + 1]) ?? 1).to_u32()
             k += 2
@@ -300,7 +306,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         return 0
     }
     if path == "" {
-        std.sys.Stdio.eprintln("usage: gekko [--interp] [--pal] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--sram FILE] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--renderer software|gl|gl-fast|both] [--scale N] [--hash] [--dsp hle|lle] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
+        std.sys.Stdio.eprintln("usage: gekko [--interp] [--pal] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--sram FILE] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--renderer software|gl|gl-fast|both] [--scale N] [--programs DIR] [--hash] [--dsp hle|lle] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
         return 2
     }
     provide { std.Unsafe } {
@@ -321,7 +327,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             if renderer != "software" {
                 // "both" draws with each and compares; "gl-fast" leaves filtering textures to the hardware.
                 let mode = (if renderer == "both" || renderer == "both-fast" { 1u32 } else { 0 }) | (if renderer == "gl-fast" { 6 } else if renderer == "both-fast" { 2 } else { 0 })
-                if !gl_start(c, 0, scale, mode, std.bytes.of_str("")) {
+                if !gl_start(c, 0, scale, mode, std.bytes.of_str(programs)) {
                     std.sys.Stdio.eprintln("no usable OpenGL")
                     return 1
                 }
