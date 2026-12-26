@@ -1621,7 +1621,7 @@ fn link(mut j: Jit, n: u32) needs { std.Unsafe, Host } {
 }
 
 /// Runs on the JIT until the guest stops or `fields` video fields pass (0 = no limit).
-pub fn run_jit(mut j: Jit, fields: u32) needs { std.Unsafe, Host, Code } {
+pub fn run_jit(mut j: Jit, fields: u32) needs { std.Unsafe, Host, Code, Pool } {
     let c = j.c
     while get(c, O_STOP) == 0 && (fields == 0 || get(c, H_FRAMES) < fields) {
         if get(c, O_DOWN).to_i32() <= 0 {

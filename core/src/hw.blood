@@ -18,6 +18,7 @@ const MAX_SLICE: u64 = 30888
 // Private state beside the 64 KiB register file.
 const H: u64 = O_HW + 0x10000
 const H_CAUSE: u64 = H
+const H_IRQ: u64 = RT + 32 // the external interrupt is waiting to be taken
 pub const H_FRAMES: u64 = H + 36 // completed fields
 pub const H_LOG: u64 = H + 48 // characters waiting in H_LOGBUF
 pub const H_LOGBUF: u64 = H + 0x100
@@ -29,18 +30,29 @@ fn w32(c: Cpu, off: u32, v: u32) needs { std.Unsafe } { st32(reg(c, off), v.swap
 fn r16(c: Cpu, off: u32) -> u32 needs { std.Unsafe } { ld16(reg(c, off)).swap_bytes().to_u32() }
 fn w16(c: Cpu, off: u32, v: u32) needs { std.Unsafe } { st16(reg(c, off), v.to_u16().swap_bytes()) }
 
-pub fn irq_line(c: Cpu) -> bool needs { std.Unsafe } { (get(c, H_CAUSE) & r32(c, 0x3004)) != 0 }
+/// Takes the external interrupt if there is one. Like Dolphin's it is taken once, and is there again when
+/// anything next changes a cause or the mask: some devices drop their line a while after they are told to,
+/// and a handler that has returned must not be entered again for that.
+pub fn irq_line(c: Cpu) -> bool needs { std.Unsafe } {
+    let on = get(c, H_IRQ) != 0
+    put(c, H_IRQ, 0)
+    on
+}
+fn irq_update(c: Cpu) needs { std.Unsafe } { put(c, H_IRQ, if (get(c, H_CAUSE) & r32(c, 0x3004)) != 0 { 1 } else { 0 }) }
 
 fn set_cause(c: Cpu, bit: u32, on: bool) needs { std.Unsafe } {
     let v = get(c, H_CAUSE)
     put(c, H_CAUSE, if on { v | bit } else { v & ~bit })
+    irq_update(c)
     if on { end_slice(c) }
 }
 
 @overflow(wrap)
 pub fn hw_reset(c: Cpu, pal: bool) needs { std.Unsafe, Host } {
     put(c, H_CAUSE, 0x1_0000)
+    w32(c, 0x3028, 0x1FF)
     w32(c, 0x302C, 0x2465_00B1)
+    w32(c, 0x3030, 0x0249_2492)
     vi_reset(c, pal)
     si_reset(c)
     exi_reset(c, pal)
@@ -118,6 +130,14 @@ pub fn mmio_write(c: Cpu, ea: u32, v: u32, n: u32) needs { std.Unsafe, Pool } {
         vi_write(c, o, v, n)
         return
     }
+    if o < 0x2000 {
+        gx_write(c, o, v, n)
+        return
+    }
+    if (o & 0xF000) == 0x3000 {
+        pi_write(c, o, v, n)
+        return
+    }
     // Two 16-bit halves of these 32-bit registers can be written separately.
     let old = r32(c, o & 0xFFFC)
     match n {
@@ -126,27 +146,45 @@ pub fn mmio_write(c: Cpu, ea: u32, v: u32, n: u32) needs { std.Unsafe, Pool } {
         _ => w32(c, o, v),
     }
     if !known_reg(o) { note(c, BAD_WRITE, ea, v) }
-    if o < 0x2000 {
-        gx_write(c, o, v)
-        return
-    }
     let word = o & 0xFFFC
-    if word == 0x3000 {
-        set_cause(c, v, false)
-    } else if word == 0x3004 {
-        end_slice(c)
-    } else if word == 0x300C || word == 0x3010 || word == 0x3014 {
-        w32(c, word, v & 0x03FF_FFE0)
-    } else if word == 0x3018 {
-        if (v & 1) != 0 { fifo_abort(c) }
-    } else if word == 0x3024 {
-        note(c, NOTE_RESET, v, 0)
-        put(c, O_STOP, 1)
-        end_slice(c)
-    } else if word >= 0x6400 && word <= 0x6440 {
+    if word >= 0x6400 && word <= 0x6440 {
         si_write(c, word, old)
     } else if word >= 0x6800 && word <= 0x6838 {
         exi_write(c, word, old)
+    }
+}
+
+/// A write to the processor interface, which only takes whole words.
+fn pi_write(c: Cpu, o: u32, v: u32, n: u32) needs { std.Unsafe, Pool } {
+    if n != 4 || !known_reg(o) {
+        note(c, BAD_WRITE, 0xCC00_0000 | o, v)
+        return
+    }
+    match o {
+        0x3000 => set_cause(c, v, false),
+        0x3004 => {
+            w32(c, o, v)
+            irq_update(c)
+            end_slice(c)
+        }
+        0x300C | 0x3010 | 0x3014 => w32(c, o, v & 0x03FF_FFE0),
+        0x3018 => {
+            if (v & 1) != 0 { fifo_abort(c) }
+        }
+        0x301C => w32(c, o, v & 7),
+        0x3024 => {
+            w32(c, o, v)
+            // Bit 2 holds the disc drive in reset, bit 0 the whole machine. DVDReset leaves bit 0 alone.
+            if (v & 4) == 0 { di_restart(c, true) }
+            if (v & 1) == 0 {
+                note(c, NOTE_RESET, v, 0)
+                put(c, O_STOP, 1)
+                end_slice(c)
+            }
+        }
+        0x3028 => w32(c, o, v & 0x3FF),
+        0x3030 => w32(c, o, v & 0x07FF_FFFF),
+        _ => (),
     }
 }
 
@@ -155,7 +193,7 @@ pub fn mmio_write(c: Cpu, ea: u32, v: u32, n: u32) needs { std.Unsafe, Pool } {
 /// Settles the finished slice: advances the beam and decrementer, delivers interrupts and grants
 /// the next slice. Slices never cross a half line or the decrementer deadline.
 @overflow(wrap)
-pub fn next_slice(c: Cpu) needs { std.Unsafe } {
+pub fn next_slice(c: Cpu) needs { std.Unsafe, Pool } {
     let now = cycles(c)
     put64(c, O_CYCLES, now)
     put(c, O_SLICE, 0)
@@ -163,6 +201,7 @@ pub fn next_slice(c: Cpu) needs { std.Unsafe } {
     let beam = vi_poll(c, now)
     let card = exi_poll(c, now)
     reset_poll(c, now)
+    let gpu = gpu_poll(c, now)
     let event = pe_poll(c, now)
     let audio = audio_poll(c, now)
     let disc = di_poll(c, now)
@@ -177,6 +216,7 @@ pub fn next_slice(c: Cpu) needs { std.Unsafe } {
     check_interrupts(c)
     put(c, O_PC, get(c, O_NPC))
     let grant = std.num.min(beam, card)
+    if gpu != 0 && gpu < grant { grant = gpu }
     if event != 0 && event < grant { grant = event }
     if audio < grant { grant = audio }
     if disc < grant { grant = disc }

@@ -67,6 +67,14 @@ pub fn di_reset(c: Cpu) needs { std.Unsafe } {
     put64(c, D_END, end)
 }
 
+/// Restarts the drive itself, which forgets the disc's ID, its streaming setup and its read-ahead. The
+/// registers here and any transfer under way stay as they are. `spin` starts the motor again.
+pub fn di_restart(c: Cpu, spin: bool) needs { std.Unsafe } {
+    for f in [D_STREAM, D_LASTTRACK, D_DTK, D_TRACKLEN, D_NEXTLEN, D_DTKLEN, D_BLOCKS, D_ERR] { put(c, f, 0) }
+    for f in [D_AUDIOAT, D_TRACK, D_NEXT, D_BUFSTART, D_BUFEND, D_BUFT0, D_BUFT1] { put64(c, f, 0) }
+    put(c, D_STATE, if !has_disc(c) { DS_OPEN } else if spin { DS_NOID } else { DS_CHANGED })
+}
+
 /// Leaves the drive as the boot ROM does once it has read the disc's header.
 pub fn di_booted(c: Cpu, stream: bool) needs { std.Unsafe } {
     put(c, D_STATE, DS_FRESH)

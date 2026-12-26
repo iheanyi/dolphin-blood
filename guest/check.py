@@ -64,6 +64,8 @@ for region in 'ntsc', 'pal':
 # Seek times depend on where the last read ended to the nearest sector, hence the slack.
 compare('disc', ref('disc.txt.gz'), run(dol('disctest.iso')), slack=20)
 
+compare('graphics FIFO', ref('fifo.txt.gz'), run('--fields', 600, dol('fifotest.dol')), slack=8)
+
 a, b = lines(ref('gx.txt.gz')), lines(run(dol('gxtest.dol')))
 bad = sorted(k for k in a if a[k] != b.get(k))
 report('graphics', len(a) == 12500 and len(bad) <= 2, f'{len(a)} hashes, {len(bad)} differ {bad[:6]} (2 known)')
