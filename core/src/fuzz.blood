@@ -156,7 +156,7 @@ pub fn fuzz(mut j: Jit, b: Cpu, rounds: u64, seed: u64) -> Option<u64> needs { s
             put(c, O_CA, ca)
             put(c, O_CTR, ctr)
             put(c, O_LR, cr)
-            put(c, O_MSR, 0x2032)
+            set_msr(c, 0x2032)
             put(c, O_PC, code)
             put(c, O_LINK, 0)
             put64(c, O_CYCLES, 0)

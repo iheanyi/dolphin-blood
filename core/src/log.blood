@@ -64,7 +64,7 @@ fn describe(kind: u32, a: u32, b: u32) -> str {
         5 => "disc read past the end at ${hex8(a)} x 4, ${hex8(b)} bytes",
         6 => "read of hardware register ${hex8(a)}, which does nothing here",
         7 => "write of ${hex8(b)} to hardware register ${hex8(a)}, which does nothing here",
-        11 => "access to unmapped address ${hex8(a)}",
+        11 => "${if (b & 0x1000) != 0 { "write to" } else { "read of" }} unmapped address ${hex8(a | b & 0xFFF)}",
         12 => "the game asked for a reset",
         _ => "note $kind ${hex8(a)} ${hex8(b)}",
     }

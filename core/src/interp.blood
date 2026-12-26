@@ -38,10 +38,11 @@ namespace gekko
 
 /// Enters the exception handler at `vec`; `ret` is where `rfi` will resume.
 pub fn raise(c: Cpu, vec: u32, ret: u32, bits: u32) needs { std.Unsafe } {
+    put(c, O_EXC, 1)
     let msr = get(c, O_MSR)
     set_spr(c, 26, ret)
     set_spr(c, 27, (msr & 0x87C0_FFFF) | bits)
-    put(c, O_MSR, ((msr & ~1u32) | (msr >> 16 & 1)) & ~0x0004_EF36u32)
+    set_msr(c, ((msr & ~1u32) | (msr >> 16 & 1)) & ~0x0004_EF36u32)
     put(c, O_NPC, vec)
 }
 
@@ -49,12 +50,22 @@ fn bad_opcode(c: Cpu, i: u32) needs { std.Unsafe } {
     note(c, BAD_OPCODE, i, 0)
     raise(c, 0x700, get(c, O_PC), 0x8_0000)
 }
+/// Alignment exception for an access to `ea`. Like Dolphin's, it leaves DSISR alone.
+fn misaligned(c: Cpu, ea: u32) needs { std.Unsafe } {
+    set_spr(c, 19, ea)
+    raise(c, 0x600, get(c, O_PC), 0)
+}
 
 /// Delivers a pending decrementer or external interrupt before the instruction at NPC.
 pub fn check_interrupts(c: Cpu) needs { std.Unsafe } {
     if (get(c, O_MSR) & 0x8000) == 0 { return }
     if irq_line(c) {
         raise(c, 0x500, get(c, O_NPC), 0)
+        return
+    }
+    if get(c, O_PMI) != 0 {
+        put(c, O_PMI, 0)
+        raise(c, 0xF00, get(c, O_NPC), 0)
         return
     }
     if get(c, O_DECPEND) != 0 {
@@ -98,19 +109,44 @@ fn read_spr(c: Cpu, n: u32) -> u32 needs { std.Unsafe } {
         22 => (get64(c, O_DECAT) - timebase(c)).to_u32(),
         268 | 284 => timebase(c).to_u32(),
         269 | 285 => (timebase(c) >> 32).to_u32(),
+        // Performance counters, under their own numbers and those for user mode.
+        953 | 954 | 957 | 958 | 937 | 938 | 941 | 942 => {
+            mmu_count(c)
+            spr(c, n | 16)
+        }
+        // IABR never shows its translation bit, and WPAR's "not empty" bit reads 0 as in Dolphin.
+        1010 | 921 => spr(c, n) & ~1u32,
         _ => spr(c, n),
     }
 }
 
+/// THRM1 and THRM2 compare the chip's temperature, always 42 degrees, with a threshold.
+fn thermal(c: Cpu, n: u32) needs { std.Unsafe } {
+    let v = spr(c, n) & 0xBFFF_FFFF
+    if (spr(c, 1022) & 1) != 0 && (v & 1) != 0 {
+        let limit = v >> 23 & 127
+        let hit = if (v & 4) != 0 { limit > 42 } else { limit < 42 }
+        v = (v & 0x7FFF_FFFF) | 0x4000_0000 | (if hit { 0x8000_0000u32 } else { 0 })
+    }
+    set_spr(c, n, v)
+}
+
 @overflow(wrap)
-fn write_spr(c: Cpu, n: u32, v: u32) needs { std.Unsafe } {
+fn write_spr(c: Cpu, n: u32, v: u32) needs { std.Unsafe, Pool } {
+    let old = spr(c, n)
     match n {
         1 => set_xer(c, v),
         8 => put(c, O_LR, v),
         9 => put(c, O_CTR, v),
         22 => {
+            // Software can trigger the interrupt by turning the top bit on.
+            if (read_spr(c, 22) >> 31) == 0 && v >> 31 != 0 { put(c, O_DECPEND, 1) }
             put64(c, O_DECAT, timebase(c) + v.to_u64())
             end_slice(c)
+        }
+        25 => {
+            set_spr(c, n, v)
+            mmu_segments(c)
         }
         284 => {
             let t = timebase(c)
@@ -120,58 +156,60 @@ fn write_spr(c: Cpu, n: u32, v: u32) needs { std.Unsafe } {
             let t = timebase(c)
             put64(c, O_TBADJ, get64(c, O_TBADJ) + ((v.to_u64() << 32) | (t & 0xFFFF_FFFF)) - t)
         }
-        287 => ()
+        268 | 269 | 287 => ()
+        920 => {
+            // Paired singles can be switched off, which translated code takes for granted.
+            set_spr(c, n, (v & 0xF0FF_0000) | (old & 0x0F00_0000))
+            if ((v ^ old) & 0xA000_0000) != 0 { mmu_flush(c) }
+        }
+        921 => {
+            set_spr(c, n, v)
+            put(c, G_GATHER, 0)
+        }
         923 => {
             set_spr(c, 923, v & ~2u32)
-            if (v & 2) != 0 { locked_dma(c, spr(c, 922), v) }
+            if (v & 2) != 0 { mmu_dma(c, spr(c, 922), v) }
         }
-        _ => set_spr(c, n, v),
+        952 | 956 | 953 | 954 | 957 | 958 => {
+            mmu_count(c)
+            set_spr(c, n, v)
+            put64(c, MMU_PMC_AT, cycles(c))
+            mmu_count(c)
+        }
+        1008 => {
+            set_spr(c, n, v & ~0x800u32)
+            if (v & 0x800) != 0 { mmu_flush(c) }
+        }
+        1009 => set_spr(c, n, v & 0xF800_0000),
+        1020 | 1021 | 1022 => {
+            set_spr(c, n, v)
+            thermal(c, 1020)
+            thermal(c, 1021)
+        }
+        _ => {
+            set_spr(c, n, v)
+            if v != old && n >= 528 && n < 536 { mmu_ibats(c) }
+            if v != old && n >= 536 && n < 544 { mmu_dbats(c) }
+        }
     }
 }
 
-/// Locked-cache DMA (DMAU/DMAL): copies whole 32-byte lines.
-@overflow(wrap)
-fn locked_dma(c: Cpu, up: u32, lo: u32) needs { std.Unsafe } {
-    let lines = (up & 31) << 2 | (lo >> 2 & 3)
-    if lines == 0 { lines = 128 }
-    let ram = up & 0xFFFF_FFE0
-    let lc = lo & 0xFFFF_FFE0
-    for k in 0..lines * 4 {
-        let o = k * 8
-        if (lo & 0x10) != 0 { st64(host(c, lc + o), ld64(host(c, ram + o))) } else { st64(host(c, ram + o), ld64(host(c, lc + o))) }
-    }
-}
-
-@inline(always) @overflow(wrap)
-fn quant_store(c: Cpu, ty: u32, s: u32, ea: u32, v: u64) -> u32 needs { std.Unsafe, Pool } {
+/// One element of a quantized store as raw bits, `quant_size` bytes of them.
+@inline(always)
+fn quant_out(ty: u32, s: u32, v: u64) -> u32 {
     if ty == 0 {
         let b = to_single_bits(v)
         if (b & 0x7F80_0000) == 0 { b &= 0x8000_0000 }
-        wr32(c, ea, b)
-        return 4
+        return b
     }
     let x = std.f64.from_bits(v).to_f32() * quant_scale(s, false)
     match ty {
-        4 => {
-            wr8(c, ea, std.num.clamp(x, 0.0f32, 255.0f32).to_u32())
-            1
-        }
-        5 => {
-            wr16(c, ea, std.num.clamp(x, 0.0f32, 65535.0f32).to_u32())
-            2
-        }
-        6 => {
-            wr8(c, ea, std.num.clamp(x, -128.0f32, 127.0f32).to_i32().to_u32())
-            1
-        }
-        7 => {
-            wr16(c, ea, std.num.clamp(x, -32768.0f32, 32767.0f32).to_i32().to_u32())
-            2
-        }
-        _ => 0,
+        4 => std.num.clamp(x, 0.0f32, 255.0f32).to_u32(),
+        5 => std.num.clamp(x, 0.0f32, 65535.0f32).to_u32(),
+        6 => std.num.clamp(x, -128.0f32, 127.0f32).to_i32().to_u32() & 0xFF,
+        _ => std.num.clamp(x, -32768.0f32, 32767.0f32).to_i32().to_u32() & 0xFFFF,
     }
 }
-
 @inline(always) fn quant_size(ty: u32) -> u32 {
     match ty {
         4 | 6 => 1,
@@ -179,32 +217,55 @@ fn quant_store(c: Cpu, ty: u32, s: u32, ea: u32, v: u64) -> u32 needs { std.Unsa
         _ => 4,
     }
 }
-@inline(always) fn quant_load(c: Cpu, ty: u32, s: u32, ea: u32) -> u64 needs { std.Unsafe, Pool } {
+@inline(always) fn quant_in(ty: u32, s: u32, v: u32) -> u64 {
     let k = quant_scale(s, true)
     match ty {
-        0 => from_single_bits(rd32(c, ea)),
-        4 => (rd8(c, ea).to_f32() * k).to_f64().to_bits(),
-        5 => (rd16(c, ea).to_f32() * k).to_f64().to_bits(),
-        6 => (((rd8(c, ea) << 24).to_i32() >> 24).to_f32() * k).to_f64().to_bits(),
-        7 => (sx16(rd16(c, ea)).to_i32().to_f32() * k).to_f64().to_bits(),
+        0 => from_single_bits(v),
+        4 => ((v & 0xFF).to_f32() * k).to_f64().to_bits(),
+        5 => ((v & 0xFFFF).to_f32() * k).to_f64().to_bits(),
+        6 => (((v << 24).to_i32() >> 24).to_f32() * k).to_f64().to_bits(),
+        7 => (sx16(v).to_i32().to_f32() * k).to_f64().to_bits(),
         _ => 0,
     }
 }
 
+/// Pairs of small elements go over the bus as one access.
 @overflow(wrap) fn psq_load(c: Cpu, d: u32, w: bool, q: u32, ea: u32) needs { std.Unsafe, Pool } {
     let g = spr(c, 912 + q)
     let ty = g >> 16 & 7
     let s = g >> 24 & 63
-    let a = quant_load(c, ty, s, ea)
-    set_ps1b(c, d, if w { 0x3FF0_0000_0000_0000 } else { quant_load(c, ty, s, ea + quant_size(ty)) })
-    set_ps0b(c, d, a)
+    let n = quant_size(ty)
+    let a: u32 = 0
+    let b: u32 = 0
+    if w {
+        a = mmu_read(c, ea, n)
+    } else if n == 4 {
+        a = mmu_read(c, ea, 4)
+        b = mmu_read(c, ea + 4, 4)
+    } else {
+        b = mmu_read(c, ea, n * 2)
+        a = b >> (n * 8)
+    }
+    if get(c, O_EXC) != 0 { return }
+    set_ps1b(c, d, if w { 0x3FF0_0000_0000_0000 } else { quant_in(ty, s, b) })
+    set_ps0b(c, d, quant_in(ty, s, a))
 }
 @overflow(wrap) fn psq_store(c: Cpu, d: u32, w: bool, q: u32, ea: u32) needs { std.Unsafe, Pool } {
     let g = spr(c, 912 + q)
     let ty = g & 7
     let s = g >> 8 & 63
-    let n = quant_store(c, ty, s, ea, ps0b(c, d))
-    if !w { let _ = quant_store(c, ty, s, ea + n, ps1b(c, d)) }
+    if ty >= 1 && ty <= 3 { return }
+    let n = quant_size(ty)
+    let a = quant_out(ty, s, ps0b(c, d))
+    if w {
+        mmu_write(c, ea, a, n)
+    } else if n == 4 {
+        let b = quant_out(ty, s, ps1b(c, d))
+        mmu_write(c, ea, a, 4)
+        mmu_write(c, ea + 4, b, 4)
+    } else {
+        mmu_write(c, ea, a << (n * 8) | quant_out(ty, s, ps1b(c, d)), n * 2)
+    }
 }
 
 @inline(always) fn set_both(c: Cpu, d: u32, v: f64) needs { std.Unsafe } {
@@ -308,111 +369,96 @@ pub fn exec(c: Cpu, i: u32) needs { std.Unsafe, Pool } {
             set_crf(c, 0, cr_of(c, r))
         }
         31 => exec31(c, i),
-        32 => set_gpr(c, d, rd32(c, ea_d(c, i))),
-        33 => {
-            let ea = ea_du(c, i)
-            set_gpr(c, d, rd32(c, ea))
-            set_gpr(c, a, ea)
-        }
-        34 => set_gpr(c, d, rd8(c, ea_d(c, i))),
-        35 => {
-            let ea = ea_du(c, i)
-            set_gpr(c, d, rd8(c, ea))
-            set_gpr(c, a, ea)
-        }
-        36 => wr32(c, ea_d(c, i), gpr(c, d)),
-        37 => {
-            let ea = ea_du(c, i)
-            wr32(c, ea, gpr(c, d))
-            set_gpr(c, a, ea)
-        }
-        38 => wr8(c, ea_d(c, i), gpr(c, d)),
-        39 => {
-            let ea = ea_du(c, i)
-            wr8(c, ea, gpr(c, d))
-            set_gpr(c, a, ea)
-        }
-        40 => set_gpr(c, d, rd16(c, ea_d(c, i))),
-        41 => {
-            let ea = ea_du(c, i)
-            set_gpr(c, d, rd16(c, ea))
-            set_gpr(c, a, ea)
-        }
-        42 => set_gpr(c, d, sx16(rd16(c, ea_d(c, i)))),
-        43 => {
-            let ea = ea_du(c, i)
-            set_gpr(c, d, sx16(rd16(c, ea)))
-            set_gpr(c, a, ea)
-        }
-        44 => wr16(c, ea_d(c, i), gpr(c, d)),
-        45 => {
-            let ea = ea_du(c, i)
-            wr16(c, ea, gpr(c, d))
-            set_gpr(c, a, ea)
-        }
+        32 => int_load(c, i, ea_d(c, i), 4, false),
+        33 => int_load(c, i, ea_du(c, i), 4, true),
+        34 => int_load(c, i, ea_d(c, i), 1, false),
+        35 => int_load(c, i, ea_du(c, i), 1, true),
+        36 => int_store(c, i, ea_d(c, i), 4, false),
+        37 => int_store(c, i, ea_du(c, i), 4, true),
+        38 => int_store(c, i, ea_d(c, i), 1, false),
+        39 => int_store(c, i, ea_du(c, i), 1, true),
+        40 => int_load(c, i, ea_d(c, i), 2, false),
+        41 => int_load(c, i, ea_du(c, i), 2, true),
+        42 => half_load(c, i, ea_d(c, i), false),
+        43 => half_load(c, i, ea_du(c, i), true),
+        44 => int_store(c, i, ea_d(c, i), 2, false),
+        45 => int_store(c, i, ea_du(c, i), 2, true),
         46 => {
             let ea = ea_d(c, i)
-            for r in d..32 { set_gpr(c, r, rd32(c, ea + (r - d) * 4)) }
+            for r in d..32 {
+                let v = mmu_read(c, ea + (r - d) * 4, 4)
+                if get(c, O_EXC) != 0 { return }
+                set_gpr(c, r, v)
+            }
         }
         47 => {
             let ea = ea_d(c, i)
-            for r in d..32 { wr32(c, ea + (r - d) * 4, gpr(c, r)) }
+            for r in d..32 {
+                mmu_write(c, ea + (r - d) * 4, gpr(c, r), 4)
+                if get(c, O_EXC) != 0 { return }
+            }
         }
-        48 => float_mem(c, 0, d, ea_d(c, i)),
-        49 => {
-            let ea = ea_du(c, i)
-            float_mem(c, 0, d, ea)
-            set_gpr(c, a, ea)
-        }
-        50 => float_mem(c, 1, d, ea_d(c, i)),
-        51 => {
-            let ea = ea_du(c, i)
-            float_mem(c, 1, d, ea)
-            set_gpr(c, a, ea)
-        }
-        52 => float_mem(c, 2, d, ea_d(c, i)),
-        53 => {
-            let ea = ea_du(c, i)
-            float_mem(c, 2, d, ea)
-            set_gpr(c, a, ea)
-        }
-        54 => float_mem(c, 3, d, ea_d(c, i)),
-        55 => {
-            let ea = ea_du(c, i)
-            float_mem(c, 3, d, ea)
-            set_gpr(c, a, ea)
-        }
+        48 | 50 | 52 | 54 => float_mem(c, i, (i >> 26) - 48 >> 1, ea_d(c, i), false),
+        49 | 51 | 53 | 55 => float_mem(c, i, (i >> 26) - 48 >> 1, ea_du(c, i), true),
         56 | 57 => {
             let off = ((i << 20).to_i32() >> 20).to_u32()
             let ea = (if a == 0 && i >> 26 == 56 { 0 } else { gpr(c, a) }) + off
             psq_load(c, d, (i & 0x8000) != 0, i >> 12 & 7, ea)
-            if i >> 26 == 57 { set_gpr(c, a, ea) }
+            if i >> 26 == 57 && get(c, O_EXC) == 0 { set_gpr(c, a, ea) }
         }
         59 => exec59(c, i),
         60 | 61 => {
             let off = ((i << 20).to_i32() >> 20).to_u32()
             let ea = (if a == 0 && i >> 26 == 60 { 0 } else { gpr(c, a) }) + off
             psq_store(c, d, (i & 0x8000) != 0, i >> 12 & 7, ea)
-            if i >> 26 == 61 { set_gpr(c, a, ea) }
+            if i >> 26 == 61 && get(c, O_EXC) == 0 { set_gpr(c, a, ea) }
         }
         63 => exec63(c, i),
         _ => bad_opcode(c, i),
     }
 }
 
-/// D-form float loads and stores, and their indexed twins.
+// Loads and stores leave every register alone when the access raises an exception. `up` also moves rA.
+@inline(always) fn moved(c: Cpu, i: u32, ea: u32, up: bool) needs { std.Unsafe } { if up { set_gpr(c, ra(i), ea) } }
 @inline(always)
-fn float_mem(c: Cpu, kind: u32, d: u32, ea: u32) needs { std.Unsafe, Pool } {
+fn int_load(c: Cpu, i: u32, ea: u32, n: u32, up: bool) needs { std.Unsafe, Pool } {
+    let v = mmu_read(c, ea, n)
+    if get(c, O_EXC) != 0 { return }
+    set_gpr(c, rd(i), v)
+    moved(c, i, ea, up)
+}
+@inline(always)
+fn half_load(c: Cpu, i: u32, ea: u32, up: bool) needs { std.Unsafe, Pool } {
+    let v = mmu_read(c, ea, 2)
+    if get(c, O_EXC) != 0 { return }
+    set_gpr(c, rd(i), sx16(v))
+    moved(c, i, ea, up)
+}
+@inline(always)
+fn int_store(c: Cpu, i: u32, ea: u32, n: u32, up: bool) needs { std.Unsafe, Pool } {
+    mmu_write(c, ea, gpr(c, rd(i)), n)
+    if get(c, O_EXC) == 0 { moved(c, i, ea, up) }
+}
+/// Float loads and stores: `kind` 0 single load, 1 double load, 2 single store, 3 double store.
+@inline(always)
+fn float_mem(c: Cpu, i: u32, kind: u32, ea: u32, up: bool) needs { std.Unsafe, Pool } {
+    let d = rd(i)
     match kind {
         0 => {
-            let v = from_single_bits(rd32(c, ea))
+            let v = from_single_bits(mmu_read(c, ea, 4))
+            if get(c, O_EXC) != 0 { return }
             set_ps0b(c, d, v)
             set_ps1b(c, d, v)
         }
-        1 => set_ps0b(c, d, rd64(c, ea)),
-        2 => wr32(c, ea, to_single_bits(ps0b(c, d))),
-        _ => wr64(c, ea, ps0b(c, d)),
+        1 => {
+            let v = mmu_read64(c, ea)
+            if get(c, O_EXC) != 0 { return }
+            set_ps0b(c, d, v)
+        }
+        2 => mmu_write(c, ea, to_single_bits(ps0b(c, d)), 4),
+        _ => mmu_write64(c, ea, ps0b(c, d)),
     }
+    if get(c, O_EXC) == 0 { moved(c, i, ea, up) }
 }
 
 @overflow(wrap)
@@ -431,7 +477,7 @@ fn exec19(c: Cpu, i: u32) needs { std.Unsafe } {
         }
         50 => {
             let m: u32 = 0x87C0_FFFF
-            put(c, O_MSR, ((get(c, O_MSR) & ~m) | (spr(c, 27) & m)) & 0xFFFB_FFFF)
+            set_msr(c, ((get(c, O_MSR) & ~m) | (spr(c, 27) & m)) & 0xFFFB_FFFF)
             put(c, O_NPC, spr(c, 26) & 0xFFFF_FFFC)
             check_interrupts(c)
         }
@@ -546,97 +592,95 @@ fn exec31(c: Cpu, i: u32) needs { std.Unsafe, Pool } {
             put(c, O_CA, if v < 0 && lost { 1 } else { 0 })
             logic(c, i, r)
         }
-        54 | 86 | 246 | 278 | 470 | 758 | 598 | 854 | 306 | 566 => ()
-        982 => put(c, O_FLUSH, 1),
+        54 | 246 | 278 | 470 | 758 | 598 | 854 | 566 => ()
+        86 => mmu_changed(c, ea_x(c, i), MMU_PEEK),
+        982 => mmu_changed(c, ea_x(c, i), MMU_PEEK_CODE),
+        306 => mmu_tlbie(c, y),
         1014 => {
-            let ea = ea_x(c, i) & 0xFFFF_FFE0
-            for k in 0..4u32 { st64(host(c, ea + k * 8), 0) }
+            // Without the data cache there is no line to zero.
+            if (spr(c, 1008) & 0x4000) == 0 { misaligned(c, ea_x(c, i)) } else { mmu_zero_line(c, ea_x(c, i)) }
         }
         20 => {
             let ea = ea_x(c, i)
-            set_gpr(c, d, rd32(c, ea))
+            if (ea & 3) != 0 {
+                misaligned(c, ea)
+                return
+            }
+            int_load(c, i, ea, 4, false)
+            if get(c, O_EXC) != 0 { return }
             put(c, O_RES, 1)
             put(c, O_RES + 4, ea)
         }
         150 => {
             let ea = ea_x(c, i)
+            if (ea & 3) != 0 {
+                misaligned(c, ea)
+                return
+            }
             let ok = get(c, O_RES) != 0 && get(c, O_RES + 4) == ea
-            if ok { wr32(c, ea, s) }
-            put(c, O_RES, 0)
+            if ok {
+                mmu_write(c, ea, s, 4)
+                ok = get(c, O_EXC) == 0
+            }
+            // As in Dolphin, a store that fails keeps the reservation.
+            if ok { put(c, O_RES, 0) }
             set_crf(c, 0, cr_pack((if ok { 2 } else { 0 }) | get(c, O_XER) >> 31))
         }
-        23 => set_gpr(c, d, rd32(c, ea_x(c, i))),
-        55 => {
-            set_gpr(c, d, rd32(c, x + y))
-            set_gpr(c, a, x + y)
+        310 | 438 => {
+            let ea = ea_x(c, i)
+            if spr(c, 282) >> 31 == 0 {
+                set_spr(c, 19, ea)
+                raise(c, 0x300, get(c, O_PC), 0)
+            } else if (ea & 3) != 0 {
+                misaligned(c, ea)
+            } else if op == 310 {
+                int_load(c, i, ea, 4, false)
+            } else {
+                int_store(c, i, ea, 4, false)
+            }
         }
-        87 => set_gpr(c, d, rd8(c, ea_x(c, i))),
-        119 => {
-            set_gpr(c, d, rd8(c, x + y))
-            set_gpr(c, a, x + y)
+        23 => int_load(c, i, ea_x(c, i), 4, false),
+        55 => int_load(c, i, x + y, 4, true),
+        87 => int_load(c, i, ea_x(c, i), 1, false),
+        119 => int_load(c, i, x + y, 1, true),
+        279 => int_load(c, i, ea_x(c, i), 2, false),
+        311 => int_load(c, i, x + y, 2, true),
+        343 => half_load(c, i, ea_x(c, i), false),
+        375 => half_load(c, i, x + y, true),
+        534 | 790 => {
+            let v = mmu_read(c, ea_x(c, i), if op == 534 { 4 } else { 2 }).swap_bytes()
+            if get(c, O_EXC) == 0 { set_gpr(c, d, if op == 534 { v } else { v >> 16 }) }
         }
-        279 => set_gpr(c, d, rd16(c, ea_x(c, i))),
-        311 => {
-            set_gpr(c, d, rd16(c, x + y))
-            set_gpr(c, a, x + y)
-        }
-        343 => set_gpr(c, d, sx16(rd16(c, ea_x(c, i)))),
-        375 => {
-            set_gpr(c, d, sx16(rd16(c, x + y)))
-            set_gpr(c, a, x + y)
-        }
-        534 => set_gpr(c, d, rd32(c, ea_x(c, i)).swap_bytes()),
-        790 => set_gpr(c, d, rd16(c, ea_x(c, i)).swap_bytes() >> 16),
-        151 => wr32(c, ea_x(c, i), s),
-        183 => {
-            wr32(c, x + y, s)
-            set_gpr(c, a, x + y)
-        }
-        215 => wr8(c, ea_x(c, i), s),
-        247 => {
-            wr8(c, x + y, s)
-            set_gpr(c, a, x + y)
-        }
-        407 => wr16(c, ea_x(c, i), s),
-        439 => {
-            wr16(c, x + y, s)
-            set_gpr(c, a, x + y)
-        }
-        662 => wr32(c, ea_x(c, i), s.swap_bytes()),
-        918 => wr16(c, ea_x(c, i), s.swap_bytes() >> 16),
+        151 => int_store(c, i, ea_x(c, i), 4, false),
+        183 => int_store(c, i, x + y, 4, true),
+        215 => int_store(c, i, ea_x(c, i), 1, false),
+        247 => int_store(c, i, x + y, 1, true),
+        407 => int_store(c, i, ea_x(c, i), 2, false),
+        439 => int_store(c, i, x + y, 2, true),
+        662 => mmu_write(c, ea_x(c, i), s.swap_bytes(), 4),
+        918 => mmu_write(c, ea_x(c, i), s.swap_bytes() >> 16, 2),
         533 | 597 => load_string(c, i, if op == 533 { ea_x(c, i) } else if a == 0 { 0 } else { x }, if op == 533 { get(c, O_XER) & 127 } else { rb(i) }),
         661 | 725 => store_string(c, i, if op == 661 { ea_x(c, i) } else if a == 0 { 0 } else { x }, if op == 661 { get(c, O_XER) & 127 } else { rb(i) }),
-        535 => float_mem(c, 0, d, ea_x(c, i)),
-        567 => {
-            float_mem(c, 0, d, x + y)
-            set_gpr(c, a, x + y)
-        }
-        599 => float_mem(c, 1, d, ea_x(c, i)),
-        631 => {
-            float_mem(c, 1, d, x + y)
-            set_gpr(c, a, x + y)
-        }
-        663 => float_mem(c, 2, d, ea_x(c, i)),
-        695 => {
-            float_mem(c, 2, d, x + y)
-            set_gpr(c, a, x + y)
-        }
-        727 => float_mem(c, 3, d, ea_x(c, i)),
-        759 => {
-            float_mem(c, 3, d, x + y)
-            set_gpr(c, a, x + y)
-        }
-        983 => wr32(c, ea_x(c, i), ps0b(c, d).to_u32()),
+        535 | 599 | 663 | 727 => float_mem(c, i, (op - 535) / 64, ea_x(c, i), false),
+        567 | 631 | 695 | 759 => float_mem(c, i, (op - 567) / 64, x + y, true),
+        983 => mmu_write(c, ea_x(c, i), ps0b(c, d).to_u32(), 4),
         19 => set_gpr(c, d, cr_all(c)),
         144 => set_cr_masked(c, s, i >> 12 & 0xFF),
         83 => set_gpr(c, d, get(c, O_MSR)),
         146 => {
-            put(c, O_MSR, s)
+            set_msr(c, s)
             check_interrupts(c)
         }
         210 | 242 | 595 | 659 => {
             let n = if op == 210 || op == 595 { a & 15 } else { y >> 28 }
-            if op == 210 || op == 242 { set_spr(c, 960 + n, s) } else { set_gpr(c, d, spr(c, 960 + n)) }
+            if op == 210 || op == 242 {
+                if s != spr(c, 960 + n) {
+                    set_spr(c, 960 + n, s)
+                    mmu_segments(c)
+                }
+            } else {
+                set_gpr(c, d, spr(c, 960 + n))
+            }
         }
         339 | 371 => set_gpr(c, d, read_spr(c, a | rb(i) << 5)),
         467 => write_spr(c, a | rb(i) << 5, s),
@@ -658,12 +702,16 @@ fn exec31(c: Cpu, i: u32) needs { std.Unsafe, Pool } {
         let r = (rd(i) + k / 4) & 31
         let sh = 24 - (k & 3) * 8
         let old = if (k & 3) == 0 { 0 } else { gpr(c, r) }
-        set_gpr(c, r, old | rd8(c, ea + k) << sh)
+        set_gpr(c, r, old | mmu_read(c, ea + k, 1) << sh)
+        if get(c, O_EXC) != 0 { return }
     }
 }
 @overflow(wrap) fn store_string(c: Cpu, i: u32, ea: u32, count: u32) needs { std.Unsafe, Pool } {
     let n = if count == 0 && (i >> 1 & 0x3FF) == 725 { 32 } else { count }
-    for k in 0..n { wr8(c, ea + k, gpr(c, (rd(i) + k / 4) & 31) >> (24 - (k & 3) * 8)) }
+    for k in 0..n {
+        mmu_write(c, ea + k, gpr(c, (rd(i) + k / 4) & 31) >> (24 - (k & 3) * 8), 1)
+        if get(c, O_EXC) != 0 { return }
+    }
 }
 
 @inline(always) fn pick2(r: f64, a: f64, b: f64) -> f64 { nan_pick(r, a.to_bits(), b.to_bits(), 0) }
@@ -736,10 +784,19 @@ fn exec63(c: Cpu, i: u32) needs { std.Unsafe } {
         72 => set_ps0b(c, d, ps0b(c, b)),
         136 => set_ps0b(c, d, ps0b(c, b) | 0x8000_0000_0000_0000),
         264 => set_ps0b(c, d, ps0b(c, b) & 0x7FFF_FFFF_FFFF_FFFF),
-        38 => set_fpscr(c, get(c, O_FPSCR) | 0x8000_0000u32 >> d),
+        38 => {
+            let v = get(c, O_FPSCR)
+            let bit = 0x8000_0000u32 >> d
+            // An exception bit that wasn't on also sets the summary.
+            set_fpscr(c, v | bit | (if (bit & 0x1FF8_0700 & ~v) != 0 { 0x8000_0000u32 } else { 0 }))
+        }
         70 => set_fpscr(c, get(c, O_FPSCR) & ~(0x8000_0000u32 >> d)),
         64 => {
-            set_crf(c, i >> 23 & 7, cr_pack(get(c, O_FPSCR) >> (28 - (i >> 18 & 7) * 4) & 15))
+            let v = get(c, O_FPSCR)
+            let sh = 28 - (i >> 18 & 7) * 4
+            set_crf(c, i >> 23 & 7, cr_pack(v >> sh & 15))
+            // Reading the sticky exception bits clears them.
+            set_fpscr(c, v & ~(15u32 << sh & 0x9FF8_0700))
             return
         }
         134 => {
@@ -817,7 +874,7 @@ fn exec4(c: Cpu, i: u32) needs { std.Unsafe, Pool } {
             let ea = if up { gpr(c, a) + gpr(c, b) } else { ea_x(c, i) }
             let w = (i >> 10 & 1) != 0
             if op == 6 { psq_load(c, d, w, i >> 7 & 7, ea) } else { psq_store(c, d, w, i >> 7 & 7, ea) }
-            if up { set_gpr(c, a, ea) }
+            if up && get(c, O_EXC) == 0 { set_gpr(c, a, ea) }
             return
         }
         _ => ()
@@ -841,8 +898,7 @@ fn exec4(c: Cpu, i: u32) needs { std.Unsafe, Pool } {
         592 => set_pair(c, d, ps1(c, a), ps0(c, b)),
         624 => set_pair(c, d, ps1(c, a), ps1(c, b)),
         1014 => {
-            let ea = ea_x(c, i) & 0xFFFF_FFE0
-            for k in 0..4u32 { st64(host(c, ea + k * 8), 0) }
+            if (spr(c, 1008) & 0x4000) == 0 { misaligned(c, ea_x(c, i)) } else { mmu_zero_line(c, ea_x(c, i)) }
             return
         }
         _ => {
@@ -857,8 +913,17 @@ fn exec4(c: Cpu, i: u32) needs { std.Unsafe, Pool } {
 @overflow(wrap)
 pub fn step(c: Cpu) needs { std.Unsafe, Pool } {
     let pc = get(c, O_PC)
+    put(c, O_EXC, 0)
+    let i = mmu_fetch(c, pc)
+    if get(c, O_EXC) != 0 {
+        // The code can't be reached: run the exception handler's first instruction instead.
+        pc = get(c, O_NPC)
+        put(c, O_PC, pc)
+        put(c, O_EXC, 0)
+        i = mmu_fetch(c, pc)
+    }
     put(c, O_NPC, pc + 4)
-    exec_checked(c, ld32(host(c, pc)).swap_bytes())
+    exec_checked(c, i)
     put(c, O_PC, get(c, O_NPC))
     put(c, O_DOWN, get(c, O_DOWN) - 1)
 }
@@ -875,10 +940,42 @@ pub fn uses_fpu(i: u32) -> bool {
     false
 }
 
-/// `exec`, but raises the FP-unavailable exception first when the guest has the FPU off.
+/// Instructions that programs in user mode may not run.
+fn privileged(i: u32) -> bool {
+    let x = i >> 1 & 0x3FF
+    if i >> 26 == 19 { return x == 50 }
+    if i >> 26 != 31 { return false }
+    match x {
+        83 | 146 | 210 | 242 | 595 | 659 | 306 | 566 | 470 => true,
+        339 | 467 => {
+            let n = ra(i) | rb(i) << 5
+            !(n == 1 || n == 8 || n == 9 || x == 339 && (n == 268 || n == 269))
+        }
+        _ => false,
+    }
+}
+/// Paired-single instructions that HID2 has switched off.
+fn no_pairs(c: Cpu, i: u32) -> bool needs { std.Unsafe } {
+    let op = i >> 26
+    let on = spr(c, 920)
+    if op == 4 && (i >> 1 & 0x3FF) == 1014 { return (on & 0x3000_0000) != 0x3000_0000 }
+    let quant = op == 56 || op == 57 || op == 60 || op == 61
+    if op != 4 && !quant { return false }
+    (on & 0x2000_0000) == 0 || quant && (on & 0x8000_0000) == 0
+}
+
+/// `exec`, but raises the FP-unavailable, privileged and illegal instruction exceptions first.
 pub fn exec_checked(c: Cpu, i: u32) needs { std.Unsafe, Pool } {
     if (get(c, O_MSR) & 0x2000) == 0 && uses_fpu(i) {
         raise(c, 0x800, get(c, O_PC), 0)
+        return
+    }
+    if (get(c, O_MSR) & 0x4000) != 0 && privileged(i) {
+        raise(c, 0x700, get(c, O_PC), 0x4_0000)
+        return
+    }
+    if (i >> 26 == 4 || i >> 26 >= 56) && no_pairs(c, i) {
+        raise(c, 0x700, get(c, O_PC), 0x8_0000)
         return
     }
     exec(c, i)

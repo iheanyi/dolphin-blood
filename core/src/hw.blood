@@ -160,6 +160,7 @@ pub fn next_slice(c: Cpu) needs { std.Unsafe } {
     put64(c, O_CYCLES, now)
     put(c, O_SLICE, 0)
     put(c, O_DOWN, 0)
+    mmu_count(c)
     let beam = vi_poll(c, now)
     let card = exi_poll(c, now)
     reset_poll(c, now)

@@ -11,6 +11,9 @@ pub extern service Pool {
     fn pause() = "host_sync_pause";
     fn start(run: u64, queue: u64, mem: u64, count: u32) -> i32 = "host_pool_start";
     fn cpus() -> u32 = "host_cpus";
+    // Not about threads, but wanted wherever guest code runs: see `mmu.blood`.
+    fn view_map(mem: u64, ea: u32, at: u32, len: u64, writable: i32) -> i32 = "host_arena_map";
+    fn zero_again(p: u64, len: u64) -> i32 = "host_zero_again";
 }
 pub extern service PoolSym { @c_symbol("gekko_work") fn work() -> std.ffi.CFn<fn(u64, u64, u32, u32)>; }
 
