@@ -156,23 +156,8 @@ pub fn mmu_enable(c: Cpu, on: bool) needs { std.Unsafe, Pool } {
     mmu_refresh(c)
 }
 
-/// Games that Dolphin's settings turn the MMU on for: the first three letters of the disc's name.
-const MMU_GAMES: [str; 33] = [
-    "D85", "D86", "DLS", "G3F", "G3X", "G99", "GFH", "GH9", "GIS", "GK2", "GK5", "GLR", "GLZ", "GOS", "GQC", "GS2", "GSW", "GSX",
-    "GUM", "GUT", "GWJ", "GWX", "GWY", "GXU", "GXX", "HC2", "HC4", "HCL", "PM4", "R4Z", "RWG", "SNT", "GJXP51",
-]
 /// Turns the MMU on if the disc whose name is in memory needs it.
-pub fn mmu_pick(c: Cpu) needs { std.Unsafe, Pool } {
-    for g in MMU_GAMES {
-        let b = std.bytes.of_str(g)
-        let same = true
-        for k in 0..b.len() { if ld8(c.mem + k) != b[k] { same = false } }
-        if same {
-            mmu_enable(c, true)
-            return
-        }
-    }
-}
+pub fn mmu_pick(c: Cpu) needs { std.Unsafe, Pool } { if (rt_game_flags(c) & RT_MMU) != 0 { mmu_enable(c, true) } }
 
 /// Points the interpreter and translated code at the tables for the current MSR[IR] and MSR[DR].
 @overflow(wrap)
