@@ -25,6 +25,7 @@ const MAIL_SLICE: u32 = 72
 
 pub fn audio_reset(c: Cpu) needs { std.Unsafe } {
     dsp_power_on(c)
+    hle_choose(c, true)
     w16(c, 0x5016, 1)
     w16(c, 0x501A, 156)
     put64(c, A_TDMA, dma_period(c))
@@ -52,9 +53,10 @@ pub fn dsp_raise(c: Cpu, bits: u32) needs { std.Unsafe } {
 /// Lets the DSP use part of its slice early, so a CPU spinning on a mailbox sees progress.
 @overflow(wrap)
 fn mail_catch_up(c: Cpu) needs { std.Unsafe } {
+    if hle_active(c) { return }
     let s = get(c, A_SLICE)
     if s > MAIL_SLICE {
-        dsp_run(c, MAIL_SLICE / 6)
+        hle_slice(c, MAIL_SLICE / 6)
         put(c, A_SLICE, s - MAIL_SLICE)
     }
 }
@@ -63,14 +65,14 @@ fn audio_read16(c: Cpu, o: u32) -> u32 needs { std.Unsafe } {
     match o {
         0x5000 => {
             mail_catch_up(c)
-            mail_high(c.st, 0)
+            if hle_active(c) { get(c, HLE_CPU) >> 16 } else { mail_high(c.st, 0) }
         }
-        0x5002 => mail_low(c.st, 0),
+        0x5002 => if hle_active(c) { get(c, HLE_CPU) & 0xFFFF } else { mail_low(c.st, 0) },
         0x5004 => {
             mail_catch_up(c)
-            mail_high(c.st, 1)
+            if hle_active(c) { hle_mail_high(c) } else { mail_high(c.st, 1) }
         }
-        0x5006 => mail_low(c.st, 1),
+        0x5006 => if hle_active(c) { hle_mail_low(c) } else { mail_low(c.st, 1) },
         0x500A => get(c, A_CTRL) & ~0xC07u32 | dsp_control_bits(c),
         0x503A => {
             let n = get(c, A_LEFT)
@@ -92,10 +94,10 @@ pub fn audio_read(c: Cpu, o: u32, n: u32) -> u32 needs { std.Unsafe } {
 @overflow(wrap)
 fn audio_write16(c: Cpu, o: u32, v: u32) needs { std.Unsafe } {
     match o {
-        0x5000 => set_mail_high(c.st, 0, v),
-        0x5002 => set_mail_low(c.st, 0, v),
+        0x5000 => if hle_active(c) { hle_cpu_high(c, v) } else { set_mail_high(c.st, 0, v) },
+        0x5002 => if hle_active(c) { hle_cpu_low(c, v) } else { set_mail_low(c.st, 0, v) },
         0x500A => {
-            dsp_set_control(c, v)
+            if hle_chosen(c) { hle_set_control(c, v) } else { dsp_set_control(c, v) }
             if (v & 1) != 0 { w16(c, 0x5036, 0) }
             let old = get(c, A_CTRL)
             put(c, A_CTRL, old & 0x200 | v & 0x150 | old & 0xA8 & ~v)
@@ -286,14 +288,21 @@ pub fn audio_poll(c: Cpu, now: u64) -> u64 needs { std.Unsafe } {
     }
     while now >= get64(c, A_TDSP) {
         let due = get64(c, A_TDSP)
+        if hle_active(c) {
+            hle_update(c)
+            put64(c, A_TDSP, (due / HLE_PERIOD + 1) * HLE_PERIOD)
+            continue
+        }
         let s = get(c, A_SLICE)
-        dsp_run(c, s / 6)
+        hle_slice(c, s / 6)
         put(c, A_SLICE, s % 6 + (DSP_PERIOD - std.num.min(now - due, DSP_PERIOD)).to_u32())
         put64(c, A_TDSP, due + DSP_PERIOD)
     }
     t = get64(c, A_TAI)
     if t != 0 && now >= t { ai_update(c, now) }
     let next = std.num.min(get64(c, A_TDSP), get64(c, A_TDMA))
+    let mail = hle_poll(c, now)
+    if mail != 0 && mail < next { next = mail }
     for at in [A_TARAM, A_TAID, A_TAI] {
         let x = get64(c, at)
         if x != 0 && x < next { next = x }

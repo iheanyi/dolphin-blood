@@ -1,0 +1,528 @@
+/// High-level audio: does what the DSP's program would do instead of running it, as Dolphin's DSPHLE does.
+///
+/// The program ("ucode") is recognised by a hash of its code. This file has the mailboxes, the switching
+/// between programs and the small ones: boot ROM, initialisation, memory card and GBA. The others are in
+/// `hleax.blood`, `hlezelda.blood` and `hlesnd.blood`. A program nobody knows runs on the interpreter.
+namespace gekko
+
+const HLE_BASE: u64 = 0xD8_0000
+/// 0: always the interpreter; 1: high-level; 2: high-level, but the present program needs the interpreter.
+const HLE_MODE: u64 = HLE_BASE
+const HLE_SLOT: u64 = HLE_BASE + 4 // which of the two programs is current; the other can be resumed
+const HLE_CPU: u64 = HLE_BASE + 8 // mail from the CPU
+const HLE_LAST: u64 = HLE_BASE + 12 // the last mail the CPU read
+const HLE_HEAD: u64 = HLE_BASE + 16 // mails waiting for the CPU: first and count
+const HLE_COUNT: u64 = HLE_BASE + 20
+const HLE_BACK: u64 = HLE_BASE + 24 // hash of a known program that the interpreter is about to start, or 0
+const HLE_CTRL: u64 = HLE_BASE + 28 // the control register at that time
+const HLE_IRQ: u64 = HLE_BASE + 0x40 // u64 x 8: cycles at which to interrupt the CPU, or 0
+const HLE_MAILS: u64 = HLE_BASE + 0x1000 // {u32 mail, u32 interrupt when read} x 512
+const HLE_ROOM: u32 = 512
+const HLE_PROG: u64 = HLE_BASE + 0x4000 // two programs of HLE_SIZE bytes each
+const HLE_SIZE: u64 = 0x4000
+const HLE_TMP: u64 = HLE_BASE + 0xC000 // working space, meaningless between calls
+
+// The start of each program's state; the rest is its own.
+const HLE_HP_HASH: u64 = 0
+const HLE_HP_LOADING: u64 = 4 // the next mails describe the program to switch to
+const HLE_HP_STEPS: u64 = 8 // how many of them came
+const HLE_HP_RESUMED: u64 = 12 // must tell the CPU that it was resumed
+const HLE_HP_NEXT: u64 = 16 // u32 x 10, those mails
+const HLE_HP_OWN: u64 = 0x40
+
+const HLE_ROM: u32 = 0
+const HLE_INIT: u32 = 1
+const HLE_CARD: u32 = 0x65D6_CC6F
+const HLE_GBA: u32 = 0xDD7E_72D5
+const HLE_NONE: u32 = 0xFFFF_FFFF
+
+// Mails about tasks, to the CPU and from it.
+const HLE_TASK_INIT: u32 = 0xDCD1_0000
+const HLE_TASK_RESUME: u32 = 0xDCD1_0001
+const HLE_TASK_YIELD: u32 = 0xDCD1_0002
+const HLE_TASK_DONE: u32 = 0xDCD1_0003
+const HLE_TASK_SYNC: u32 = 0xDCD1_0004
+const HLE_TASK_FRAME: u32 = 0xDCD1_0005
+const HLE_TASK_TO_DSP: u32 = 0xCDD1_0000
+const HLE_TASK_NEW: u32 = 0xCDD1_0001
+const HLE_TASK_RESET: u32 = 0xCDD1_0002
+const HLE_TASK_CONTINUE: u32 = 0xCDD1_0003
+
+const HLE_PERIOD: u64 = 486_000 // cycles between updates
+
+/// Picks high-level audio, which is the default, or the interpreter. Call before the machine runs.
+pub fn hle_choose(c: Cpu, on: bool) needs { std.Unsafe } {
+    for k in 0..HLE_TMP - HLE_BASE { if k % 8 == 0 { put64(c, HLE_BASE + k, 0) } }
+    if on {
+        put(c, HLE_PROG + HLE_SIZE, HLE_NONE)
+        put(c, HLE_MODE, 1)
+        hle_set_program(c, HLE_ROM)
+    }
+}
+@inline(always) fn hle_chosen(c: Cpu) -> bool needs { std.Unsafe } { get(c, HLE_MODE) != 0 }
+@inline(always) fn hle_active(c: Cpu) -> bool needs { std.Unsafe } { get(c, HLE_MODE) == 1 }
+
+// ---- Helpers ------------------------------------------------------------------------------------------
+
+@inline(always) @overflow(wrap) fn hle_s16(v: u32) -> i32 { v.to_u16().to_i16().to_i32() }
+@inline(always) fn hle_clamp(v: i32) -> i32 { if v > 32767 { 32767 } else if v < -32768 { -32768 } else { v } }
+@inline(always) fn hle_clamp64(v: i64) -> i32 { if v > 32767 { 32767 } else if v < -32768 { -32768 } else { v.to_i32() } }
+@inline(always) @overflow(wrap) fn hle_mem16(c: Cpu, a: u32) -> u32 needs { std.Unsafe } { be16(phys(c, a)) }
+@inline(always) @overflow(wrap) fn hle_mem32(c: Cpu, a: u32) -> u32 needs { std.Unsafe } { be32p(phys(c, a)) }
+@inline(always) @overflow(wrap) fn hle_put16(c: Cpu, a: u32, v: u32) needs { std.Unsafe } { st16(phys(c, a), v.to_u16().swap_bytes()) }
+@inline(always) @overflow(wrap) fn hle_put32(c: Cpu, a: u32, v: u32) needs { std.Unsafe } { st32(phys(c, a), v.swap_bytes()) }
+
+/// Copy `n` values between main memory and host memory at `p`, changing the byte order.
+@overflow(wrap)
+fn hle_in16(c: Cpu, p: u64, a: u32, n: u32) needs { std.Unsafe } {
+    let q = phys(c, a)
+    for k in 0..n.to_u64() { st16(p + k * 2, ld16(q + k * 2).swap_bytes()) }
+}
+@overflow(wrap)
+fn hle_out16(c: Cpu, a: u32, p: u64, n: u32) needs { std.Unsafe } {
+    let q = phys(c, a)
+    for k in 0..n.to_u64() { st16(q + k * 2, ld16(p + k * 2).swap_bytes()) }
+}
+@overflow(wrap)
+fn hle_out32(c: Cpu, a: u32, p: u64, n: u32) needs { std.Unsafe } {
+    let q = phys(c, a)
+    for k in 0..n.to_u64() { st32(q + k * 4, ld32(p + k * 4).swap_bytes()) }
+}
+
+/// Dolphin's hash of a program ("Ector"), over main memory.
+@overflow(wrap)
+fn hle_hash(c: Cpu, a: u32, n: u32) -> u32 needs { std.Unsafe } {
+    let p = phys(c, a)
+    let h: u32 = 0
+    for k in 0..n.to_u64() {
+        h = h ^ ld8(p + k).to_u32()
+        h = h << 3 | h >> 29
+    }
+    h
+}
+
+// ---- Mail ---------------------------------------------------------------------------------------------
+
+/// Interrupts the CPU `wait` cycles from now.
+@overflow(wrap)
+fn hle_interrupt(c: Cpu, wait: u64) needs { std.Unsafe } {
+    let at = cycles(c) + wait
+    for k in 0..8u64 {
+        if get64(c, HLE_IRQ + k * 8) == 0 {
+            put64(c, HLE_IRQ + k * 8, at)
+            break
+        }
+    }
+    end_slice(c)
+}
+/// Raises the interrupts that are due and returns when the next one is, or 0.
+@overflow(wrap)
+fn hle_poll(c: Cpu, now: u64) -> u64 needs { std.Unsafe } {
+    let next: u64 = 0
+    for k in 0..8u64 {
+        let at = get64(c, HLE_IRQ + k * 8)
+        if at == 0 { continue }
+        if now >= at {
+            put64(c, HLE_IRQ + k * 8, 0)
+            dsp_raise(c, 0x80)
+        } else if next == 0 || at < next {
+            next = at
+        }
+    }
+    next
+}
+
+/// Queues a mail for the CPU. With `irq`, the CPU is interrupted once it is the first in the queue.
+@overflow(wrap)
+fn hle_send_late(c: Cpu, mail: u32, irq: bool, wait: u64) needs { std.Unsafe } {
+    let n = get(c, HLE_COUNT)
+    let head = get(c, HLE_HEAD)
+    if irq {
+        if n == 0 { hle_interrupt(c, wait) } else { put(c, HLE_MAILS + head.to_u64() * 8 + 4, 1) }
+    }
+    if n == HLE_ROOM {
+        note(c, BAD_SOUND, 1, mail)
+        return
+    }
+    let e = HLE_MAILS + ((head + n) % HLE_ROOM).to_u64() * 8
+    put(c, e, mail)
+    put(c, e + 4, 0)
+    put(c, HLE_COUNT, n + 1)
+}
+fn hle_send(c: Cpu, mail: u32, irq: bool) needs { std.Unsafe } { hle_send_late(c, mail, irq, 0) }
+
+/// Whether the CPU can receive: a halted DSP keeps showing the last mail.
+fn hle_waiting(c: Cpu) -> bool needs { std.Unsafe } { get(c, HLE_COUNT) != 0 && (get(c, D_CTRL) & 4) == 0 }
+@overflow(wrap)
+fn hle_mail_high(c: Cpu) -> u32 needs { std.Unsafe } {
+    if hle_waiting(c) { put(c, HLE_LAST, get(c, HLE_MAILS + get(c, HLE_HEAD).to_u64() * 8)) }
+    get(c, HLE_LAST) >> 16
+}
+@overflow(wrap)
+fn hle_mail_low(c: Cpu) -> u32 needs { std.Unsafe } {
+    if hle_waiting(c) {
+        let head = get(c, HLE_HEAD)
+        let e = HLE_MAILS + head.to_u64() * 8
+        put(c, HLE_LAST, get(c, e))
+        put(c, HLE_HEAD, (head + 1) % HLE_ROOM)
+        put(c, HLE_COUNT, get(c, HLE_COUNT) - 1)
+        if get(c, e + 4) != 0 { hle_interrupt(c, 0) }
+    }
+    put(c, HLE_LAST, get(c, HLE_LAST) & 0x7FFF_FFFF)
+    get(c, HLE_LAST) & 0xFFFF
+}
+fn hle_cpu_high(c: Cpu, v: u32) needs { std.Unsafe } { put(c, HLE_CPU, get(c, HLE_CPU) & 0xFFFF | v << 16) }
+fn hle_cpu_low(c: Cpu, v: u32) needs { std.Unsafe } {
+    let mail = get(c, HLE_CPU) & 0xFFFF_0000 | v & 0xFFFF
+    put(c, HLE_CPU, mail & 0x7FFF_FFFF)
+    hle_receive(c, mail)
+}
+
+// ---- Programs -----------------------------------------------------------------------------------------
+
+/// State of the current program, as a host address.
+@inline(always) @overflow(wrap) fn hle_prog(c: Cpu) -> u64 needs { std.Unsafe } { c.st + HLE_PROG + get(c, HLE_SLOT).to_u64() * HLE_SIZE }
+
+const HLE_HK_NONE: u32 = 0
+const HLE_HK_ROM: u32 = 1
+const HLE_HK_INIT: u32 = 2
+const HLE_HK_CARD: u32 = 3
+const HLE_HK_GBA: u32 = 4
+const HLE_HK_AX: u32 = 5
+const HLE_HK_ZELDA: u32 = 6
+const HLE_HK_ASND: u32 = 7
+const HLE_HK_AESND: u32 = 8
+
+/// What kind of program a hash belongs to. Wii programs are unknown here.
+fn hle_kind(hash: u32) -> u32 {
+    match hash {
+        0 => HLE_HK_ROM,
+        1 => HLE_HK_INIT,
+        0x65D6_CC6F => HLE_HK_CARD,
+        0xDD7E_72D5 => HLE_HK_GBA,
+        0x3AD3_B7AC | 0x3DAF_59B9 | 0x4E8A_8B21 | 0x07F8_8145 | 0xE213_6399 => HLE_HK_AX,
+        0x8D69_A19B | 0xCC2F_D441 | 0xA815_82E2 | 0xDBBE_EB61 | 0xBAD8_76EF | 0xFA9C_576F | 0x614D_D145 | 0x5DBF_8BF1 | 0x373A_950E => HLE_HK_ASND,
+        0x0083_66AF | 0x0780_66AB | 0x5AD4_D933 | 0x84C6_80A9 | 0xA02A_6131 | 0x2E5E_4100 | 0x002E_5E41 => HLE_HK_AESND,
+        _ => if hle_zelda_flags(hash) is .Some(_) { HLE_HK_ZELDA } else { HLE_HK_NONE },
+    }
+}
+
+/// Starts a program from nothing in the current place.
+@overflow(wrap)
+fn hle_begin(c: Cpu, hash: u32) needs { std.Unsafe } {
+    let p = hle_prog(c)
+    for k in 0..HLE_SIZE / 8 { st64(p + k * 8, 0) }
+    st32(p + HLE_HP_HASH, hash)
+    match hle_kind(hash) {
+        1 => hle_send(c, 0x8071_FEED, false),
+        2 => hle_send(c, 0x8054_4348, false),
+        5 => hle_send(c, HLE_TASK_INIT, true),
+        6 => hle_zelda_begin(c, p),
+        _ => hle_send(c, HLE_TASK_INIT, false),
+    }
+}
+fn hle_set_program(c: Cpu, hash: u32) needs { std.Unsafe } {
+    put(c, HLE_COUNT, 0)
+    hle_begin(c, hash)
+}
+/// Switches programs, keeping the first one so that it can be resumed.
+@overflow(wrap)
+fn hle_swap_program(c: Cpu, hash: u32) needs { std.Unsafe } {
+    put(c, HLE_COUNT, 0)
+    let slot = get(c, HLE_SLOT)
+    let other = HLE_PROG + (1 - slot).to_u64() * HLE_SIZE
+    if get(c, other) == hash {
+        st32(hle_prog(c), HLE_NONE)
+        put(c, HLE_SLOT, 1 - slot)
+        return
+    }
+    if get(c, other) == HLE_NONE { put(c, HLE_SLOT, 1 - slot) }
+    hle_begin(c, hash)
+}
+
+/// Ten mails say which program to load; then it starts.
+@overflow(wrap)
+fn hle_next_program(c: Cpu, p: u64, mail: u32) needs { std.Unsafe } {
+    let n = ld32(p + HLE_HP_STEPS)
+    st32(p + HLE_HP_NEXT + n.to_u64() * 4, mail)
+    st32(p + HLE_HP_STEPS, n + 1)
+    if n < 9 { return }
+    st32(p + HLE_HP_STEPS, 0)
+    st32(p + HLE_HP_RESUMED, 1)
+    st32(p + HLE_HP_LOADING, 0)
+    let at = ld32(p + HLE_HP_NEXT + 12)
+    let len = ld32(p + HLE_HP_NEXT + 16) & 0xFFFF
+    let to = ld32(p + HLE_HP_NEXT + 20) & 0xFFFF
+    let pc = ld32(p + HLE_HP_NEXT + 24) & 0xFFFF
+    let hash = hle_hash(c, at, len)
+    if hle_kind(hash) >= HLE_HK_CARD {
+        hle_swap_program(c, hash)
+        return
+    }
+    let data = ld32(p + HLE_HP_NEXT + 28)
+    let data_len = ld32(p + HLE_HP_NEXT + 32) & 0xFFFF
+    let data_to = ld32(p + HLE_HP_NEXT + 36) & 0xFFFF
+    hle_swap_program(c, hash)
+    hle_give_up(c, hash, at, len, to, pc)
+    for k in 0..data_len / 2 { p16(c.st, D_DRAM + (data_to + k & 0xFFF).to_u64() * 2, hle_mem16(c, data + k * 2)) }
+}
+
+/// Lets the interpreter run a program that isn't known, by sending the boot ROM the usual mails.
+@overflow(wrap)
+fn hle_give_up(c: Cpu, hash: u32, at: u32, len: u32, to: u32, pc: u32) needs { std.Unsafe } {
+    note(c, BAD_UCODE, hash, len)
+    let d = c.st
+    put(c, HLE_COUNT, 0)
+    put(c, HLE_MODE, 2)
+    let ctrl = g32(d, D_CTRL)
+    p32(d, D_CTRL, ctrl & ~4u32)
+    dsp_reset(d)
+    p32(d, D_EXC, 0)
+    p32(d, D_MAIL, 0)
+    p32(d, D_MAIL + 4, 0)
+    hle_run_until(c, 1, true)
+    let _ = mail_low(d, 1)
+    for mail in [0x80F3_A001u32, at, 0x80F3_C002, to, 0x80F3_A002, len, 0x80F3_B002, 0, 0x80F3_D001, pc] {
+        set_mail_high(d, 0, mail >> 16)
+        set_mail_low(d, 0, mail & 0xFFFF)
+        hle_run_until(c, 0, false)
+    }
+    p32(d, D_CTRL, ctrl)
+    put(c, A_SLICE, 0)
+    put64(c, A_TDSP, cycles(c) + DSP_PERIOD)
+    end_slice(c)
+}
+/// Runs the interpreter until a mailbox is full, or empty.
+@overflow(wrap)
+fn hle_run_until(c: Cpu, box: u64, full: bool) needs { std.Unsafe } {
+    for _ in 0..1000u32 {
+        if (g32(c.st, D_MAIL + box * 4) >> 31 != 0) == full { return }
+        dsp_run(c, 4)
+    }
+}
+
+/// The interpreter copies a program of `n` bytes into its memory. If it is one of ours, it won't run it:
+/// instructions that halt take its place, and `hle_slice` then takes over.
+fn hle_takes_back(c: Cpu, from: u32, n: u32) -> bool needs { std.Unsafe } {
+    if get(c, HLE_MODE) != 2 { return false }
+    let hash = hle_hash(c, from, n)
+    if hle_kind(hash) < HLE_HK_CARD { return false }
+    put(c, HLE_BACK, hash)
+    put(c, HLE_CTRL, g32(c.st, D_CTRL))
+    true
+}
+/// Runs the interpreter for `n` instructions.
+fn hle_slice(c: Cpu, n: u32) needs { std.Unsafe } {
+    dsp_run(c, n)
+    let hash = get(c, HLE_BACK)
+    if hash == 0 || (g32(c.st, D_CTRL) & 4) == 0 { return }
+    p32(c.st, D_CTRL, get(c, HLE_CTRL))
+    put(c, HLE_BACK, 0)
+    put(c, HLE_MODE, 1)
+    put(c, HLE_LAST, g32(c.st, D_MAIL + 4) & 0x7FFF_FFFF)
+    // What the interpreter ran cannot be resumed.
+    st32(hle_prog(c), HLE_NONE)
+    hle_swap_program(c, hash)
+}
+
+/// The CPU writes the control register.
+@overflow(wrap)
+fn hle_set_control(c: Cpu, v: u32) needs { std.Unsafe } {
+    let n = v & 0xFFFF
+    let start = (get(c, D_CTRL) & 0x800) != 0 && (n & 0x800) == 0
+    if !hle_active(c) {
+        if (n & 1) == 0 && !start {
+            dsp_set_control(c, n)
+            return
+        }
+        // A reset ends the interpreter's turn.
+        put(c, HLE_MODE, 1)
+        put(c, HLE_BACK, 0)
+        put(c, HLE_LAST, g32(c.st, D_MAIL + 4) & 0x7FFF_FFFF)
+    }
+    if (n & 1) != 0 {
+        hle_set_program(c, HLE_ROM)
+        n &= ~1u32
+    }
+    if start {
+        // The program at the 16 MiB mark only initialises the DSP, so nobody looks at it.
+        hle_set_program(c, HLE_INIT)
+        n |= 0x400
+        put64(c, D_INITAT, timebase(c) + 130)
+    }
+    put(c, D_CTRL, n)
+}
+
+// ---- What each program does with mail and time ----------------------------------------------------------
+
+fn hle_receive(c: Cpu, mail: u32) needs { std.Unsafe } {
+    let p = hle_prog(c)
+    let kind = hle_kind(ld32(p + HLE_HP_HASH))
+    if kind >= HLE_HK_GBA && ld32(p + HLE_HP_LOADING) != 0 {
+        hle_next_program(c, p, mail)
+        return
+    }
+    match kind {
+        1 => hle_rom_mail(c, p, mail),
+        // Its answer is lost in the switch, as in Dolphin; games only wait for the ROM's greeting.
+        3 => hle_set_program(c, HLE_ROM),
+        4 => hle_gba_mail(c, p, mail),
+        5 => hle_ax_mail(c, p, mail),
+        6 => hle_zelda_mail(c, p, mail),
+        7 => hle_asnd_mail(c, p, mail),
+        8 => hle_aesnd_mail(c, p, mail),
+        _ => (),
+    }
+}
+
+/// Every millisecond.
+fn hle_update(c: Cpu) needs { std.Unsafe } {
+    let p = hle_prog(c)
+    match hle_kind(ld32(p + HLE_HP_HASH)) {
+        3 | 4 | 7 | 8 => {
+            if get(c, HLE_COUNT) != 0 { hle_interrupt(c, 0) }
+        }
+        5 | 6 => {
+            if ld32(p + HLE_HP_RESUMED) != 0 {
+                st32(p + HLE_HP_RESUMED, 0)
+                hle_send(c, HLE_TASK_RESUME, true)
+            }
+        }
+        _ => (),
+    }
+}
+
+/// Mails about tasks that most programs treat alike.
+fn hle_task(c: Cpu, p: u64, mail: u32) needs { std.Unsafe } {
+    match mail {
+        0xCDD1_0001 => st32(p + HLE_HP_LOADING, 1),
+        0xCDD1_0002 => hle_set_program(c, HLE_ROM),
+        _ => note(c, BAD_SOUND, 2, mail),
+    }
+}
+
+const HLE_ROM_WHAT: u64 = HLE_HP_OWN // the setting that the next mail gives, or 0
+const HLE_ROM_AT: u64 = HLE_HP_OWN + 4
+const HLE_ROM_LEN: u64 = HLE_HP_OWN + 8
+const HLE_ROM_TO: u64 = HLE_HP_OWN + 12
+
+fn hle_rom_mail(c: Cpu, p: u64, mail: u32) needs { std.Unsafe } {
+    let what = ld32(p + HLE_ROM_WHAT)
+    if what == 0 {
+        if mail >> 16 == 0x80F3 { st32(p + HLE_ROM_WHAT, mail) } else { hle_send(c, 0xFEEE_0000 | mail & 0xFFFF, false) }
+        return
+    }
+    st32(p + HLE_ROM_WHAT, 0)
+    match what {
+        0x80F3_A001 => st32(p + HLE_ROM_AT, mail),
+        0x80F3_A002 => st32(p + HLE_ROM_LEN, mail & 0xFFFF),
+        0x80F3_C002 => st32(p + HLE_ROM_TO, mail & 0xFFFF),
+        0x80F3_D001 => {
+            let at = ld32(p + HLE_ROM_AT)
+            let len = ld32(p + HLE_ROM_LEN)
+            let to = ld32(p + HLE_ROM_TO)
+            let hash = hle_hash(c, at, len)
+            if hle_kind(hash) >= HLE_HK_CARD { hle_set_program(c, hash) } else { hle_give_up(c, hash, at, len, to, mail & 0xFFFF) }
+        }
+        _ => (),
+    }
+}
+
+const HLE_GBA_STATE: u64 = HLE_HP_OWN // waits for: 0 a request, 1 an address, 2 the next task
+
+fn hle_gba_mail(c: Cpu, p: u64, mail: u32) needs { std.Unsafe } {
+    match ld32(p + HLE_GBA_STATE) {
+        0 => {
+            if mail == 0xABBA_0000 { st32(p + HLE_GBA_STATE, 1) } else { note(c, BAD_SOUND, 3, mail) }
+        }
+        1 => {
+            hle_gba_answer(c, mail & 0x0FFF_FFFF)
+            hle_send(c, HLE_TASK_DONE, false)
+            st32(p + HLE_GBA_STATE, 2)
+        }
+        _ => hle_task(c, p, mail),
+    }
+}
+
+/// Answers a Game Boy Advance's challenge and packs the parameters of a program sent to it.
+@overflow(wrap)
+fn hle_gba_answer(c: Cpu, a: u32) needs { std.Unsafe } {
+    let challenge = ld32(phys(c, a))
+    let palette = hle_mem32(c, a + 4)
+    let speed = hle_mem32(c, a + 8).to_u8().to_i8().to_i32()
+    let len = hle_mem32(c, a + 12)
+    let to = hle_mem32(c, a + 16)
+    hle_put32(c, to, challenge ^ 0x6F64_6573)
+    let look = if speed < 0 { ((2 - speed) * 2).to_u32() | palette << 4 } else if speed == 0 { palette * 2 | 0x70 } else { ((speed - 1) * 2).to_u32() | palette << 4 }
+    look &= 0xFFFF
+    let body = ((len + 7 & ~7u32) - 0x200).to_i32()
+    let pairs = if body < 0 { 0 } else { (body / 8).to_u32() & 0xFFFF }
+    look |= (pairs & 0x4000) >> 14
+    let t1 = ((pairs << 16 | 0x3F80) & 0x3F80_FFFF) * 2
+    t1 += ((t1 >> 8).to_u8().to_i8().to_i32().to_u32() & pairs) << 16
+    let t2 = ((look & 0xFF) << 16) + (t1 & 0xFF_0000) + (t1 >> 8 & 0xFF_FF00)
+    let t3 = look << 16 | t2 << 8 & 0xFF00_0000 | t1 >> 16 | 0x8080_8080
+    t3 = t3 ^ (if (t3 & 0x200) != 0 { 0x6F64_6573u32 } else { 0x6177_614B })
+    hle_put32(c, to + 4, t3)
+}
+
+// ---- Sample decoding, like the DSP's accelerator ----------------------------------------------------------
+
+struct HleDecoder { start: u32, end: u32, at: u32, fmt: u32, gain: i32, y1: i32, y2: i32, scale: u32, stopped: bool = false, ended: bool = false }
+
+/// One raw value of 4, 8 or 16 bits from auxiliary memory.
+@inline(always) @overflow(wrap)
+fn hle_decoder_raw(d: u64, at: u32, fmt: u32) -> u32 needs { std.Unsafe } {
+    match fmt & 3 {
+        0 => aram_byte(d, at >> 1) >> (if (at & 1) != 0 { 0 } else { 4 }) & 15,
+        1 => aram_byte(d, at),
+        2 => aram_byte(d, at * 2) << 8 | aram_byte(d, at * 2 + 1),
+        _ => 0,
+    }
+}
+/// The next sample; `set` holds the 16 filter coefficients. At the end, `ended` is set and nothing more
+/// comes until the caller clears `stopped`.
+@overflow(wrap)
+fn hle_decoder_next(d: u64, mut a: HleDecoder, set: u64) -> i32 needs { std.Unsafe } {
+    if a.stopped { return 0 }
+    let mode = a.fmt >> 2 & 3
+    let raw = if (mode & 1) != 0 { 0 } else { hle_s16(hle_decoder_raw(d, a.at, a.fmt)) }
+    let k = (a.scale >> 4 & 7).to_u64() * 4
+    let c1 = hle_s16(ld16(set + k).to_u32()) * a.y1
+    let c2 = hle_s16(ld16(set + k + 2).to_u32()) * a.y2
+    let step: u32 = 1
+    let out: i32 = 0
+    if mode == 0 {
+        let nib = raw & 15
+        if nib >= 8 { nib -= 16 }
+        out = hle_clamp((nib << (a.scale & 15).to_i32()) + ((0x400 + c1 + c2) >> 11))
+        a.at += 1
+        if (a.end & 15) == 0 && a.at == a.end {
+            a.at = a.start + 1
+        } else if (a.end & 15) == 1 && a.at == a.end - 1 {
+            a.at = a.start
+        } else if (a.at & 15) == 0 {
+            // Every 16 nibbles start with a new scale.
+            a.scale = aram_byte(d, a.at >> 1)
+            a.at += 2
+            step = 3
+        }
+    } else {
+        let sh: i32 = match a.fmt >> 4 & 3 {
+            0 => 11,
+            2 => 16,
+            _ => 0,
+        }
+        out = hle_s16((((a.gain * raw) >> sh) + (c1 >> sh) + (c2 >> sh)).to_u32())
+        if mode != 1 { a.at += 1 }
+    }
+    a.y2 = a.y1
+    a.y1 = out
+    if a.at == a.end + step {
+        a.at = a.start
+        a.stopped = true
+        a.ended = true
+    }
+    a.at &= 0xBFFF_FFFF
+    out
+}

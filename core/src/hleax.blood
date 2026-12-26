@@ -1,0 +1,459 @@
+/// AX, the sound program of most GameCube games. Every 5 ms the CPU sends a list of commands: mix the
+/// voices of a linked list, exchange the effect ("aux") buses with the CPU, output.
+/// Ported from Dolphin's UCodes/AX.cpp and AXVoice.h, without what they leave out (initial time delay).
+namespace gekko
+
+const HLE_AX_STATE: u64 = HLE_HP_OWN // waits for: 0 a list's size, 1 its address, 2 the next task
+const HLE_AX_SIZE: u64 = HLE_HP_OWN + 4
+const HLE_AX_PRESS: u64 = HLE_HP_OWN + 8 // position of the compressor
+const HLE_AX_LIST: u64 = 0x100 // u16 x 512
+const HLE_AX_BUS: u64 = 0x800 // i32 x 160 x 9: left, right, surround of main, aux A and aux B
+const HLE_AX_FRAMES: u32 = 160
+const HLE_AX_BUS_SIZE: u32 = HLE_AX_FRAMES * 4
+const HLE_AX_OLD: u32 = 0x4E8A_8B21 // the oldest version: other mixer bits, no low-pass filter
+
+@inline(always) @overflow(wrap) fn hle_ax_bus(p: u64, k: u32) -> u64 { p + HLE_AX_BUS + (k * HLE_AX_BUS_SIZE).to_u64() }
+
+fn hle_ax_mail(c: Cpu, p: u64, mail: u32) needs { std.Unsafe } {
+    match ld32(p + HLE_AX_STATE) {
+        0 => {
+            if mail >> 16 == 0xBABE {
+                st32(p + HLE_AX_SIZE, mail & 0xFFFF)
+                st32(p + HLE_AX_STATE, 1)
+            } else {
+                note(c, BAD_SOUND, 6, mail)
+            }
+        }
+        1 => {
+            hle_ax_read_list(c, p, mail, ld32(p + HLE_AX_SIZE))
+            hle_ax_run(c, p)
+            // Star Wars: The Clone Wars hangs if the answer comes at once. An empty list takes this long.
+            hle_send_late(c, HLE_TASK_YIELD, true, 2500)
+            st32(p + HLE_AX_STATE, 2)
+        }
+        _ => {
+            let task = HLE_TASK_TO_DSP | mail & 0xFFFF
+            match task {
+                0xCDD1_0000 => {
+                    hle_send(c, HLE_TASK_RESUME, true)
+                    st32(p + HLE_AX_STATE, 0)
+                }
+                0xCDD1_0003 => st32(p + HLE_AX_STATE, 0),
+                _ => {
+                    if task == HLE_TASK_NEW { st32(p + HLE_AX_STATE, 0) }
+                    hle_task(c, p, task)
+                }
+            }
+        }
+    }
+}
+
+fn hle_ax_read_list(c: Cpu, p: u64, a: u32, n: u32) needs { std.Unsafe } {
+    if n < 512 { hle_in16(c, p + HLE_AX_LIST, a, n) } else { note(c, BAD_SOUND, 7, n) }
+}
+
+/// Carries out the command list.
+@overflow(wrap)
+fn hle_ax_run(c: Cpu, p: u64) needs { std.Unsafe } {
+    let at: u32 = 0
+    let voices: u32 = 0
+    // The limit only stops lists that continue forever.
+    for _ in 0..10000u32 {
+        if at >= 512 { return }
+        let cmd = hle_ax_word(p, at)
+        let a = hle_ax_long(p, at + 1)
+        let b = hle_ax_long(p, at + 3)
+        at += 1
+        match cmd {
+            0x00 => {
+                hle_ax_setup(c, p, a)
+                at += 2
+            }
+            0x01 => {
+                for k in 0..3u32 {
+                    let vol = hle_ax_word(p, at + 2 + k).to_i64()
+                    // Dolphin reads the same three buses for each volume.
+                    let q = phys(c, a)
+                    for j in 0..HLE_AX_FRAMES * 3 {
+                        let e = hle_ax_bus(p, k * 3) + j.to_u64() * 4
+                        st32(e, ld32(e) + ((be32p(q + j.to_u64() * 4).to_i32().to_i64() * vol) >> 15).to_u32())
+                    }
+                }
+                at += 5
+            }
+            0x02 => {
+                voices = a
+                at += 2
+            }
+            0x03 => hle_ax_voices(c, p, voices),
+            0x04 | 0x05 => {
+                hle_ax_aux(c, p, (cmd - 3) * 3, a, b)
+                at += 4
+            }
+            0x06 => {
+                hle_out32(c, a, hle_ax_bus(p, 0), HLE_AX_FRAMES * 3)
+                at += 2
+            }
+            0x07 => {
+                hle_ax_load(c, hle_ax_bus(p, 0), a)
+                hle_ax_load(c, hle_ax_bus(p, 1), a)
+                hle_ax_blank(hle_ax_bus(p, 2))
+                at += 2
+            }
+            0x08 => {
+                note(c, BAD_SOUND, 8, cmd)
+                at += 10
+            }
+            0x09 => {
+                hle_ax_aux(c, p, 6, 0, a)
+                at += 2
+            }
+            0x0A | 0x0B | 0x0C => (),
+            0x0D => {
+                hle_ax_read_list(c, p, a, hle_ax_word(p, at + 2))
+                at = 0
+            }
+            0x0E => {
+                hle_ax_output(c, p, b, a)
+                at += 4
+            }
+            0x0F => return,
+            0x10 => {
+                hle_ax_aux_b(c, p, a, b)
+                at += 4
+            }
+            0x11 => {
+                hle_ax_load(c, hle_ax_bus(p, 0), a)
+                hle_ax_load(c, hle_ax_bus(p, 1), a)
+                for k in 0..HLE_AX_FRAMES.to_u64() { st32(hle_ax_bus(p, 0) + k * 4, 0 - ld32(hle_ax_bus(p, 0) + k * 4)) }
+                hle_ax_blank(hle_ax_bus(p, 2))
+                at += 2
+            }
+            0x12 => {
+                hle_ax_compress(c, p, hle_ax_word(p, at), hle_ax_word(p, at + 1), hle_ax_long(p, at + 2))
+                at += 4
+            }
+            0x13 => {
+                hle_out32(c, a, hle_ax_bus(p, 3), HLE_AX_FRAMES * 3)
+                hle_out32(c, b, hle_ax_bus(p, 8), HLE_AX_FRAMES)
+                hle_ax_add(c, hle_ax_bus(p, 0), hle_ax_long(p, at + 4), HLE_AX_FRAMES)
+                hle_ax_add(c, hle_ax_bus(p, 1), hle_ax_long(p, at + 6), HLE_AX_FRAMES)
+                hle_ax_add(c, hle_ax_bus(p, 6), hle_ax_long(p, at + 8), HLE_AX_FRAMES)
+                hle_ax_add(c, hle_ax_bus(p, 7), hle_ax_long(p, at + 10), HLE_AX_FRAMES)
+                at += 12
+            }
+            _ => {
+                note(c, BAD_SOUND, 9, cmd)
+                return
+            }
+        }
+    }
+}
+@inline(always) @overflow(wrap) fn hle_ax_word(p: u64, k: u32) -> u32 needs { std.Unsafe } { ld16(p + HLE_AX_LIST + (k & 511).to_u64() * 2).to_u32() }
+@inline(always) @overflow(wrap) fn hle_ax_long(p: u64, k: u32) -> u32 needs { std.Unsafe } { hle_ax_word(p, k) << 16 | hle_ax_word(p, k + 1) }
+
+// ---- Buses --------------------------------------------------------------------------------------------
+
+@overflow(wrap) fn hle_ax_blank(q: u64) needs { std.Unsafe } { for k in 0..HLE_AX_FRAMES.to_u64() { st32(q + k * 4, 0) } }
+@overflow(wrap)
+fn hle_ax_load(c: Cpu, q: u64, a: u32) needs { std.Unsafe } {
+    let s = phys(c, a)
+    for k in 0..HLE_AX_FRAMES.to_u64() { st32(q + k * 4, be32p(s + k * 4)) }
+}
+@overflow(wrap)
+fn hle_ax_add(c: Cpu, q: u64, a: u32, n: u32) needs { std.Unsafe } {
+    let s = phys(c, a)
+    for k in 0..n.to_u64() { st32(q + k * 4, ld32(q + k * 4) + be32p(s + k * 4)) }
+}
+
+/// Starts each bus with a value and a slope, which fade out the voices that were cut off.
+@overflow(wrap)
+fn hle_ax_setup(c: Cpu, p: u64, a: u32) needs { std.Unsafe } {
+    for k in 0..9u32 {
+        let v = hle_mem32(c, a + k * 6)
+        let slope = if v == 0 { 0 } else { hle_s16(hle_mem16(c, a + k * 6 + 4)).to_u32() }
+        for j in 0..HLE_AX_FRAMES { st32(hle_ax_bus(p, k) + j.to_u64() * 4, v + j * slope) }
+    }
+}
+/// Gives the CPU an effect bus and adds what it made of the last one to the main bus.
+fn hle_ax_aux(c: Cpu, p: u64, bus: u32, to: u32, from: u32) needs { std.Unsafe } {
+    if to != 0 { hle_out32(c, to, hle_ax_bus(p, bus), HLE_AX_FRAMES * 3) }
+    hle_ax_add(c, hle_ax_bus(p, 0), from, HLE_AX_FRAMES * 3)
+}
+/// The same for aux B with two channels, whose right one is subtracted.
+@overflow(wrap)
+fn hle_ax_aux_b(c: Cpu, p: u64, to: u32, from: u32) needs { std.Unsafe } {
+    hle_out32(c, to, hle_ax_bus(p, 6), HLE_AX_FRAMES * 2)
+    hle_ax_load(c, hle_ax_bus(p, 6), from)
+    hle_ax_load(c, hle_ax_bus(p, 7), from + HLE_AX_BUS_SIZE)
+    for k in 0..HLE_AX_FRAMES.to_u64() {
+        let l = hle_ax_bus(p, 0) + k * 4
+        let r = hle_ax_bus(p, 1) + k * 4
+        st32(l, ld32(l) + ld32(hle_ax_bus(p, 6) + k * 4))
+        st32(r, ld32(r) - ld32(hle_ax_bus(p, 7) + k * 4))
+    }
+}
+/// Turns the main bus down with a table of ramps while it is louder than `limit`, and for a while after.
+@overflow(wrap)
+fn hle_ax_compress(c: Cpu, p: u64, limit: u32, release: u32, table: u32) needs { std.Unsafe } {
+    let loud = false
+    for k in 0..HLE_AX_FRAMES.to_u64() * 2 {
+        let v = ld32(hle_ax_bus(p, 0) + k * 4).to_i32()
+        if (if v < 0 { 0 - v } else { v }) > limit.to_i32() { loud = true }
+    }
+    let at = ld32(p + HLE_AX_PRESS)
+    let ramp = at
+    if loud {
+        at = release
+    } else if at != 0 {
+        // The release ramps follow 11 attack ramps.
+        at -= 1
+        ramp = 11 + at
+    } else {
+        return
+    }
+    st32(p + HLE_AX_PRESS, at)
+    let q = phys(c, table + ramp * HLE_AX_FRAMES * 2)
+    for k in 0..HLE_AX_FRAMES.to_u64() {
+        let vol = be16(q + k * 2).to_i64()
+        for side in 0..2u32 {
+            let e = hle_ax_bus(p, side) + k * 4
+            st32(e, ((ld32(e).to_i32().to_i64() * vol) >> 15).to_u32())
+        }
+    }
+}
+/// Surround as it is; right and left interleaved, as the speakers take them.
+@overflow(wrap)
+fn hle_ax_output(c: Cpu, p: u64, to: u32, surround: u32) needs { std.Unsafe } {
+    hle_out32(c, surround, hle_ax_bus(p, 2), HLE_AX_FRAMES)
+    let q = phys(c, to)
+    for k in 0..HLE_AX_FRAMES.to_u64() {
+        let l = hle_clamp(ld32(hle_ax_bus(p, 0) + k * 4).to_i32())
+        let r = hle_clamp(ld32(hle_ax_bus(p, 1) + k * 4).to_i32())
+        st16(q + k * 4, r.to_u16().swap_bytes())
+        st16(q + k * 4 + 2, l.to_u16().swap_bytes())
+    }
+}
+
+// ---- Voices --------------------------------------------------------------------------------------------
+
+// Positions in a voice's parameter block, in 16-bit words.
+const HLE_PB_SRC: u32 = 4 // resampling: 0 four taps, 1 linear, 2 none
+const HLE_PB_TAPS: u32 = 5 // which table of taps
+const HLE_PB_MIX: u32 = 6
+const HLE_PB_ON: u32 = 7
+const HLE_PB_STREAM: u32 = 8
+const HLE_PB_VOL: u32 = 9 // {volume, step} x 9
+const HLE_PB_COUNTS: u32 = 34 // u16 x 5, updates per ms, then their address
+const HLE_PB_LASTS: u32 = 41 // last sample put on each bus
+const HLE_PB_ENV: u32 = 50 // volume and step before mixing
+const HLE_PB_LOOP: u32 = 55
+const HLE_PB_FORMAT: u32 = 56
+const HLE_PB_START: u32 = 57
+const HLE_PB_END: u32 = 59
+const HLE_PB_AT: u32 = 61
+const HLE_PB_COEF: u32 = 63 // i16 x 16
+const HLE_PB_GAIN: u32 = 79
+const HLE_PB_SCALE: u32 = 80
+const HLE_PB_Y1: u32 = 81
+const HLE_PB_Y2: u32 = 82
+const HLE_PB_RATIO: u32 = 83 // 16.16
+const HLE_PB_FRAC: u32 = 85
+const HLE_PB_OLD: u32 = 86 // the last 4 samples before resampling
+const HLE_PB_LOOP_SCALE: u32 = 90
+const HLE_PB_LOOP_Y1: u32 = 91
+const HLE_PB_LOOP_Y2: u32 = 92
+const HLE_PB_LOW: u32 = 93 // low-pass filter: on, y1, a0, b0. Not in the oldest version
+const HLE_PB_LOOPS: u32 = 97
+const HLE_PB_WORDS: u32 = 122
+
+/// The volume, last sample and mixer bits of each bus. Bits: play, ramp the volume.
+const HLE_AX_ROUTE: [(u32, u32, u32, u32); 9] = [
+    (0, 0, 0x0001, 0x0008), (1, 3, 0x0002, 0x0008), (7, 6, 0x0004, 0x0008),
+    (2, 1, 0x0010, 0x0040), (3, 4, 0x0020, 0x0040), (8, 7, 0x0080, 0x0100),
+    (4, 2, 0x0200, 0x0800), (5, 5, 0x0400, 0x0800), (6, 8, 0x1000, 0x2000),
+]
+
+/// The oldest version's mixer bits, in the form of the newer ones.
+fn hle_ax_old_mixer(m: u32) -> u32 {
+    let out: u32 = 0x0003
+    if (m & 0x10) != 0 {
+        if (m & 6) == 0 { out |= 0x0600 }
+        if (m & 7) == 1 { out |= 0x00B0 }
+    } else {
+        if (m & 1) != 0 { out |= 0x0030 }
+        if (m & 2) != 0 { out |= 0x0600 }
+        if (m & 4) != 0 {
+            out |= 0x0004
+            if (m & 1) != 0 { out |= 0x0080 }
+            if (m & 2) != 0 { out |= 0x1000 }
+        }
+    }
+    if (m & 8) != 0 { out |= 0x2948 }
+    out
+}
+
+@inline(always) @overflow(wrap) fn hle_pb(b: u64, k: u32) -> u32 needs { std.Unsafe } { ld16(b + k.to_u64() * 2).to_u32() }
+@inline(always) @overflow(wrap) fn hle_set_pb(b: u64, k: u32, v: u32) needs { std.Unsafe } { st16(b + k.to_u64() * 2, v.to_u16()) }
+@inline(always) @overflow(wrap) fn hle_pb_long(b: u64, k: u32) -> u32 needs { std.Unsafe } { hle_pb(b, k) << 16 | hle_pb(b, k + 1) }
+
+/// Mixes the voices of the list at `first` onto the buses.
+@overflow(wrap)
+fn hle_ax_voices(c: Cpu, p: u64, first: u32) needs { std.Unsafe } {
+    let b = c.st + HLE_TMP
+    let old = ld32(p + HLE_HP_HASH) == HLE_AX_OLD
+    let a = first
+    for _ in 0..4096u32 {
+        if a == 0 { return }
+        if old {
+            hle_in16(c, b, a, HLE_PB_LOW)
+            st64(b + HLE_PB_LOW.to_u64() * 2, 0)
+            hle_in16(c, b + HLE_PB_LOOPS.to_u64() * 2, a + HLE_PB_LOW * 2, HLE_PB_WORDS - HLE_PB_LOOPS)
+        } else {
+            hle_in16(c, b, a, HLE_PB_WORDS)
+        }
+        let updates = b + 0x200
+        hle_in16(c, updates, hle_pb_long(b, HLE_PB_COUNTS + 5), 64)
+        for ms in 0..5u32 {
+            // The CPU can change any parameter at the start of each millisecond.
+            let from: u32 = 0
+            for k in 0..ms { from += hle_pb(b, HLE_PB_COUNTS + k) }
+            let n = hle_pb(b, HLE_PB_COUNTS + ms)
+            if from < 32 && n <= 32 - from {
+                for k in from..from + n {
+                    let to = hle_pb(updates, k * 2)
+                    if to < HLE_PB_WORDS { hle_set_pb(b, to, hle_pb(updates, k * 2 + 1)) }
+                }
+            }
+            if hle_pb(b, HLE_PB_ON) == 1 { hle_ax_voice(c, p, b, ms, old) }
+        }
+        if old {
+            hle_out16(c, a, b, HLE_PB_LOW)
+            hle_out16(c, a + HLE_PB_LOW * 2, b + HLE_PB_LOOPS.to_u64() * 2, HLE_PB_WORDS - HLE_PB_LOOPS)
+        } else {
+            hle_out16(c, a, b, HLE_PB_WORDS)
+        }
+        a = hle_pb_long(b, 0)
+    }
+}
+
+/// Mixes one millisecond of a voice.
+@overflow(wrap)
+fn hle_ax_voice(c: Cpu, p: u64, b: u64, ms: u32, old: bool) needs { std.Unsafe } {
+    let s = b + 0x400 // 32 samples, i32
+    hle_ax_input(c, b, s)
+    let env = hle_pb(b, HLE_PB_ENV)
+    let env_step = hle_pb(b, HLE_PB_ENV + 1)
+    for k in 0..32u64 {
+        let v = ld32(s + k * 4).to_i32()
+        st32(s + k * 4, hle_clamp(v * hle_s16(env) >> 15).to_u32())
+        env += env_step
+    }
+    hle_set_pb(b, HLE_PB_ENV, env)
+    if hle_pb(b, HLE_PB_LOW) != 0 {
+        let y = hle_s16(hle_pb(b, HLE_PB_LOW + 1))
+        let a0 = hle_pb(b, HLE_PB_LOW + 2).to_i32()
+        let b0 = hle_s16(hle_pb(b, HLE_PB_LOW + 3))
+        for k in 0..32u64 {
+            y = hle_clamp(a0 * ld32(s + k * 4).to_i32() + b0 * y >> 15)
+            st32(s + k * 4, y.to_u32())
+        }
+        hle_set_pb(b, HLE_PB_LOW + 1, y.to_u32())
+    }
+    let mix = hle_pb(b, HLE_PB_MIX)
+    if old { mix = hle_ax_old_mixer(mix) }
+    for bus in 0..9u32 {
+        let r = HLE_AX_ROUTE[bus.to_u64()]
+        if (mix & r.2) == 0 { continue }
+        let vol = hle_pb(b, HLE_PB_VOL + r.0 * 2)
+        let step = if (mix & r.3) != 0 { hle_pb(b, HLE_PB_VOL + r.0 * 2 + 1) } else { 0 }
+        let q = hle_ax_bus(p, bus) + (ms * 128).to_u64()
+        let v: i32 = 0
+        for k in 0..32u64 {
+            v = hle_clamp(ld32(s + k * 4).to_i32() * (vol & 0xFFFF).to_i32() >> 15)
+            st32(q + k * 4, ld32(q + k * 4) + v.to_u32())
+            vol += step
+        }
+        hle_set_pb(b, HLE_PB_VOL + r.0 * 2, vol)
+        hle_set_pb(b, HLE_PB_LASTS + r.1, v.to_u32())
+    }
+    // Initial time delay (words 27 to 33) isn't there in Dolphin either.
+}
+
+@inline(always) @overflow(wrap)
+fn hle_ax_next(c: Cpu, b: u64, mut v: HleDecoder) -> i32 needs { std.Unsafe } {
+    let s = hle_decoder_next(c.st, mut v, b + HLE_PB_COEF.to_u64() * 2)
+    if v.ended {
+        v.ended = false
+        if hle_pb(b, HLE_PB_LOOP) != 0 {
+            v.scale = hle_pb(b, HLE_PB_LOOP_SCALE) & 0x7F
+            v.stopped = false
+            if hle_pb(b, HLE_PB_STREAM) != 1 {
+                v.y1 = hle_s16(hle_pb(b, HLE_PB_LOOP_Y1))
+                v.y2 = hle_s16(hle_pb(b, HLE_PB_LOOP_Y2))
+            } else {
+                hle_set_pb(b, HLE_PB_LOOPS, hle_pb(b, HLE_PB_LOOPS) + 1)
+            }
+        } else {
+            hle_set_pb(b, HLE_PB_ON, 0)
+        }
+    }
+    s
+}
+
+/// Reads 32 samples at the voice's own rate.
+@overflow(wrap)
+fn hle_ax_input(c: Cpu, b: u64, s: u64) needs { std.Unsafe } {
+    let v = HleDecoder {
+        start: hle_pb_long(b, HLE_PB_START) & 0x3FFF_FFFF, end: hle_pb_long(b, HLE_PB_END) & 0x3FFF_FFFF, at: hle_pb_long(b, HLE_PB_AT) & 0xBFFF_FFFF,
+        fmt: hle_pb(b, HLE_PB_FORMAT), gain: hle_s16(hle_pb(b, HLE_PB_GAIN)), y1: hle_s16(hle_pb(b, HLE_PB_Y1)), y2: hle_s16(hle_pb(b, HLE_PB_Y2)), scale: hle_pb(b, HLE_PB_SCALE) & 0x7F,
+    }
+    let kind = hle_pb(b, HLE_PB_SRC)
+    let frac = hle_pb(b, HLE_PB_FRAC)
+    let t0 = hle_s16(hle_pb(b, HLE_PB_OLD))
+    let t1 = hle_s16(hle_pb(b, HLE_PB_OLD + 1))
+    let t2 = hle_s16(hle_pb(b, HLE_PB_OLD + 2))
+    let t3 = hle_s16(hle_pb(b, HLE_PB_OLD + 3))
+    if kind <= 1 {
+        let ratio = hle_pb_long(b, HLE_PB_RATIO)
+        let taps = hle_pb(b, HLE_PB_TAPS) * 0x200
+        for k in 0..32u64 {
+            frac += ratio
+            while frac >= 0x1_0000 {
+                t0 = t1
+                t1 = t2
+                t2 = t3
+                t3 = hle_ax_next(c, b, mut v)
+                frac -= 0x1_0000
+            }
+            let out: i32 = 0
+            if kind == 0 {
+                let w = c.st + D_COEF + (taps + (frac >> 9 << 2) & 0x7FC).to_u64() * 2
+                let sum = t0.to_i64() * hle_s16(ld16(w).to_u32()).to_i64() + t1.to_i64() * hle_s16(ld16(w + 2).to_u32()).to_i64()
+                    + t2.to_i64() * hle_s16(ld16(w + 4).to_u32()).to_i64() + t3.to_i64() * hle_s16(ld16(w + 6).to_u32()).to_i64()
+                out = hle_clamp64(sum >> 15)
+            } else {
+                out = if frac == 0 { t0 } else { hle_s16((t0 * (0x1_0000 - frac).to_i32() + t1 * frac.to_i32() >> 16).to_u32()) }
+            }
+            st32(s + k * 4, out.to_u32())
+        }
+    } else {
+        for k in 0..32u64 {
+            t0 = t1
+            t1 = t2
+            t2 = t3
+            t3 = hle_ax_next(c, b, mut v)
+            st32(s + k * 4, t3.to_u32())
+        }
+    }
+    hle_set_pb(b, HLE_PB_OLD, t0.to_u32())
+    hle_set_pb(b, HLE_PB_OLD + 1, t1.to_u32())
+    hle_set_pb(b, HLE_PB_OLD + 2, t2.to_u32())
+    hle_set_pb(b, HLE_PB_OLD + 3, t3.to_u32())
+    hle_set_pb(b, HLE_PB_FRAC, frac)
+    hle_set_pb(b, HLE_PB_AT, v.at >> 16)
+    hle_set_pb(b, HLE_PB_AT + 1, v.at)
+    hle_set_pb(b, HLE_PB_Y1, v.y1.to_u32())
+    hle_set_pb(b, HLE_PB_Y2, v.y2.to_u32())
+    hle_set_pb(b, HLE_PB_SCALE, v.scale)
+}

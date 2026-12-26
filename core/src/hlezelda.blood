@@ -1,0 +1,872 @@
+/// The sound program of Nintendo's own games (Zelda, Mario, Pikmin, Animal Crossing) and the console's menu.
+/// The CPU queues commands; the main one renders frames of 80 samples from an array of voices, waiting for
+/// the CPU between them. Ported from Dolphin's UCodes/Zelda.cpp, with the same gaps: no filter on the back
+/// channels, no Twilight Princess output filter, commands 0C of the oldest versions and 0D ignored.
+namespace gekko
+
+// How the versions differ.
+const HLE_ZF_LOUDER: u32 = 1 // twice the volume for positioned voices
+const HLE_ZF_LIGHT: u32 = 2 // the early protocol: no positioned voices, no waiting between groups
+const HLE_ZF_FOUR: u32 = 4 // a voice goes to 4 buffers, not 6
+const HLE_ZF_TINY: u32 = 8 // voices are 0x80 words, not 0xC0
+const HLE_ZF_STEP: u32 = 16 // a voice gives a volume step, not a target
+const HLE_ZF_FRAME: u32 = 32 // waits for the CPU twice per frame, not every 16 voices
+const HLE_ZF_NO_0D: u32 = 64
+const HLE_ZF_GBA: u32 = 128 // command 0C answers a GBA
+const HLE_ZF_ODD_0C: u32 = 256 // command 0C does something unknown
+const HLE_ZF_WITH_0D: u32 = 512 // the render command carries the parameters of 0D
+
+fn hle_zelda_flags(hash: u32) -> Option<u32> {
+    match hash {
+        // The console's menu, NTSC and PAL.
+        0x24B2_2038 => .Some(HLE_ZF_LIGHT | HLE_ZF_FOUR | HLE_ZF_TINY | HLE_ZF_STEP | HLE_ZF_NO_0D | HLE_ZF_ODD_0C),
+        0x6BA3_B3EA => .Some(HLE_ZF_LIGHT | HLE_ZF_FOUR | HLE_ZF_NO_0D),
+        // Pikmin's demo; Pikmin and Animal Crossing.
+        0xDF05_9F68 | 0x4BE6_A5CB => .Some(HLE_ZF_LIGHT | HLE_ZF_NO_0D | HLE_ZF_GBA),
+        // Luigi's Mansion.
+        0x42F6_4AC4 => .Some(HLE_ZF_LIGHT | HLE_ZF_NO_0D | HLE_ZF_ODD_0C),
+        // Pikmin PAL; Super Mario Sunshine.
+        0x267F_D05A | 0x56D3_6052 => .Some(HLE_ZF_FRAME | HLE_ZF_NO_0D),
+        // The Wind Waker.
+        0x8684_0740 => .Some(0),
+        // Collector's Edition, Four Swords Adventures, Mario Kart, Pikmin 2.
+        0x2FCD_F1EC => .Some(HLE_ZF_LOUDER),
+        // Twilight Princess, Donkey Kong Jungle Beat.
+        0x6CA3_3A6D => .Some(HLE_ZF_LOUDER | HLE_ZF_WITH_0D),
+        _ => .None,
+    }
+}
+
+// Mail and commands.
+const HLE_Z_STATE: u64 = HLE_HP_OWN // one of ZS_
+const HLE_Z_EXPECT: u64 = HLE_HP_OWN + 4 // mails left of this command
+const HLE_Z_READ: u64 = HLE_HP_OWN + 8 // positions in HLE_Z_CMDS
+const HLE_Z_WRITE: u64 = HLE_HP_OWN + 12
+const HLE_Z_PENDING: u64 = HLE_HP_OWN + 16 // complete commands
+const HLE_Z_BLOCKED: u64 = HLE_HP_OWN + 20 // the CPU hasn't acknowledged the last frame
+const HLE_Z_MAX: u64 = HLE_HP_OWN + 24 // voices below this may be rendered
+const HLE_Z_HALF: u64 = HLE_HP_OWN + 28 // the next mail has the second half of the frame's voices
+const HLE_Z_FRAMES: u64 = HLE_HP_OWN + 32 // frames to render, and voices in each
+const HLE_Z_VOICES: u64 = HLE_HP_OWN + 36
+const HLE_Z_FRAME: u64 = HLE_HP_OWN + 40 // the present ones
+const HLE_Z_VOICE: u64 = HLE_HP_OWN + 44
+// Rendering.
+const HLE_Z_READY: u64 = HLE_HP_OWN + 48 // the frame has been begun
+const HLE_Z_LEFT: u64 = HLE_HP_OWN + 52 // output addresses
+const HLE_Z_RIGHT: u64 = HLE_HP_OWN + 56
+const HLE_Z_VOLUME: u64 = HLE_HP_OWN + 60
+const HLE_Z_VPBS: u64 = HLE_HP_OWN + 64
+const HLE_Z_ECHO: u64 = HLE_HP_OWN + 68 // address of the 4 reverb parameter blocks
+const HLE_Z_ECHO_AT: u64 = HLE_HP_OWN + 72 // u32 x 4, positions in their buffers
+const HLE_Z_ALLOW: u64 = 0x100 // u16 x 256, one bit per voice
+const HLE_Z_CMDS: u64 = 0x300 // u32 x 64
+const HLE_Z_TAPS: u64 = 0x400 // i16 x 256, resampling
+const HLE_Z_WAVES: u64 = 0x600 // i16 x 64 x 4, patterns that voices can play
+const HLE_Z_SINE: u64 = 0x800 // i16 x 128
+const HLE_Z_AFC: u64 = 0x900 // i16 x 32
+const HLE_Z_TAIL: u64 = 0x940 // i16 x 8 x 4, end of the last frame's reverb
+const HLE_Z_MIX: u64 = 0xA00 // i16 x 80 x 13, see `hle_zelda_buffer`
+
+const HLE_ZS_WAITING: u32 = 0
+const HLE_ZS_RENDERING: u32 = 1
+const HLE_ZS_COMMAND: u32 = 2
+const HLE_ZS_HALTED: u32 = 3
+
+const HLE_Z_LEN: u32 = 80 // samples in a frame
+const HLE_ZB_SIZE: u32 = HLE_Z_LEN * 2
+
+fn hle_zelda_begin(c: Cpu, p: u64) needs { std.Unsafe } {
+    if (hle_zelda_mode(p) & HLE_ZF_LIGHT) != 0 {
+        hle_send(c, 0x8888_1111, false)
+    } else {
+        hle_send(c, HLE_TASK_INIT, true)
+        hle_send(c, 0xF355_1111, false)
+    }
+}
+fn hle_zelda_mode(p: u64) -> u32 needs { std.Unsafe } { hle_zelda_flags(ld32(p + HLE_HP_HASH)) ?? 0 }
+
+fn hle_zelda_mail(c: Cpu, p: u64, mail: u32) needs { std.Unsafe } {
+    match ld32(p + HLE_Z_STATE) {
+        0 => if (hle_zelda_mode(p) & HLE_ZF_LIGHT) != 0 { hle_zelda_light(c, p, mail) } else { hle_zelda_waiting(c, p, mail) },
+        1 => hle_zelda_sync(c, p, mail),
+        2 => {
+            hle_zelda_store(p, mail)
+            let left = ld32(p + HLE_Z_EXPECT) - 1
+            st32(p + HLE_Z_EXPECT, left)
+            if left == 0 { hle_zelda_complete(c, p) }
+        }
+        _ => (),
+    }
+}
+/// A command has arrived in full.
+@overflow(wrap)
+fn hle_zelda_complete(c: Cpu, p: u64) needs { std.Unsafe } {
+    st32(p + HLE_Z_PENDING, ld32(p + HLE_Z_PENDING) + 1)
+    st32(p + HLE_Z_STATE, HLE_ZS_WAITING)
+    hle_zelda_commands(c, p)
+}
+fn hle_zelda_rendering(p: u64) -> bool needs { std.Unsafe } { ld32(p + HLE_Z_FRAME) != ld32(p + HLE_Z_FRAMES) }
+
+/// Mail while nothing is expected: about tasks, permission to render, or the length of a command.
+fn hle_zelda_waiting(c: Cpu, p: u64, mail: u32) needs { std.Unsafe } {
+    if (mail & 0x8000_0000) != 0 {
+        let task = HLE_TASK_TO_DSP | mail & 0xFFFF
+        if task == HLE_TASK_NEW || task == HLE_TASK_CONTINUE {
+            st32(p + HLE_Z_BLOCKED, 0)
+            hle_zelda_commands(c, p)
+            if task == HLE_TASK_NEW {
+                st32(p + HLE_HP_LOADING, 1)
+                st32(p + HLE_Z_STATE, HLE_ZS_WAITING)
+            }
+        } else if task == HLE_TASK_RESET {
+            hle_set_program(c, HLE_ROM)
+        } else {
+            st32(p + HLE_Z_STATE, HLE_ZS_HALTED)
+        }
+    } else if (mail & 0xFFFF) == 0 {
+        st32(p + HLE_Z_STATE, if hle_zelda_rendering(p) { HLE_ZS_RENDERING } else { HLE_ZS_HALTED })
+    } else {
+        st32(p + HLE_Z_STATE, HLE_ZS_COMMAND)
+        st32(p + HLE_Z_EXPECT, mail & 0xFFFF)
+    }
+}
+/// In the early protocol, the first mail of a command says how many follow.
+fn hle_zelda_light(c: Cpu, p: u64, mail: u32) needs { std.Unsafe } {
+    hle_zelda_store(p, mail)
+    let mode = hle_zelda_mode(p)
+    let cmd = mail >> 24 & 0x7F
+    let more: u32 = match cmd {
+        1 => 4,
+        2 => 2,
+        0x0C => if (mode & HLE_ZF_GBA) != 0 { 1 } else if (mode & HLE_ZF_ODD_0C) != 0 { 2 } else { 0 },
+        _ => 0,
+    }
+    if (mail & 0x8000_0000) == 0 || cmd > 3 && cmd != 0x0C { note(c, BAD_SOUND, 10, mail) }
+    st32(p + HLE_Z_EXPECT, more)
+    if more != 0 { st32(p + HLE_Z_STATE, HLE_ZS_COMMAND) } else if cmd != 3 { hle_zelda_complete(c, p) }
+}
+/// The CPU has finished preparing some voices.
+@overflow(wrap)
+fn hle_zelda_sync(c: Cpu, p: u64, mail: u32) needs { std.Unsafe } {
+    let mode = hle_zelda_mode(p)
+    if (mode & HLE_ZF_LIGHT) != 0 {
+        st32(p + HLE_Z_MAX, 0xFFFF_FFFF)
+        for k in 0..256u64 { st16(p + HLE_Z_ALLOW + k * 2, 0xFFFF) }
+        hle_zelda_render(c, p)
+        hle_interrupt(c, 0)
+    } else if (mode & HLE_ZF_FRAME) != 0 {
+        let half = ld32(p + HLE_Z_HALF)
+        st16(p + HLE_Z_ALLOW + half.to_u64() * 4, (mail >> 16).to_u16())
+        st16(p + HLE_Z_ALLOW + half.to_u64() * 4 + 2, mail.to_u16())
+        if half != 0 { st32(p + HLE_Z_MAX, 0xFFFF) }
+        hle_zelda_render(c, p)
+        if half != 0 { st32(p + HLE_Z_STATE, HLE_ZS_WAITING) }
+        st32(p + HLE_Z_HALF, 1 - half)
+    } else {
+        st32(p + HLE_Z_MAX, (mail >> 16 & 15) + 1 << 4)
+        st16(p + HLE_Z_ALLOW + (mail >> 16 & 0xFF).to_u64() * 2, mail.to_u16())
+        hle_zelda_render(c, p)
+        st32(p + HLE_Z_STATE, HLE_ZS_WAITING)
+    }
+}
+
+// ---- Commands -----------------------------------------------------------------------------------------
+
+@overflow(wrap)
+fn hle_zelda_store(p: u64, v: u32) needs { std.Unsafe } {
+    let at = ld32(p + HLE_Z_WRITE)
+    st32(p + HLE_Z_CMDS + at.to_u64() * 4, v)
+    st32(p + HLE_Z_WRITE, at + 1 & 63)
+}
+@overflow(wrap)
+fn hle_zelda_take(p: u64) -> u32 needs { std.Unsafe } {
+    let at = ld32(p + HLE_Z_READ)
+    if at == ld32(p + HLE_Z_WRITE) { return 0 }
+    st32(p + HLE_Z_READ, at + 1 & 63)
+    ld32(p + HLE_Z_CMDS + at.to_u64() * 4)
+}
+
+@overflow(wrap)
+fn hle_zelda_commands(c: Cpu, p: u64) needs { std.Unsafe } {
+    let mode = hle_zelda_mode(p)
+    if hle_zelda_rendering(p) || ld32(p + HLE_Z_BLOCKED) != 0 { return }
+    while ld32(p + HLE_Z_PENDING) != 0 {
+        if ld32(p + HLE_Z_READ) == ld32(p + HLE_Z_WRITE) { return }
+        let cmd = hle_zelda_take(p)
+        if (cmd & 0x8000_0000) == 0 { continue }
+        st32(p + HLE_Z_PENDING, ld32(p + HLE_Z_PENDING) - 1)
+        match cmd >> 24 & 0x7F {
+            0x00 | 0x0A | 0x0B | 0x0F => (),
+            0x01 => {
+                st32(p + HLE_Z_VOICES, cmd & 0xFFFF)
+                st32(p + HLE_Z_VPBS, hle_zelda_take(p))
+                let a = hle_zelda_take(p)
+                hle_in16(c, p + HLE_Z_TAPS, a, 256)
+                hle_in16(c, p + HLE_Z_WAVES, a + 0x200, 256)
+                if (mode & HLE_ZF_LIGHT) == 0 { hle_in16(c, p + HLE_Z_SINE, a + 0x400, 128) }
+                hle_in16(c, p + HLE_Z_AFC, hle_zelda_take(p), 32)
+                st32(p + HLE_Z_ECHO, hle_zelda_take(p))
+            }
+            0x02 => {
+                let frames = cmd >> 16 & 0xFF
+                st32(p + HLE_Z_FRAMES, frames)
+                st32(p + HLE_Z_VOLUME, cmd & 0xFFFF)
+                st32(p + HLE_Z_LEFT, hle_zelda_take(p))
+                st32(p + HLE_Z_RIGHT, hle_zelda_take(p))
+                if (mode & HLE_ZF_WITH_0D) != 0 {
+                    let _ = hle_zelda_take(p)
+                    let _ = hle_zelda_take(p)
+                }
+                st32(p + HLE_Z_FRAME, 0)
+                st32(p + HLE_Z_VOICE, 0)
+                if (mode & HLE_ZF_LIGHT) != 0 {
+                    hle_zelda_answer(c, mode, frames)
+                    st32(p + HLE_Z_STATE, HLE_ZS_RENDERING)
+                } else {
+                    hle_zelda_render(c, p)
+                }
+                return
+            }
+            0x03 => {
+                if (mode & HLE_ZF_LIGHT) != 0 {
+                    note(c, BAD_SOUND, 11, cmd)
+                    continue
+                }
+            }
+            0x0C => {
+                if (mode & HLE_ZF_GBA) != 0 {
+                    hle_gba_answer(c, hle_zelda_take(p))
+                } else if (mode & HLE_ZF_ODD_0C) != 0 {
+                    note(c, BAD_SOUND, 12, cmd)
+                    let _ = hle_zelda_take(p)
+                    let _ = hle_zelda_take(p)
+                }
+            }
+            0x0D => {
+                if (mode & HLE_ZF_NO_0D) == 0 { let _ = hle_zelda_take(p) }
+            }
+            _ => {
+                // 04 to 09 crash the real program; the others don't exist.
+                note(c, BAD_SOUND, 13, cmd)
+                st32(p + HLE_Z_STATE, HLE_ZS_HALTED)
+                return
+            }
+        }
+        hle_zelda_answer(c, mode, cmd >> 16)
+    }
+}
+
+/// Tells the CPU that a command is done, or a frame with `what` 0xFF00 | frame.
+@overflow(wrap)
+fn hle_zelda_answer(c: Cpu, mode: u32, what: u32) needs { std.Unsafe } {
+    if (mode & HLE_ZF_LIGHT) != 0 {
+        hle_send(c, 0x8000_0000 | (what >> 8 & 0x7F) * 2 + 0x62, false)
+    } else {
+        hle_send(c, HLE_TASK_SYNC, true)
+        hle_send(c, 0xF355_0000 | what & 0xFFFF, false)
+    }
+}
+
+/// Renders as far as the CPU has allowed.
+@overflow(wrap)
+fn hle_zelda_render(c: Cpu, p: u64) needs { std.Unsafe } {
+    if !hle_zelda_rendering(p) { return }
+    let mode = hle_zelda_mode(p)
+    let voices = std.num.min(ld32(p + HLE_Z_VOICES), 4096)
+    while ld32(p + HLE_Z_FRAME) < ld32(p + HLE_Z_FRAMES) {
+        let voice = ld32(p + HLE_Z_VOICE)
+        if voice == 0 { hle_zelda_open(c, p) }
+        while voice < voices {
+            if voice >= ld32(p + HLE_Z_MAX) { return }
+            if (ld16(p + HLE_Z_ALLOW + (voice >> 4).to_u64() * 2).to_u32() >> (15 - (voice & 15)) & 1) != 0 { hle_zelda_voice(c, p, mode, voice) }
+            voice += 1
+            st32(p + HLE_Z_VOICE, voice)
+        }
+        if (mode & HLE_ZF_LIGHT) == 0 { hle_zelda_answer(c, mode, 0xFF00 | ld32(p + HLE_Z_FRAME)) }
+        hle_zelda_close(c, p)
+        st32(p + HLE_Z_VOICE, 0)
+        st32(p + HLE_Z_MAX, 0)
+        st32(p + HLE_Z_FRAME, ld32(p + HLE_Z_FRAME) + 1)
+    }
+    if (mode & HLE_ZF_LIGHT) != 0 {
+        st32(p + HLE_Z_STATE, HLE_ZS_WAITING)
+    } else {
+        hle_send(c, HLE_TASK_FRAME, true)
+        st32(p + HLE_Z_BLOCKED, 1)
+    }
+}
+
+// ---- Mixing buffers -------------------------------------------------------------------------------------
+
+const HLE_ZB_LEFT: u32 = 0
+const HLE_ZB_RIGHT: u32 = 1
+const HLE_ZB_BACK_L: u32 = 2
+const HLE_ZB_BACK_R: u32 = 3
+const HLE_ZB_LEFT_ECHO: u32 = 4
+const HLE_ZB_RIGHT_ECHO: u32 = 5
+const HLE_ZB_BACK_L_ECHO: u32 = 6
+const HLE_ZB_BACK_R_ECHO: u32 = 7
+const HLE_ZB_ECHO_1: u32 = 8 // 8 to 12 have no known purpose
+const HLE_ZB_NONE: u32 = 13
+
+@inline(always) @overflow(wrap) fn hle_zelda_mix(p: u64, b: u32) -> u64 { p + HLE_Z_MIX + (b * HLE_ZB_SIZE).to_u64() }
+/// Games name buffers by their address in the DSP's memory.
+fn hle_zelda_buffer(id: u32) -> u32 {
+    match id {
+        0x0D00 => HLE_ZB_LEFT,
+        0x0D60 => HLE_ZB_RIGHT,
+        0x0F40 => HLE_ZB_BACK_L,
+        0x0CA0 => HLE_ZB_BACK_R,
+        0x0E80 => HLE_ZB_LEFT_ECHO,
+        0x0EE0 => HLE_ZB_RIGHT_ECHO,
+        0x0C00 => HLE_ZB_BACK_L_ECHO,
+        0x0C50 => HLE_ZB_BACK_R_ECHO,
+        0x0DC0 => HLE_ZB_ECHO_1,
+        0x0E20 => 9,
+        0x09A0 => 10,
+        0x0FA0 => 11,
+        0x0B00 => 12,
+        _ => HLE_ZB_NONE,
+    }
+}
+
+@inline(always) @overflow(wrap) fn hle_zs(q: u64, k: u32) -> i32 needs { std.Unsafe } { hle_s16(ld16(q + k.to_u64() * 2).to_u32()) }
+@inline(always) @overflow(wrap) fn hle_set_zs(q: u64, k: u32, v: i32) needs { std.Unsafe } { st16(q + k.to_u64() * 2, v.to_u16()) }
+
+/// Multiplies a buffer by a volume whose 1.0 is 1 << shift.
+@overflow(wrap)
+fn hle_zelda_scale(q: u64, vol: u32, shift: i32) needs { std.Unsafe } {
+    for k in 0..HLE_Z_LEN { hle_set_zs(q, k, hle_clamp(hle_zs(q, k) * vol.to_i32() >> shift)) }
+}
+/// Adds `n` samples at a 1.15 volume.
+@overflow(wrap)
+fn hle_zelda_add(to: u64, from: u64, n: u32, vol: u32) needs { std.Unsafe } {
+    for k in 0..n { hle_set_zs(to, k, hle_zs(to, k) + hle_clamp(hle_zs(from, k) * vol.to_i32() >> 15)) }
+}
+/// Adds a frame while the volume (in the upper half) moves by `step` per sample; returns the last volume.
+@overflow(wrap)
+fn hle_zelda_ramp(to: u64, from: u64, vol: i32, step: i32) -> i32 needs { std.Unsafe } {
+    if vol == 0 && step == 0 { return 0 }
+    let v = vol
+    for k in 0..HLE_Z_LEN {
+        hle_set_zs(to, k, hle_zs(to, k) + ((v >> 16) * hle_zs(from, k) >> 16))
+        v += step
+    }
+    v
+}
+
+@overflow(wrap)
+fn hle_zelda_open(c: Cpu, p: u64) needs { std.Unsafe } {
+    if ld32(p + HLE_Z_READY) != 0 { return }
+    hle_zelda_silence(p, HLE_ZB_LEFT)
+    hle_zelda_silence(p, HLE_ZB_RIGHT)
+    hle_zelda_scale(hle_zelda_mix(p, HLE_ZB_BACK_L), 0x6784, 15)
+    hle_zelda_scale(hle_zelda_mix(p, HLE_ZB_BACK_R), 0x6784, 15)
+    hle_zelda_echo(c, p)
+    hle_zelda_add(hle_zelda_mix(p, HLE_ZB_LEFT_ECHO), hle_zelda_mix(p, HLE_ZB_BACK_L_ECHO), 80, 0x7FFF)
+    hle_zelda_add(hle_zelda_mix(p, HLE_ZB_RIGHT_ECHO), hle_zelda_mix(p, HLE_ZB_BACK_L_ECHO), 80, 0xB820)
+    // Only the second half of this buffer, onto the first half of the others.
+    hle_zelda_add(hle_zelda_mix(p, HLE_ZB_LEFT_ECHO), hle_zelda_mix(p, HLE_ZB_BACK_R_ECHO) + 80, 40, 0xB820)
+    hle_zelda_add(hle_zelda_mix(p, HLE_ZB_RIGHT_ECHO), hle_zelda_mix(p, HLE_ZB_BACK_R_ECHO) + 80, 40, 0x7FFF)
+    hle_zelda_silence(p, HLE_ZB_BACK_L_ECHO)
+    hle_zelda_silence(p, HLE_ZB_BACK_R_ECHO)
+    // Patterns 2 and 3 change every frame.
+    let w = p + HLE_Z_WAVES + 256
+    let y2 = hle_zs(w, 62)
+    let y1 = hle_zs(w, 63)
+    for k in 0..64u32 {
+        let x = hle_zs(w, k)
+        let v = if (k & 1) == 0 { y2 * y1 - (x << 16) } else { 2 * (y2 * y1 + (x << 16)) }
+        y2 = y1
+        y1 = x
+        hle_set_zs(w, k, v >> 16)
+    }
+    w += 128
+    y2 = hle_zs(w, 62)
+    y1 = hle_zs(w, 63)
+    let step = (hle_zs(w, 0) + (y1 * y2 + ((y2 << 16) + y1) >> 16) & 0x1FF) | 0x2000
+    for k in 0..64u32 { hle_set_zs(w, k, y1 + (k.to_i32() + 1) * step) }
+    st32(p + HLE_Z_READY, 1)
+}
+@overflow(wrap) fn hle_zelda_silence(p: u64, b: u32) needs { std.Unsafe } { for k in 0..HLE_Z_LEN { hle_set_zs(hle_zelda_mix(p, b), k, 0) } }
+
+@overflow(wrap)
+fn hle_zelda_close(c: Cpu, p: u64) needs { std.Unsafe } {
+    for side in 0..2u32 {
+        let q = hle_zelda_mix(p, side)
+        let to = HLE_Z_LEFT + side.to_u64() * 4
+        hle_zelda_scale(q, ld32(p + HLE_Z_VOLUME), 12)
+        hle_out16(c, ld32(p + to), q, HLE_Z_LEN)
+        st32(p + to, ld32(p + to) + HLE_ZB_SIZE)
+    }
+    let a = ld32(p + HLE_Z_ECHO)
+    if a != 0 {
+        for k in 0..4u32 {
+            let b = a + k * 32
+            if hle_mem16(c, b) == 0 { continue }
+            let place = p + HLE_Z_ECHO_AT + k.to_u64() * 4
+            let at = ld32(place)
+            hle_out16(c, hle_mem32(c, b + 4) + at * HLE_ZB_SIZE, hle_zelda_mix(p, hle_zelda_echo_buffer(k)), HLE_Z_LEN)
+            let size = hle_mem16(c, b + 2)
+            st32(place, if size == 0 { 0 } else { (at + 1) % size })
+        }
+    }
+    st32(p + HLE_Z_READY, 0)
+}
+fn hle_zelda_echo_buffer(k: u32) -> u32 { if k < 2 { HLE_ZB_ECHO_1 + k } else { HLE_ZB_LEFT_ECHO + k - 2 } }
+
+/// Takes what was put into four delay lines some frames ago, filters it and mixes it.
+@overflow(wrap)
+fn hle_zelda_echo(c: Cpu, p: u64) needs { std.Unsafe } {
+    let a = ld32(p + HLE_Z_ECHO)
+    if a == 0 { return }
+    let w = c.st + HLE_TMP
+    for k in 0..4u32 {
+        let b = a + k * 32
+        let on = hle_mem16(c, b)
+        if on == 0 { continue }
+        // The filter needs 8 samples more, from the frame before.
+        let tail = p + HLE_Z_TAIL + k.to_u64() * 16
+        for j in 0..8u32 { hle_set_zs(w, j, hle_zs(tail, j)) }
+        hle_in16(c, w + 16, hle_mem32(c, b + 4) + ld32(p + HLE_Z_ECHO_AT + k.to_u64() * 4) * HLE_ZB_SIZE, HLE_Z_LEN)
+        for j in 0..8u32 { hle_set_zs(tail, j, hle_zs(w, 80 + j)) }
+        if (on & 1) != 0 { hle_zelda_echo_filter(c, w, b + 16) }
+        for j in 0..2u32 {
+            let to = hle_zelda_buffer(hle_mem16(c, b + 8 + j * 4))
+            if to != HLE_ZB_NONE { hle_zelda_add(hle_zelda_mix(p, to), w, HLE_Z_LEN, hle_mem16(c, b + 10 + j * 4)) }
+        }
+        if (on & 2) != 0 { hle_zelda_echo_filter(c, w, b + 16) }
+        let q = hle_zelda_mix(p, hle_zelda_echo_buffer(k))
+        for j in 0..HLE_Z_LEN { hle_set_zs(q, j, hle_zs(w, j)) }
+    }
+}
+@overflow(wrap)
+fn hle_zelda_echo_filter(c: Cpu, w: u64, coefs: u32) needs { std.Unsafe } {
+    for k in 0..HLE_Z_LEN {
+        let sum: i32 = 0
+        for j in 0..8u32 { sum += hle_zs(w, k + j) * hle_s16(hle_mem16(c, coefs + j * 2)) }
+        hle_set_zs(w, k, hle_clamp(sum >> 15))
+    }
+}
+
+// ---- Voices --------------------------------------------------------------------------------------------
+
+// Positions in a voice's parameter block, in 16-bit words.
+const HLE_VP_ON: u32 = 0
+const HLE_VP_DONE: u32 = 1
+const HLE_VP_RATIO: u32 = 2 // 4.12
+const HLE_VP_RESET: u32 = 4
+const HLE_VP_END: u32 = 5 // reached the end
+const HLE_VP_FROZEN: u32 = 6 // repeats HLE_VP_LAST
+const HLE_VP_ROUTES: u32 = 8 // {buffer, target volume, volume, ?} x 6
+const HLE_VP_PLACE: u32 = 0x28 // position: x << 8 | y, 7 bits each
+const HLE_VP_ECHO: u32 = 0x29
+const HLE_VP_NOW: u32 = 0x2A // volume, and its target
+const HLE_VP_GOAL: u32 = 0x2B
+const HLE_VP_PLACED: u32 = 0x2C // uses these four instead of the routes
+const HLE_VP_FRAC: u32 = 0x30
+const HLE_VP_KEPT: u32 = 0x32 // decoded samples left in HLE_VP_BLOCK
+const HLE_VP_LAST: u32 = 0x33
+const HLE_VP_POS: u32 = 0x34 // u32
+const HLE_VP_BEFORE: u32 = 0x36 // samples before the loop point
+const HLE_VP_AT: u32 = 0x38 // u32, address in auxiliary memory
+const HLE_VP_LEFT: u32 = 0x3A // u32, samples left
+const HLE_VP_OLD: u32 = 0x3C // the last 4 samples before resampling
+const HLE_VP_BI_OLD: u32 = 0x54 // biquad filter: x1 x2 y1 y2
+const HLE_VP_BLOCK: u32 = 0x58 // the last 16 samples decoded
+const HLE_VP_LOW_Y: u32 = 0x68
+const HLE_VP_LOW_X: u32 = 0x69
+const HLE_VP_SOURCE: u32 = 0x80
+const HLE_VP_LOOPS: u32 = 0x81
+const HLE_VP_LOOP_Y1: u32 = 0x82
+const HLE_VP_LOOP_Y2: u32 = 0x83
+const HLE_VP_FILTER: u32 = 0x84
+const HLE_VP_STOP: u32 = 0x85 // fade out quickly
+const HLE_VP_LOOP_AT: u32 = 0x88 // u32
+const HLE_VP_LENGTH: u32 = 0x8A // u32
+const HLE_VP_BASE: u32 = 0x8C // u32
+const HLE_VP_BI: u32 = 0xA4 // biquad coefficients: b1 b2 a1 a2
+const HLE_VP_LOW: u32 = 0xA8
+
+@inline(always) @overflow(wrap) fn hle_set_pb_long(b: u64, k: u32, v: u32) needs { std.Unsafe } {
+    hle_set_pb(b, k, v >> 16)
+    hle_set_pb(b, k + 1, v)
+}
+@overflow(wrap) fn hle_zelda_move(b: u64, to: u32, from: u32, n: u32) needs { std.Unsafe } {
+    for k in 0..n {
+        hle_set_pb(b, to + k, hle_pb(b, from + k))
+        hle_set_pb(b, from + k, 0)
+    }
+}
+
+/// Mixes one voice's frame.
+@overflow(wrap)
+fn hle_zelda_voice(c: Cpu, p: u64, mode: u32, voice: u32) needs { std.Unsafe } {
+    let b = c.st + HLE_TMP + 0x200
+    let s = c.st + HLE_TMP + 0x400
+    let tiny = (mode & HLE_ZF_TINY) != 0
+    let size: u32 = if tiny { 0x80 } else { 0xC0 }
+    let a = ld32(p + HLE_Z_VPBS) + voice * size * 2
+    if hle_mem16(c, a) == 0 || hle_mem16(c, a + 2) != 0 { return }
+    hle_in16(c, b, a, size)
+    if tiny {
+        hle_zelda_move(b, 0x80, 0x40, 0x40)
+        hle_zelda_move(b, 0x58, 0x30, 0x10)
+        hle_zelda_move(b, 0x30, 0x18, 0x18)
+    }
+    hle_zelda_input(c, p, b, s)
+    if hle_pb(b, HLE_VP_LOW) != 0 { hle_zelda_low_pass(b, s) }
+    if (hle_pb(b, HLE_VP_FILTER) & 0x20) != 0 && (hle_pb(b, HLE_VP_BI) != 0x7FFF || hle_pb(b, HLE_VP_BI + 1) != 0 || hle_pb(b, HLE_VP_BI + 2) != 0 || hle_pb(b, HLE_VP_BI + 3) != 0) {
+        hle_zelda_biquad(b, s)
+    }
+    if hle_pb(b, HLE_VP_PLACED) != 0 { hle_zelda_place(p, mode, b, s) } else { hle_zelda_route(p, mode, b, s) }
+    if hle_pb(b, HLE_VP_FROZEN) == 0 { hle_set_pb(b, HLE_VP_RESET, 0) }
+    if tiny {
+        hle_zelda_move(b, 0x18, 0x30, 0x18)
+        hle_zelda_move(b, 0x30, 0x58, 0x10)
+    }
+    // The rest is only for reading.
+    hle_out16(c, a, b, if tiny { 0x40 } else { 0x80 })
+}
+
+@overflow(wrap)
+fn hle_zelda_low_pass(b: u64, s: u64) needs { std.Unsafe } {
+    let fresh = hle_pb(b, HLE_VP_RESET) != 0
+    let y1 = if fresh { 0 } else { hle_zs(b, HLE_VP_LOW_Y) }
+    let x1 = if fresh { 0 } else { hle_zs(b, HLE_VP_LOW_X) }
+    let coef = hle_pb(b, HLE_VP_LOW).to_i64()
+    for k in 0..HLE_Z_LEN {
+        let x = hle_zs(s, k)
+        y1 = hle_clamp64(((x - x1).to_i64() * coef >> 7) + y1.to_i64())
+        x1 = x
+        hle_set_zs(s, k, y1)
+    }
+    hle_set_zs(b, HLE_VP_LOW_Y, y1)
+    hle_set_zs(b, HLE_VP_LOW_X, x1)
+}
+@overflow(wrap)
+fn hle_zelda_biquad(b: u64, s: u64) needs { std.Unsafe } {
+    let x1 = hle_zs(b, HLE_VP_BI_OLD)
+    let x2 = hle_zs(b, HLE_VP_BI_OLD + 1)
+    let y1 = hle_zs(b, HLE_VP_BI_OLD + 2)
+    let y2 = hle_zs(b, HLE_VP_BI_OLD + 3)
+    for k in 0..HLE_Z_LEN {
+        let x = hle_zs(s, k)
+        let sum = (hle_zs(b, HLE_VP_BI) * x1).to_i64() + (hle_zs(b, HLE_VP_BI + 1) * x2).to_i64() + (hle_zs(b, HLE_VP_BI + 2) * y1).to_i64() + (hle_zs(b, HLE_VP_BI + 3) * y2).to_i64()
+        x2 = x1
+        x1 = x
+        y2 = y1
+        y1 = hle_clamp64(sum >> 15)
+        hle_set_zs(s, k, y1)
+    }
+    hle_set_zs(b, HLE_VP_BI_OLD, x1)
+    hle_set_zs(b, HLE_VP_BI_OLD + 1, x2)
+    hle_set_zs(b, HLE_VP_BI_OLD + 2, y1)
+    hle_set_zs(b, HLE_VP_BI_OLD + 3, y2)
+}
+
+/// Mixes a voice by its position around the listener.
+@overflow(wrap)
+fn hle_zelda_place(p: u64, mode: u32, b: u64, s: u64) needs { std.Unsafe } {
+    let now = hle_zs(b, HLE_VP_NOW)
+    if hle_pb(b, HLE_VP_STOP) != 0 {
+        hle_set_zs(b, HLE_VP_GOAL, now / 2)
+        if now / 2 == 0 { hle_set_pb(b, HLE_VP_DONE, 1) }
+    }
+    let goal = hle_zs(b, HLE_VP_GOAL)
+    let x = hle_pb(b, HLE_VP_PLACE) >> 8 & 0x7F
+    let y = hle_pb(b, HLE_VP_PLACE) & 0x7F
+    let shift: i32 = if (mode & HLE_ZF_LOUDER) != 0 { 15 } else { 16 }
+    let echo = hle_zs(b, HLE_VP_ECHO)
+    let change = hle_s16((goal - now).to_u32())
+    for k in 0..4u32 {
+        // Front left, back left, front right, back right.
+        let side = hle_zs(p + HLE_Z_SINE, if k < 2 { x ^ 0x7F } else { x })
+        let depth = hle_zs(p + HLE_Z_SINE, if (k & 1) == 0 { y ^ 0x7F } else { y })
+        let share = hle_s16((side * depth >> shift).to_u32())
+        let step = hle_s16(((share & 0xFFFF) * change >> shift).to_u32())
+        let vol = hle_s16((share * now >> shift).to_u32())
+        let echo_vol = hle_s16((vol * echo >> shift).to_u32())
+        let echo_step = hle_s16((step * echo >> shift).to_u32())
+        let to = (k >> 1) + (k & 1) * 2
+        let _ = hle_zelda_ramp(hle_zelda_mix(p, to), s, vol << 16, (step << 16) / 80)
+        let _ = hle_zelda_ramp(hle_zelda_mix(p, to + 4), s, echo_vol << 16, (echo_step << 16) / 80)
+    }
+    hle_set_zs(b, HLE_VP_NOW, goal)
+}
+
+/// Mixes a voice to the buffers it names.
+@overflow(wrap)
+fn hle_zelda_route(p: u64, mode: u32, b: u64, s: u64) needs { std.Unsafe } {
+    let n: u32 = if (mode & HLE_ZF_FOUR) != 0 { 4 } else { 6 }
+    if hle_pb(b, HLE_VP_STOP) != 0 {
+        let mute = true
+        for k in 0..n {
+            let half = hle_zs(b, HLE_VP_ROUTES + k * 4 + 2) / 2
+            hle_set_zs(b, HLE_VP_ROUTES + k * 4 + 1, half)
+            if half != 0 { mute = false }
+        }
+        if mute { hle_set_pb(b, HLE_VP_DONE, 1) }
+    }
+    for k in 0..n {
+        let r = HLE_VP_ROUTES + k * 4
+        if hle_pb(b, r) == 0 { continue }
+        let vol = hle_zs(b, r + 2)
+        let change = hle_zs(b, r + 1)
+        if (mode & HLE_ZF_STEP) == 0 { change = hle_s16((change - vol).to_u32()) }
+        let step = (change << 16) / 80
+        if vol == 0 && step == 0 { continue }
+        let to = hle_zelda_buffer(hle_pb(b, r))
+        if to != HLE_ZB_NONE { hle_set_zs(b, r + 2, hle_zelda_ramp(hle_zelda_mix(p, to), s, vol << 16, step) >> 16) }
+    }
+}
+
+// ---- A voice's samples -----------------------------------------------------------------------------------
+
+/// Makes 80 samples at `s`.
+@overflow(wrap)
+fn hle_zelda_input(c: Cpu, p: u64, b: u64, s: u64) needs { std.Unsafe } {
+    if hle_pb(b, HLE_VP_FROZEN) != 0 {
+        for k in 0..HLE_Z_LEN { hle_set_zs(s, k, hle_zs(b, HLE_VP_LAST)) }
+        return
+    }
+    let raw = c.st + HLE_TMP + 0x1000
+    let ratio = hle_pb(b, HLE_VP_RATIO)
+    let need = hle_pb(b, HLE_VP_FRAC) + 80 * ratio >> 12
+    let source = hle_pb(b, HLE_VP_SOURCE)
+    match source {
+        // Square waves that are high for half or a quarter of the time.
+        0 | 3 => {
+            let sh: u32 = if source == 0 { 1 } else { 2 }
+            let pos = hle_pb(b, HLE_VP_FRAC) << sh
+            for k in 0..HLE_Z_LEN {
+                hle_set_zs(s, k, if (pos >> 16 & (1u32 << sh) - 1) != 0 { -0x4000 } else { 0x4000 })
+                pos += ratio << (sh - 1)
+            }
+            hle_set_pb(b, HLE_VP_FRAC, pos >> sh)
+            return
+        }
+        1 => {
+            let pos = hle_pb(b, HLE_VP_FRAC)
+            for k in 0..HLE_Z_LEN {
+                hle_set_zs(s, k, pos.to_i32())
+                pos += ratio >> 1
+            }
+            hle_set_pb(b, HLE_VP_FRAC, pos)
+            return
+        }
+        4 | 7 | 10 | 11 | 12 => {
+            let wave: u64 = match source {
+                4 => 1,
+                11 => 2,
+                12 => 3,
+                _ => 0,
+            }
+            let pos = hle_pb(b, HLE_VP_FRAC) << 6
+            for k in 0..HLE_Z_LEN {
+                hle_set_zs(s, k, hle_zs(p + HLE_Z_WAVES + wave * 128, pos >> 16 & 63))
+                pos = pos + (ratio << 5) & 0x3F_FFFF
+                if source == 10 { pos = (pos << 10) + (hle_zs(hle_zelda_mix(p, HLE_ZB_BACK_R), k) * ratio.to_i32()).to_u32() >> 10 }
+            }
+            hle_set_pb(b, HLE_VP_FRAC, pos >> 6)
+            return
+        }
+        5 | 9 => hle_zelda_afc(c, p, b, raw + 8, need),
+        8 => hle_zelda_pcm(c, b, raw + 8, need, 1),
+        16 => hle_zelda_pcm(c, b, raw + 8, need, 2),
+        33 => hle_zelda_memory(c, b, raw + 8, need),
+        _ => {
+            note(c, BAD_SOUND, 14, source)
+            for k in 0..HLE_Z_LEN { hle_set_zs(s, k, 0) }
+            return
+        }
+    }
+    // Resample.
+    for k in 0..4u32 { hle_set_zs(raw, k, hle_zs(b, HLE_VP_OLD + k)) }
+    let pos = hle_pb(b, HLE_VP_FRAC)
+    for k in 0..HLE_Z_LEN {
+        if ratio >= 0x4000 {
+            pos += ratio
+            hle_set_zs(s, k, hle_zs(raw, pos >> 12))
+        } else {
+            let set = (pos & 0xFFF) >> 6 << 2
+            let sum: i64 = 0
+            for j in 0..4u32 { sum += (hle_zs(p + HLE_Z_TAPS, set + j) * hle_zs(raw, (pos >> 12) + j)).to_i64() * 2 }
+            hle_set_zs(s, k, hle_clamp64(sum >> 16))
+            pos += ratio
+        }
+    }
+    for k in 0..4u32 { hle_set_zs(b, HLE_VP_OLD + k, hle_zs(raw, (pos >> 12) + k)) }
+    hle_set_zs(b, HLE_VP_LAST, hle_zs(s, 79))
+    hle_set_pb(b, HLE_VP_FRAC, pos & 0xFFF)
+}
+
+/// Goes to a position in an uncompressed voice.
+@overflow(wrap)
+fn hle_zelda_seek(b: u64, wide: u32) needs { std.Unsafe } {
+    let pos = hle_pb_long(b, HLE_VP_POS)
+    hle_set_pb_long(b, HLE_VP_LEFT, hle_pb_long(b, HLE_VP_LENGTH) - pos)
+    hle_set_pb_long(b, HLE_VP_AT, hle_pb_long(b, HLE_VP_BASE) + pos * wide)
+}
+/// Reads `need` samples of `wide` bytes from auxiliary memory.
+@overflow(wrap)
+fn hle_zelda_pcm(c: Cpu, b: u64, to: u64, need: u32, wide: u32) needs { std.Unsafe } {
+    let k: u32 = 0
+    if hle_pb(b, HLE_VP_DONE) == 0 {
+        if hle_pb(b, HLE_VP_RESET) != 0 { hle_zelda_seek(b, wide) }
+        hle_set_pb(b, HLE_VP_END, 0)
+        while k < need {
+            if hle_pb(b, HLE_VP_END) != 0 {
+                hle_set_pb(b, HLE_VP_END, 0)
+                // Dolphin hangs on a loop without samples.
+                if hle_pb(b, HLE_VP_LOOPS) == 0 || hle_pb_long(b, HLE_VP_LOOP_AT) == hle_pb_long(b, HLE_VP_LENGTH) {
+                    hle_set_pb(b, HLE_VP_DONE, 1)
+                    break
+                }
+                hle_set_pb_long(b, HLE_VP_POS, hle_pb_long(b, HLE_VP_LOOP_AT))
+                hle_zelda_seek(b, wide)
+            }
+            let left = hle_pb_long(b, HLE_VP_LEFT)
+            let at = hle_pb_long(b, HLE_VP_AT)
+            let n = std.num.min(left, need - k)
+            for j in 0..n {
+                let v = aram_byte(c.st, at + j * wide) << 8
+                if wide == 2 { v |= aram_byte(c.st, at + j * 2 + 1) }
+                hle_set_zs(to, k + j, v.to_i32())
+            }
+            k += n
+            hle_set_pb_long(b, HLE_VP_LEFT, left - n)
+            hle_set_pb_long(b, HLE_VP_AT, at + n * wide)
+            if left == n { hle_set_pb(b, HLE_VP_END, 1) }
+        }
+    }
+    while k < need {
+        hle_set_zs(to, k, 0)
+        k += 1
+    }
+}
+
+/// Reads samples from main memory. After the end the last one repeats; Dolphin means to do that, but writes
+/// it over the first samples and leaves the last ones undefined.
+@overflow(wrap)
+fn hle_zelda_memory(c: Cpu, b: u64, to: u64, need: u32) needs { std.Unsafe } {
+    let pos = hle_pb(b, HLE_VP_POS)
+    let a = hle_pb_long(b, HLE_VP_BASE) + pos * 2
+    let left = hle_pb_long(b, HLE_VP_LEFT)
+    if need > left {
+        let last: i32 = 0
+        if left != 0 {
+            hle_in16(c, to, a, left)
+            last = hle_zs(to, left - 1)
+        }
+        for k in left..need { hle_set_zs(to, k, last) }
+        hle_set_pb(b, HLE_VP_POS, pos + left)
+        hle_set_pb_long(b, HLE_VP_LEFT, 0)
+        hle_set_pb(b, HLE_VP_DONE, 1)
+        return
+    }
+    hle_set_pb_long(b, HLE_VP_LEFT, left - need)
+    let before = hle_pb(b, HLE_VP_LENGTH) - pos & 0xFFFF
+    hle_set_pb(b, HLE_VP_BEFORE, before)
+    if need <= before {
+        hle_in16(c, to, a, need)
+        hle_set_pb(b, HLE_VP_POS, pos + need)
+    } else {
+        hle_in16(c, to, a, before)
+        hle_set_pb_long(b, HLE_VP_BASE, hle_pb_long(b, HLE_VP_LOOP_AT))
+        hle_set_pb(b, HLE_VP_POS, need - before)
+        hle_in16(c, to + before.to_u64() * 2, hle_pb_long(b, HLE_VP_LOOP_AT), need - before)
+    }
+}
+
+/// Reads compressed samples (AFC, blocks of 16 in 5 or 9 bytes) from auxiliary memory.
+@overflow(wrap)
+fn hle_zelda_afc(c: Cpu, p: u64, b: u64, to: u64, need: u32) needs { std.Unsafe } {
+    if hle_pb(b, HLE_VP_RESET) != 0 {
+        hle_set_pb(b, HLE_VP_BLOCK + 14, 0)
+        hle_set_pb(b, HLE_VP_BLOCK + 15, 0)
+        hle_set_pb(b, HLE_VP_KEPT, 0)
+        hle_set_pb_long(b, HLE_VP_LEFT, hle_pb_long(b, HLE_VP_LENGTH))
+        hle_set_pb_long(b, HLE_VP_AT, hle_pb_long(b, HLE_VP_BASE))
+    }
+    if hle_pb(b, HLE_VP_DONE) != 0 {
+        for k in 0..need { hle_set_zs(to, k, 0) }
+        return
+    }
+    if hle_pb(b, HLE_VP_KEPT) > 16 { hle_set_pb(b, HLE_VP_KEPT, 16) }
+    let q = to
+    let want = need
+    while true {
+        let kept = hle_pb(b, HLE_VP_KEPT)
+        let n = std.num.min(kept, want)
+        for k in 0..n { hle_set_zs(q, k, hle_zs(b, HLE_VP_BLOCK + 16 - kept + k)) }
+        q += n.to_u64() * 2
+        hle_set_pb(b, HLE_VP_KEPT, kept - n)
+        want -= n
+        if want == 0 { return }
+        let left = hle_pb_long(b, HLE_VP_LEFT)
+        if want <= left {
+            let got = want + 15 & ~15u32
+            let more = std.num.min(got, left)
+            hle_set_pb(b, HLE_VP_KEPT, more - want)
+            hle_set_pb_long(b, HLE_VP_LEFT, left - more)
+            hle_zelda_decode(c, p, b, q, got >> 4)
+            if more != want {
+                for k in 0..16u32 { hle_set_zs(b, HLE_VP_BLOCK + k, hle_zs(q, got - 16 + k)) }
+                let length = hle_pb_long(b, HLE_VP_LENGTH)
+                if left == more && length != 0 {
+                    // The last block is only partly used: move that part to its end.
+                    let from = HLE_VP_BLOCK + (length + 15 & 15)
+                    for k in 0..more - want { hle_set_pb(b, HLE_VP_BLOCK + 15 - k, hle_pb(b, from - k)) }
+                }
+            }
+            return
+        }
+        if left != 0 {
+            want -= left
+            hle_zelda_decode(c, p, b, q, (left + 15 & 0xFFFF) >> 4)
+            q += left.to_u64() * 2
+        }
+        if hle_pb(b, HLE_VP_LOOPS) == 0 {
+            hle_set_pb(b, HLE_VP_DONE, 1)
+            for k in 0..want { hle_set_zs(q, k, 0) }
+            return
+        }
+        let start = hle_pb_long(b, HLE_VP_LOOP_AT)
+        hle_set_pb_long(b, HLE_VP_AT, hle_pb_long(b, HLE_VP_BASE) + (start >> 4) * hle_pb(b, HLE_VP_SOURCE))
+        hle_set_pb(b, HLE_VP_BLOCK + 14, hle_pb(b, HLE_VP_LOOP_Y2))
+        hle_set_pb(b, HLE_VP_BLOCK + 15, hle_pb(b, HLE_VP_LOOP_Y1))
+        hle_zelda_decode(c, p, b, b + HLE_VP_BLOCK.to_u64() * 2, 1)
+        let have = 16 - (start & 15)
+        hle_set_pb(b, HLE_VP_KEPT, have)
+        hle_set_pb_long(b, HLE_VP_LEFT, hle_pb_long(b, HLE_VP_LENGTH) - have - start)
+    }
+}
+
+/// Decodes blocks: a byte of scale and predictor, then 16 differences of 4 or 2 bits.
+@overflow(wrap)
+fn hle_zelda_decode(c: Cpu, p: u64, b: u64, to: u64, blocks: u32) needs { std.Unsafe } {
+    let size = hle_pb(b, HLE_VP_SOURCE)
+    let bits: u32 = if size == 9 { 4 } else { 2 }
+    let at = hle_pb_long(b, HLE_VP_AT)
+    hle_set_pb_long(b, HLE_VP_AT, at + blocks * size)
+    let y1 = hle_zs(b, HLE_VP_BLOCK + 15)
+    let y2 = hle_zs(b, HLE_VP_BLOCK + 14)
+    for n in 0..blocks {
+        let head = aram_byte(c.st, at)
+        let scale = hle_s16(1u32 << (head >> 4))
+        let c1 = hle_zs(p + HLE_Z_AFC, (head & 15) * 2)
+        let c2 = hle_zs(p + HLE_Z_AFC, (head & 15) * 2 + 1)
+        for k in 0..16u32 {
+            let v = aram_byte(c.st, at + 1 + k * bits / 8) >> (8 - bits - (k * bits & 7))
+            let d = hle_s16(v << (16 - bits)) >> 1
+            let y = hle_clamp(scale * d + y1 * c1 + y2 * c2 >> 11)
+            hle_set_zs(to, n * 16 + k, y)
+            y2 = y1
+            y1 = y
+        }
+        at += size
+    }
+    hle_set_zs(b, HLE_VP_BLOCK + 14, y2)
+    hle_set_zs(b, HLE_VP_BLOCK + 15, y1)
+}
