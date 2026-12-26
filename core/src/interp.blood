@@ -121,6 +121,11 @@ fn write_spr(c: Cpu, n: u32, v: u32) needs { std.Unsafe } {
             put64(c, O_TBADJ, get64(c, O_TBADJ) + ((v.to_u64() << 32) | (t & 0xFFFF_FFFF)) - t)
         }
         287 => ()
+        921 => {
+            // WPAR: drops what a partly full gather pipe holds. Games do this when they aim it elsewhere.
+            set_spr(c, 921, v)
+            put(c, G_GATHER, 0)
+        }
         923 => {
             set_spr(c, 923, v & ~2u32)
             if (v & 2) != 0 { locked_dma(c, spr(c, 922), v) }
