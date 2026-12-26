@@ -37,6 +37,57 @@ pub extern service Pool {
     // Not about threads, but wanted wherever guest code runs: see `mmu.blood`.
     fn view_map(mem: u64, ea: u32, at: u32, len: u64, writable: i32) -> i32 = "host_arena_map";
     fn zero_again(p: u64, len: u64) -> i32 = "host_zero_again";
+    // OpenGL, see glcall.blood: finding its functions and calling them, by the arguments they take.
+    fn glx_library(name: u64, how: i32) -> u64 = "dlopen";
+    fn glx_symbol(library: u64, name: u64) -> u64 = "dlsym";
+    fn glx_env(name: std.ffi.CStr) -> u64 = "getenv";
+    fn glx_print(to: i32, text: [u8]) -> i64 = "write";
+    fn glx_log(text: [u8]) = "host_log_line";
+    fn glx_copy(to: u64, from: u64, n: u64) -> u64 = "memcpy";
+    fn glx_put(to: u64, bytes: [u8]) = "host_copy_in";
+    fn glx_file(path: [u8]) -> u64 = "host_file_map";
+    fn glx_file_size() -> u64 = "host_file_size";
+    fn glx_unmap(p: u64, n: u64) -> i32 = "munmap";
+    fn glx_save(path: [u8], bytes: u64, n: u64) -> i32 = "host_file_write";
+    fn glx_save_bytes(path: [u8], bytes: [u8]) -> i32 = "host_file_write";
+    @indirect fn glx_0(f: u64);
+    @indirect fn glx_1(f: u64, a: u32);
+    @indirect fn glx_2(f: u64, a: u32, b: u32);
+    @indirect fn glx_3(f: u64, a: u32, b: u32, c: u32);
+    @indirect fn glx_4(f: u64, a: u32, b: u32, c: u32, d: u32);
+    @indirect fn glx_5(f: u64, a: u32, b: u32, c: u32, d: u32, e: u32);
+    @indirect fn glx_0u(f: u64) -> u32;
+    @indirect fn glx_1u(f: u64, a: u32) -> u32;
+    @indirect fn glx_1b(f: u64, a: u32) -> u8;
+    @indirect fn glx_1s(f: u64, a: u32) -> u64;
+    @indirect fn glx_2s(f: u64, a: u32, b: u32) -> u64;
+    @indirect fn glx_1p(f: u64, a: u32, p: u64);
+    @indirect fn glx_1pu(f: u64, a: u32, p: u64) -> u32;
+    @indirect fn glx_2p(f: u64, a: u32, b: u32, p: u64);
+    @indirect fn glx_2pp(f: u64, a: u32, b: u32, p: u64, q: u64);
+    @indirect fn glx_2f(f: u64, a: u32, b: u32, v: f32);
+    @indirect fn glx_4f(f: u64, a: u32, x: f32, y: f32, z: f32, w: f32);
+    @indirect fn glx_buffer(f: u64, kind: u32, size: i64, from: u64, how: u32);
+    @indirect fn glx_map(f: u64, kind: u32, at: i64, size: i64, how: u32) -> u64;
+    @indirect fn glx_range(f: u64, kind: u32, n: u32, buffer: u32, at: i64, size: i64);
+    @indirect fn glx_attribute(f: u64, n: u32, size: i32, kind: u32, scaled: u32, stride: i32, at: u64);
+    @indirect fn glx_read(f: u64, x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, to: u64);
+    @indirect fn glx_texels(f: u64, target: u32, level: i32, a: i32, b: i32, c: i32, d: i32, e: u32, kind: u32, from: u64);
+    @indirect fn glx_binary(f: u64, program: u32, room: i32, n: u64, format: u64, to: u64);
+    @indirect fn glx_from_binary(f: u64, program: u32, format: u32, from: u64, n: i32);
+    // EGL, CGL and Android's log.
+    @indirect fn egl_1(f: u64, a: u64) -> u64;
+    @indirect fn egl_3(f: u64, a: u64, b: u64, c: u64) -> u64;
+    @indirect fn egl_4(f: u64, a: u64, b: u64, c: u64, d: u64) -> u64;
+    @indirect fn egl_platform(f: u64, platform: i32, native: u64, options: u64) -> u64;
+    @indirect fn egl_1u(f: u64, a: u64) -> u32;
+    @indirect fn egl_2u(f: u64, a: u64, b: u64) -> u32;
+    @indirect fn egl_3u(f: u64, a: u64, b: u64, c: u64) -> u32;
+    @indirect fn egl_4u(f: u64, a: u64, b: u64, c: u64, d: u64) -> u32;
+    @indirect fn egl_interval(f: u64, display: u64, n: i32) -> u32;
+    @indirect fn egl_ask(f: u64, display: u64, of: u64, what: i32, to: u64) -> u32;
+    @indirect fn egl_choose(f: u64, display: u64, want: u64, to: u64, room: i32, n: u64) -> u32;
+    @indirect fn glx_android_log(f: u64, level: i32, tag: u64, text: u64) -> i32;
 }
 pub extern service PoolSym {
     @c_symbol("gekko_work") fn work() -> std.ffi.CFn<fn(u64, u64, u32, u32)>;
@@ -174,7 +225,7 @@ pub fn gpu_wait(c: Cpu) needs { std.Unsafe, Pool } {
 
 @c_fn("gekko_work") @overflow(wrap)
 fn on_work(q: u64, mem: u64, index: u32, count: u32) {
-    provide { std.Unsafe, Pool } {
+    provide { std.Unsafe } { provide { Pool } {
         let w = Cpu { st: q + Q_BLOCKS + index.to_u64() * BLOCK, mem }
         let head = q + Q_HEAD + index.to_u64() * 128
         let n: u64 = 0
@@ -202,5 +253,5 @@ fn on_work(q: u64, mem: u64, index: u32, count: u32) {
                 Pool.store(head, n)
             }
         }
-    }
+    } }
 }

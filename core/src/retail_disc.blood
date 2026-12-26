@@ -42,7 +42,7 @@ pub fn rt_read_thread(c: Cpu) needs { std.Unsafe, Host, Pool, PoolSym } {
 
 @c_fn("gekko_read") @overflow(wrap)
 fn rt_on_read(q: u64, mem: u64, index: u32, count: u32) {
-    provide { std.Unsafe, Pool } {
+    provide { std.Unsafe } { provide { Pool } {
         let c = Cpu { st: ld64(q + RT_J_STATE), mem }
         let n: u64 = 0
         while true {
@@ -55,7 +55,7 @@ fn rt_on_read(q: u64, mem: u64, index: u32, count: u32) {
             n += 1
             Pool.store(q + RT_J_HEAD, n)
         }
-    }
+    } }
 }
 
 /// Reads a byte of each page, so that the system fetches them.

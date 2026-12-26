@@ -4,7 +4,7 @@ Package {
     src: "src"
     entry: "gekko.main"
     ffi: Ffi {
-        symbols: ["host_*", "gekko_*", "gl_*", "@indirect"]
+        symbols: ["host_*", "gekko_*", "gl_*", "dlopen", "dlsym", "getenv", "write", "memcpy", "munmap", "@indirect"]
         common: Link { c_sources: ["csrc/host.c", "csrc/fonts.c", "csrc/gl.c"], c_flags: ["-std=gnu11", "-O2"] }
     }
 }
