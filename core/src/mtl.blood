@@ -1,0 +1,920 @@
+/// The hardware renderer on Metal, for Apple GPUs. `gl.blood` decides what to draw and hands over the same
+/// records as to `gl.c`; `glsl.blood` writes the programs. Ideas are from Dolphin's Metal backend.
+///
+/// Programs read the pixel they are about to change, so blending, logic operations and the framebuffer's
+/// alpha are exact and cost no other passes. Clears, changes of pixel format and the marks for the bounding
+/// box also stay within the pass, which only ends where the game copies the framebuffer or asks for something.
+///
+/// Objective-C methods are called straight from here, see the end of `Pool` in pool.blood.
+namespace gekko
+
+const GL_METAL: u64 = 80 // in the hardware renderer's block: host address of the block below, or 0 for OpenGL
+const MT_SIZE: u64 = 0x10_0000
+
+const MT_DEVICE: u64 = 0
+const MT_QUEUE: u64 = 8
+const MT_BUFFER: u64 = 16 // the command buffer being filled, or 0
+const MT_ENCODER: u64 = 24 // the pass on the framebuffer, or 0
+const MT_EVENT: u64 = 32 // set to a command buffer's number when it is done
+const MT_NOW: u64 = 40 // number of the command buffer being filled, from 1
+const MT_DONE: u64 = 48 // the last one known to be done
+const MT_COLOR: u64 = 56
+const MT_DEPTH: u64 = 64
+const MT_MARKS: u64 = 72 // pixels drawn since the game set the bounding box
+const MT_PASS: u64 = 80 // describes the pass on the framebuffer
+const MT_OTHER: u64 = 88 // describes a pass on something else
+const MT_RING: u64 = 96 // vertices and uniforms on their way to the GPU
+const MT_RINGP: u64 = 104 // where that is in memory
+const MT_AT: u64 = 112 // bytes ever put into it
+const MT_FREE: u64 = 120 // bytes the GPU has finished with
+const MT_BACK: u64 = 128 // what the GPU hands back
+const MT_BACKP: u64 = 136
+const MT_COUNTS: u64 = 144 // pixel counts, one u64 for each time counting started
+const MT_COUNTSP: u64 = 152
+const MT_COUNTED: u64 = 160 // u32 how many of those are used
+const MT_LAYER: u64 = 168 // the window's, or 0
+const MT_PICTURE: u64 = 176 // stands in for the window
+const MT_DRAWABLE: u64 = 184
+const MT_SHOWING: u64 = 192 // the pass on the window
+const MT_VIEW: u64 = 200 // i32 x 6: the picture's left, top, width and height in it, then its own size
+const MT_SCALE: u64 = 224
+const MT_CLEAR: u64 = 228 // 1 the next pass starts with everything cleared, 2 with no marks
+const MT_CLEARC: u64 = 232 // to this colour and depth
+const MT_CLEARZ: u64 = 236
+const MT_TAKEN: u64 = 240 // u32 objects ever thrown away, and released
+const MT_LEFT: u64 = 244
+const MT_PLAIN: u64 = 248 // sampler for reading single texels
+const MT_ARCHIVE: u64 = 256 // pipelines from disk, or 0
+const MT_ADDED: u64 = 264 // u32 pipelines that weren't there
+const MT_SAMPLES: u64 = 272 // u64 x 3: pixels counted for each group
+// What the pass is set to.
+const MT_PIPE: u64 = 0x140
+const MT_TEST: u64 = 0x148
+const MT_GROUP: u64 = 0x150
+const MT_BOXED: u64 = 0x154 // the pass has marks
+const MT_RECT: u64 = 0x158 // i32 x 4: scissor
+const MT_SHIFT: u64 = 0x168 // f32 x 2: added to positions
+const MT_TEXS: u64 = 0x180 // u64 x 8
+const MT_SAMPS: u64 = 0x1C0
+const MT_UNIFORMS: u64 = 0x200 // the last block sent, its first word is MT_SENT
+const MT_SENT: u64 = 0x170
+const MT_PASSES: u64 = 0x400 // u64 pipelines of the small programs
+const MT_ENDS: u64 = 0x600 // u64 x 64: MT_AT when each command buffer was handed over
+const MT_TESTS: u64 = 0x800 // u64 x 32: depth states
+const MT_SAMPLERS: u64 = 0x1000 // word u64, object u64
+const MT_IMAGES: u64 = 0x5000 // texture u64, width, height, levels u32, number of the command buffer that last used it u64
+const MT_GROUPS: u64 = 0x2_7000 // u8 for each count: which group it is for
+const MT_FUNCS: u64 = 0x2_8000 // vertex and fragment function u64 of each program
+const MT_TRASH: u64 = 0x3_8000 // object u64, last command buffer using it u64
+const MT_TRASHED: u32 = 4096
+const MT_PIPES: u64 = 0x5_0000 // u64 x 8 for each program
+
+const MT_SCREENS: u32 = 4096 + 128 // image for pictures from the console's memory, past the 64 copies
+
+const MT_RING_SIZE: u64 = 0x200_0000
+const MT_BACK_SIZE: u64 = 0x50_0000
+const MT_COUNT_ROOM: u32 = 4096
+const MT_FLIGHT: u64 = 8 // command buffers the GPU may be behind
+
+// Metal's numbers.
+const MTL_RGBA8: u64 = 70
+const MTL_BGRA8: u64 = 80
+const MTL_R8: u64 = 10
+const MTL_D32: u64 = 252
+const MTL_READ: u64 = 1
+const MTL_TARGET: u64 = 4
+const MTL_SHARED: u64 = 0
+const MTL_PRIVATE: u64 = 2
+
+// Small programs. The first ones draw into the framebuffer's pass.
+// Each comes eight times, as `mtl_pipeline` counts them.
+const MTP_LOAD: u32 = 0
+const MTP_FORMAT: u32 = 8
+const MTP_CLEAR: u32 = 16
+const MTP_COPY: u32 = 24
+const MTP_SCREEN: u32 = 25
+const MTP_SHOW: u32 = 26
+const MTP_YUYV: u32 = 27
+const MTP_FETCH: u32 = 28
+const MTP_GRAB: u32 = 29
+const MTP_BOX: u32 = 30
+
+/// An object of Objective-C. Metal's are kept as plain numbers in the block and turned into this to be called.
+@derive(Copy) @repr(transparent) pub struct MtlId { priv raw: u64 }
+@derive(Copy) @repr(C) pub struct MtlArea { x: u64, y: u64, z: u64, w: u64, h: u64, d: u64 }
+@derive(Copy) @repr(C) pub struct MtlRect { x: u64, y: u64, w: u64, h: u64 }
+@derive(Copy) @repr(C) pub struct MtlGrid { w: u64, h: u64, d: u64 }
+
+@inline(always) fn mtl_id(raw: u64) -> MtlId { MtlId { raw } }
+@inline(always) fn mtl_at(m: u64, k: u64) -> MtlId needs { std.Unsafe } { MtlId { raw: ld64(m + k) } }
+
+/// Whether Metal draws, and not OpenGL.
+@inline(always) fn mtl_on(g: u64) -> bool needs { std.Unsafe } { std.os.target() is .MacOs && ld64(g + GL_METAL) != 0 }
+
+// ---- Starting -------------------------------------------------------------------------------------
+
+/// Starts Metal for the hardware renderer's block at `g`. Returns the capabilities, as in gl.c, or 0.
+@overflow(wrap)
+fn mtl_open(g: u64, m: u64, scale: u32, dir: [u8]) -> u32 needs { std.Unsafe, Pool } {
+    let device = Pool.mtl_device()
+    // Reading the framebuffer from a program needs an Apple GPU (MTLGPUFamilyApple1 is 1001).
+    if device == 0 || !Pool.mtl_supports(mtl_id(device), 1001) { return 0 }
+    let d = mtl_id(device)
+    let times = std.num.clamp(scale, 1, 8)
+    let w = EFB_W.to_u64() * times.to_u64()
+    let h = EFB_H.to_u64() * times.to_u64()
+    let pool = Pool.mtl_pool()
+    st64(m + MT_DEVICE, device)
+    st32(m + MT_SCALE, times)
+    st64(m + MT_QUEUE, Pool.mtl_new_queue(d))
+    st64(m + MT_EVENT, Pool.mtl_new_event(d))
+    st64(m + MT_NOW, 1)
+    st64(m + MT_COLOR, mtl_texture(m, MTL_RGBA8, w, h, 0, MTL_READ | MTL_TARGET, MTL_PRIVATE))
+    st64(m + MT_DEPTH, mtl_texture(m, MTL_D32, w, h, 0, MTL_READ | MTL_TARGET, MTL_PRIVATE))
+    // 0x100: nothing here overlaps, so Metal needn't watch for it. 1: the processor only writes.
+    st64(m + MT_RING, Pool.mtl_new_buffer(d, MT_RING_SIZE, 0x101))
+    st64(m + MT_RINGP, Pool.mtl_contents(mtl_at(m, MT_RING)))
+    st64(m + MT_BACK, Pool.mtl_new_buffer(d, MT_BACK_SIZE, 0))
+    st64(m + MT_BACKP, Pool.mtl_contents(mtl_at(m, MT_BACK)))
+    st64(m + MT_COUNTS, Pool.mtl_new_buffer(d, MT_COUNT_ROOM.to_u64() * 8, 0))
+    st64(m + MT_COUNTSP, Pool.mtl_contents(mtl_at(m, MT_COUNTS)))
+    for k in [MT_PASS, MT_OTHER] { st64(m + k, Pool.mtl_new(Pool.mtl_class(c"MTLRenderPassDescriptor"))) }
+    let color = mtl_id(Pool.mtl_nth(mtl_id(Pool.mtl_colors(mtl_at(m, MT_PASS))), 0))
+    Pool.mtl_set_texture(color, ld64(m + MT_COLOR))
+    Pool.mtl_set_store(color, 1)
+    let depth = mtl_id(Pool.mtl_pass_depth(mtl_at(m, MT_PASS)))
+    Pool.mtl_set_texture(depth, ld64(m + MT_DEPTH))
+    Pool.mtl_set_store(depth, 1)
+    st64(m + MT_PLAIN, mtl_sampler_make(m, 0xFF_0000))
+    st32(m + MT_CLEAR, 1)
+    let name = Pool.mtl_text(Pool.mtl_utf8(mtl_id(Pool.mtl_name(d))))
+    Pool.mtl_unpool(pool)
+    let _ = name
+    let _ = g
+    let _ = dir
+    if ld64(m + MT_COLOR) == 0 || ld64(m + MT_DEPTH) == 0 || ld64(m + MT_RINGP) == 0 || ld64(m + MT_BACKP) == 0 { return 0 }
+    GLC_FETCH | GLC_CLAMP | GLC_METAL
+}
+
+/// Writes a line to the terminal and the game's log.
+fn mtl_tell(s: str) needs { Pool } {
+    let b = std.bytes.of_str("metal: $s\n")
+    let _ = Pool.mtl_print(2, b)
+    Pool.mtl_log(b)
+}
+/// Text of Objective-C's NSString made from bytes; it has to be released.
+fn mtl_string(b: [u8]) -> u64 needs { Pool } { Pool.mtl_cfstring(0, b, 0x0800_0100, 0) }
+/// Reports an NSError.
+fn mtl_wrong(what: str, error: u64) needs { std.Unsafe, Pool } {
+    let out = std.bytes.Bytes.with_capacity(256)
+    if error != 0 {
+        let p = Pool.mtl_utf8(mtl_id(Pool.mtl_describe(mtl_id(error))))
+        let k: u64 = 0
+        while p != 0 && ld8(p + k) != 0 {
+            out.push_byte(ld8(p + k))
+            k += 1
+        }
+    }
+    mtl_tell("$what: ")
+    let _ = Pool.mtl_print(2, out.view_of())
+    Pool.mtl_log(out.view_of())
+}
+
+fn mtl_texture(m: u64, format: u64, w: u64, h: u64, levels: u32, usage: u64, storage: u64) -> u64 needs { std.Unsafe, Pool } {
+    let t = mtl_id(Pool.mtl_describe_2d(Pool.mtl_class(c"MTLTextureDescriptor"), format, w, h, false))
+    Pool.mtl_set_levels(t, levels.to_u64() + 1)
+    Pool.mtl_set_usage(t, usage)
+    Pool.mtl_set_storage(t, storage)
+    Pool.mtl_new_texture(mtl_at(m, MT_DEVICE), t.raw)
+}
+
+// ---- Command buffers --------------------------------------------------------------------------------
+
+/// The command buffer being filled. It doesn't keep what it uses alive: `mtl_throw` waits for it instead.
+fn mtl_buffer(m: u64) -> MtlId needs { std.Unsafe, Pool } {
+    if ld64(m + MT_BUFFER) == 0 {
+        let pool = Pool.mtl_pool()
+        st64(m + MT_BUFFER, Pool.mtl_retain(Pool.mtl_command_buffer(mtl_at(m, MT_QUEUE))))
+        Pool.mtl_unpool(pool)
+    }
+    mtl_at(m, MT_BUFFER)
+}
+fn mtl_end(m: u64) needs { std.Unsafe, Pool } {
+    if ld64(m + MT_ENCODER) == 0 { return }
+    Pool.mtl_end_encoding(mtl_at(m, MT_ENCODER))
+    Pool.mtl_release(ld64(m + MT_ENCODER))
+    st64(m + MT_ENCODER, 0)
+}
+/// Hands everything so far to the GPU.
+@overflow(wrap)
+fn mtl_commit(m: u64) needs { std.Unsafe, Pool } {
+    mtl_end(m)
+    if ld64(m + MT_BUFFER) == 0 { return }
+    let n = ld64(m + MT_NOW)
+    let b = mtl_at(m, MT_BUFFER)
+    Pool.mtl_signal(b, ld64(m + MT_EVENT), n)
+    Pool.mtl_commit(b)
+    Pool.mtl_release(b.raw)
+    st64(m + MT_BUFFER, 0)
+    st64(m + MT_ENDS + n % 64 * 8, ld64(m + MT_AT))
+    st64(m + MT_NOW, n + 1)
+    if n > MT_FLIGHT { mtl_wait(m, n - MT_FLIGHT) }
+    mtl_sweep(m)
+}
+/// Whether the GPU has finished command buffer `n`.
+fn mtl_past(m: u64, n: u64) -> bool needs { std.Unsafe, Pool } {
+    if ld64(m + MT_DONE) < n { st64(m + MT_DONE, Pool.mtl_signaled(mtl_at(m, MT_EVENT))) }
+    ld64(m + MT_DONE) >= n
+}
+/// Waits for command buffer `n`, handing it over first if need be.
+fn mtl_wait(m: u64, n: u64) needs { std.Unsafe, Pool } {
+    if n >= ld64(m + MT_NOW) { mtl_commit(m) }
+    if n >= ld64(m + MT_NOW) || mtl_past(m, n) { return }
+    // If it takes this long the GPU has given up on it.
+    if !Pool.mtl_wait_until(mtl_at(m, MT_EVENT), n, 10000) { mtl_tell("the GPU does not answer") }
+    st64(m + MT_DONE, n)
+}
+fn mtl_finish(m: u64) needs { std.Unsafe, Pool } {
+    mtl_commit(m)
+    mtl_wait(m, ld64(m + MT_NOW) - 1)
+}
+
+/// Releases an object once the GPU no longer needs it.
+@overflow(wrap)
+fn mtl_throw(m: u64, object: u64) needs { std.Unsafe, Pool } {
+    if object == 0 { return }
+    let n = ld32(m + MT_TAKEN)
+    if n - ld32(m + MT_LEFT) == MT_TRASHED {
+        mtl_finish(m)
+        mtl_sweep(m)
+    }
+    let e = m + MT_TRASH + (n % MT_TRASHED).to_u64() * 16
+    st64(e, object)
+    st64(e + 8, ld64(m + MT_NOW))
+    st32(m + MT_TAKEN, n + 1)
+}
+@overflow(wrap)
+fn mtl_sweep(m: u64) needs { std.Unsafe, Pool } {
+    while ld32(m + MT_LEFT) != ld32(m + MT_TAKEN) {
+        let e = m + MT_TRASH + (ld32(m + MT_LEFT) % MT_TRASHED).to_u64() * 16
+        if !mtl_past(m, ld64(e + 8)) { return }
+        Pool.mtl_release(ld64(e))
+        st32(m + MT_LEFT, ld32(m + MT_LEFT) + 1)
+    }
+}
+
+/// Finds room for `n` bytes in the ring at a multiple of `unit`, and returns where in it.
+@overflow(wrap)
+fn mtl_room(m: u64, n: u64, unit: u64) -> u64 needs { std.Unsafe, Pool } {
+    let at = ld64(m + MT_AT)
+    let o = (at % MT_RING_SIZE + unit - 1) / unit * unit
+    let from = at / MT_RING_SIZE * MT_RING_SIZE + o
+    if o + n > MT_RING_SIZE {
+        from = (at / MT_RING_SIZE + 1) * MT_RING_SIZE
+        o = 0
+    }
+    if from + n - ld64(m + MT_FREE) > MT_RING_SIZE {
+        let k = std.num.max(ld64(m + MT_DONE), 1)
+        while from + n - ld64(m + MT_FREE) > MT_RING_SIZE {
+            mtl_wait(m, k)
+            st64(m + MT_FREE, ld64(m + MT_ENDS + k % 64 * 8))
+            k += 1
+        }
+    }
+    st64(m + MT_AT, from + n)
+    o
+}
+
+// ---- The framebuffer's pass ---------------------------------------------------------------------------
+
+/// Starts or continues drawing into the framebuffer, with marks for the bounding box if `boxed`.
+@overflow(wrap)
+fn mtl_pass(m: u64, boxed: bool) -> MtlId needs { std.Unsafe, Pool } {
+    if ld64(m + MT_ENCODER) != 0 {
+        if boxed == (ld32(m + MT_BOXED) != 0) { return mtl_at(m, MT_ENCODER) }
+        mtl_end(m)
+    }
+    let b = mtl_buffer(m)
+    let pool = Pool.mtl_pool()
+    let p = mtl_at(m, MT_PASS)
+    let colors = mtl_id(Pool.mtl_colors(p))
+    let color = mtl_id(Pool.mtl_nth(colors, 0))
+    let depth = mtl_id(Pool.mtl_pass_depth(p))
+    let clear = ld32(m + MT_CLEAR)
+    let load: u64 = if (clear & 1) != 0 { 2 } else { 1 }
+    Pool.mtl_set_load(color, load)
+    Pool.mtl_set_load(depth, load)
+    if (clear & 1) != 0 {
+        let v = ld32(m + MT_CLEARC)
+        Pool.mtl_set_clear_color(color, mtl_part(v, 24), mtl_part(v, 16), mtl_part(v, 8), mtl_part(v, 0))
+        Pool.mtl_set_clear_depth(depth, ld32(m + MT_CLEARZ).to_f64() / 16777216.0f64)
+    }
+    let marks = mtl_id(Pool.mtl_nth(colors, 1))
+    Pool.mtl_set_texture(marks, if boxed { ld64(m + MT_MARKS) } else { 0 })
+    if boxed {
+        Pool.mtl_set_load(marks, if (clear & 2) != 0 { 2 } else { 1 })
+        Pool.mtl_set_store(marks, 1)
+        clear = clear & ~2u32
+    }
+    st32(m + MT_CLEAR, clear & ~1u32)
+    Pool.mtl_set_visibility(p, ld64(m + MT_COUNTS))
+    let e = mtl_id(Pool.mtl_retain(Pool.mtl_render(b, p.raw)))
+    Pool.mtl_unpool(pool)
+    st64(m + MT_ENCODER, e.raw)
+    for k in 0..(MT_UNIFORMS - MT_PIPE) / 8 { st64(m + MT_PIPE + k * 8, 0) }
+    st32(m + MT_BOXED, if boxed { 1 } else { 0 })
+    st32(m + MT_RECT + 8, 0)
+    Pool.mtl_clip(e, 1)
+    Pool.mtl_vertex_buffer(e, ld64(m + MT_RING), 0, 0)
+    Pool.mtl_vertex_bytes(e, m + MT_SHIFT, 8, 1)
+    Pool.mtl_fragment_buffer(e, ld64(m + MT_RING), 0, 0)
+    e
+}
+@inline(always) fn mtl_part(v: u32, s: u32) -> f64 { (v >> s & 255).to_f64() / 255.0f64 }
+
+fn mtl_use(m: u64, e: MtlId, pipe: u64) needs { std.Unsafe, Pool } {
+    if ld64(m + MT_PIPE) == pipe { return }
+    st64(m + MT_PIPE, pipe)
+    Pool.mtl_set_pipeline(e, pipe)
+}
+/// `how` is a record's word: 1 test, function << 4, write << 8.
+@overflow(wrap)
+fn mtl_test(m: u64, e: MtlId, how: u32) needs { std.Unsafe, Pool } {
+    // Metal can only write depths when testing; the console does neither or both, too.
+    let k = if (how & 1) != 0 { 1 | (how >> 4 & 7) << 1 | (how >> 8 & 1) << 4 } else { 0 }
+    let at = m + MT_TESTS + k.to_u64() * 8
+    if ld64(at) == 0 {
+        let d = mtl_id(Pool.mtl_new(Pool.mtl_class(c"MTLDepthStencilDescriptor")))
+        Pool.mtl_set_compare(d, if k == 0 { 7 } else { (k >> 1 & 7).to_u64() })
+        Pool.mtl_set_depth_write(d, (k >> 4) != 0)
+        st64(at, Pool.mtl_new_test(mtl_at(m, MT_DEVICE), d.raw))
+        Pool.mtl_release(d.raw)
+    }
+    if ld64(m + MT_TEST) == ld64(at) { return }
+    st64(m + MT_TEST, ld64(at))
+    Pool.mtl_set_test(e, ld64(at))
+}
+/// Limits drawing to a rectangle in the console's pixels. False if nothing is left of it.
+@overflow(wrap)
+fn mtl_scissor(m: u64, e: MtlId, x0: i32, y0: i32, x1: i32, y1: i32) -> bool needs { std.Unsafe, Pool } {
+    let r = m + MT_RECT
+    let left = limit(x0, 0, EFB_W)
+    let top = limit(y0, 0, EFB_H)
+    let right = limit(x1, 0, EFB_W)
+    let bottom = limit(y1, 0, EFB_H)
+    if left >= right || top >= bottom { return false }
+    if ld32(r).to_i32() == left && ld32(r + 4).to_i32() == top && ld32(r + 8).to_i32() == right && ld32(r + 12).to_i32() == bottom { return true }
+    st32(r, left.to_u32())
+    st32(r + 4, top.to_u32())
+    st32(r + 8, right.to_u32())
+    st32(r + 12, bottom.to_u32())
+    let s = ld32(m + MT_SCALE).to_u64()
+    Pool.mtl_set_scissor(e, MtlRect { x: left.to_u64() * s, y: top.to_u64() * s, w: (right - left).to_u64() * s, h: (bottom - top).to_u64() * s })
+    true
+}
+/// Starts counting pixels for `group`, or stops if it is 0.
+@overflow(wrap)
+fn mtl_count(m: u64, e: MtlId, group: u32) needs { std.Unsafe, Pool } {
+    if ld32(m + MT_GROUP) == group { return }
+    st32(m + MT_GROUP, group)
+    if group == 0 {
+        Pool.mtl_set_counting(e, 0, 0)
+        return
+    }
+    let k = ld32(m + MT_COUNTED)
+    st32(m + MT_COUNTED, k + 1)
+    st8(m + MT_GROUPS + k.to_u64(), group.to_u8())
+    Pool.mtl_set_counting(e, 2, k.to_u64() * 8)
+}
+
+// ---- Drawing ----------------------------------------------------------------------------------------
+
+/// Draws `n` vertices as record `r` says. As `gl_draw` in gl.c.
+@overflow(wrap)
+fn mtl_draw(g: u64, r: u64, vertices: u64, n: u32, bytes: u32) needs { std.Unsafe, Pool } {
+    let m = ld64(g + GL_METAL)
+    let prog = gl_get(r, GLR_PROG)
+    if prog == 0 || n == 0 { return }
+    let group = gl_get(r, GLR_GROUP)
+    if group != 0 && ld32(m + MT_COUNTED) >= MT_COUNT_ROOM - 1 { mtl_tally(m) }
+    let l = gl_get(r, GLR_LAYOUT)
+    let stride = (12 + (l & 15) * 16 + (l >> 4 & 15) * 12).to_u64()
+    let size = n.to_u64() * stride
+    // Finding room may end the pass, so that comes first.
+    let at = mtl_room(m, size + 256 + bytes.to_u64(), stride)
+    let to = (at + size + 255) / 256 * 256
+    blit(ld64(m + MT_RINGP) + at, vertices, size.to_u32())
+    let boxed = ld32(g + GL_BOXING) != 0
+    let e = mtl_pass(m, boxed)
+    let pipe = mtl_pipeline(m, prog, gl_get(r, GLR_MASK) & 3 | ld32(m + MT_BOXED) << 2)
+    if pipe == 0 { return }
+    mtl_use(m, e, pipe)
+    mtl_test(m, e, gl_get(r, GLR_DEPTH))
+    mtl_count(m, e, group)
+    let same = ld32(m + MT_SENT) != 0
+    let u = r + GLR_UNI * 4
+    for k in 0..(bytes / 8).to_u64() {
+        if !same { break }
+        same = ld64(m + MT_UNIFORMS + k * 8) == ld64(u + k * 8)
+    }
+    if !same {
+        st32(m + MT_SENT, 1)
+        blit(m + MT_UNIFORMS, u, bytes)
+        blit(ld64(m + MT_RINGP) + to, u, bytes)
+        Pool.mtl_fragment_offset(e, to, 0)
+    }
+    for k in 0..8u64 {
+        let image = gl_get(r, GLR_TEX + k * 2)
+        if image == 0 { continue }
+        let i = m + MT_IMAGES + (image - 1).to_u64() * 32
+        st64(i + 24, ld64(m + MT_NOW))
+        if ld64(m + MT_TEXS + k * 8) != ld64(i) {
+            st64(m + MT_TEXS + k * 8, ld64(i))
+            Pool.mtl_fragment_texture(e, ld64(i), k)
+        }
+        let word = gl_get(r, GLR_TEX + k * 2 + 1)
+        if (word >> 31) != 0 { continue }
+        let s = mtl_sampler(m, word)
+        if ld64(m + MT_SAMPS + k * 8) != s {
+            st64(m + MT_SAMPS + k * 8, s)
+            Pool.mtl_fragment_sampler(e, s, k)
+        }
+    }
+    let first = r + GLR_RECT * 4
+    for k in 0..gl_get(r, GLR_RECTS).to_u64() {
+        let q = first + k * 24
+        if !mtl_scissor(m, e, ld32(q + 8).to_i32(), ld32(q + 12).to_i32(), ld32(q + 16).to_i32(), ld32(q + 20).to_i32()) { continue }
+        let dx = (ld32(first) - ld32(q)).to_i32().to_f32()
+        let dy = (ld32(first + 4) - ld32(q + 4)).to_i32().to_f32()
+        if ldf(m + MT_SHIFT) != dx || ldf(m + MT_SHIFT + 4) != dy {
+            stf(m + MT_SHIFT, dx)
+            stf(m + MT_SHIFT + 4, dy)
+            Pool.mtl_vertex_bytes(e, m + MT_SHIFT, 8, 1)
+        }
+        Pool.mtl_draw(e, 3, at / stride, n.to_u64())
+    }
+}
+
+/// Samplers by the packed word `gl.blood` makes, see `sampler` in gl.c.
+@overflow(wrap)
+fn mtl_sampler(m: u64, word: u32) -> u64 needs { std.Unsafe, Pool } {
+    let k = (word * 0x9E37_79B1) >> 22
+    while true {
+        let e = m + MT_SAMPLERS + (k & 1023).to_u64() * 16
+        if ld64(e + 8) == 0 {
+            st64(e, word.to_u64())
+            st64(e + 8, mtl_sampler_make(m, word))
+        }
+        if ld64(e) == word.to_u64() { return ld64(e + 8) }
+        k += 1
+    }
+    0
+}
+@overflow(wrap)
+fn mtl_sampler_make(m: u64, w: u32) -> u64 needs { std.Unsafe, Pool } {
+    let d = mtl_id(Pool.mtl_new(Pool.mtl_class(c"MTLSamplerDescriptor")))
+    // Clamp, repeat, mirror; the console's fourth is unused.
+    let wraps = [0u64, 2, 3, 0]
+    Pool.mtl_set_wrap_s(d, wraps[(w & 3).to_u64()])
+    Pool.mtl_set_wrap_t(d, wraps[(w >> 2 & 3).to_u64()])
+    Pool.mtl_set_near(d, (w >> 4 & 1).to_u64())
+    Pool.mtl_set_far(d, (w >> 5 & 1).to_u64())
+    Pool.mtl_set_mip(d, ((w >> 6 & 3) % 3).to_u64())
+    Pool.mtl_set_least(d, (w >> 8 & 255).to_f32() / 16.0f32)
+    Pool.mtl_set_most(d, (w >> 16 & 255).to_f32() / 16.0f32)
+    let s = Pool.mtl_new_sampler(mtl_at(m, MT_DEVICE), d.raw)
+    Pool.mtl_release(d.raw)
+    s
+}
+
+/// Makes image `n` a texture of the given size, unless it is one that can be written now.
+fn mtl_size_image(m: u64, n: u32, w: u32, h: u32, levels: u32, usage: u64, storage: u64) -> u64 needs { std.Unsafe, Pool } {
+    let i = m + MT_IMAGES + n.to_u64() * 32
+    // The GPU writes its own copies in order; the processor has to leave alone what may still be read.
+    let ready = storage == MTL_PRIVATE || ld64(i + 24) < ld64(m + MT_NOW) && mtl_past(m, ld64(i + 24))
+    if ld64(i) != 0 && ld32(i + 8) == w && ld32(i + 12) == h && ld32(i + 16) == levels && ready { return ld64(i) }
+    mtl_throw(m, ld64(i))
+    let pool = Pool.mtl_pool()
+    st64(i, mtl_texture(m, MTL_RGBA8, w.to_u64(), h.to_u64(), levels, usage, storage))
+    Pool.mtl_unpool(pool)
+    st32(i + 8, w)
+    st32(i + 12, h)
+    st32(i + 16, levels)
+    ld64(i)
+}
+/// Takes a decoded image. As `gl_image` in gl.c, which also explains the sizes.
+@overflow(wrap)
+fn mtl_image(g: u64, n: u32, w: u32, h: u32, most: u32, pixels: u64) needs { std.Unsafe, Pool } {
+    let m = ld64(g + GL_METAL)
+    let levels = gl_last(w, h, most)
+    let rw = w + 1
+    let rh = h + 1
+    if levels != 0 {
+        rw = 1
+        rh = 1
+        while rw < w + 1 { rw *= 2 }
+        while rh < h + 1 { rh *= 2 }
+    }
+    let t = mtl_id(mtl_size_image(m, n, rw, rh, levels, MTL_READ, MTL_SHARED))
+    for l in 0..levels + 1 {
+        let lw = (w >> l).to_u64() + 1
+        Pool.mtl_replace(t, MtlArea { x: 0, y: 0, z: 0, w: lw, h: (h >> l).to_u64() + 1, d: 1 }, l.to_u64(), pixels + ld32(pixels + l.to_u64() * 4).to_u64() * 4, lw * 4)
+    }
+}
+
+// ---- Programs ---------------------------------------------------------------------------------------
+
+/// Compiles `text`, which has a vertex function `v` and one called `name`, into the two words at `to`.
+fn mtl_compile(m: u64, text: [u8], name: str, to: u64) -> bool needs { std.Unsafe, Pool } {
+    let pool = Pool.mtl_pool()
+    defer Pool.mtl_unpool(pool)
+    let o = mtl_id(Pool.mtl_new(Pool.mtl_class(c"MTLCompileOptions")))
+    // The programs count on numbers being rounded as written.
+    Pool.mtl_set_fast(o, false)
+    let source = mtl_string(text)
+    let error = [0u64]
+    let lib = Pool.mtl_new_library(mtl_at(m, MT_DEVICE), source, o.raw, mut error)
+    Pool.mtl_release(source)
+    Pool.mtl_release(o.raw)
+    if lib == 0 {
+        mtl_wrong("a program failed", error[0])
+        let _ = Pool.mtl_print(2, text)
+        return false
+    }
+    let k: u64 = 0
+    for f in ["v", name] {
+        let s = mtl_string(std.bytes.of_str(f))
+        st64(to + k, Pool.mtl_new_function(mtl_id(lib), s))
+        Pool.mtl_release(s)
+        k += 8
+    }
+    Pool.mtl_release(lib)
+    ld64(to + 8) != 0
+}
+/// Number of the program for key `k`, from 1, or 0 if it doesn't compile.
+@overflow(wrap)
+fn mtl_program(g: u64, k: u64) -> u32 needs { std.Unsafe, Pool } {
+    let m = ld64(g + GL_METAL)
+    // `gl_program` counts the ones it asks for, this one included.
+    let n = ld32(g + GL_PROGS)
+    let text = mtl_vertex(k)
+    text.push_bytes(gl_fragment(k).view_of())
+    if mtl_compile(m, text.view_of(), "f", m + MT_FUNCS + (n - 1).to_u64() * 16) { n } else { 0 }
+}
+
+/// Program `prog` as a pipeline. `how`: 1 writes colour, 2 alpha, 4 there are marks for the bounding box.
+@overflow(wrap)
+fn mtl_pipeline(m: u64, prog: u32, how: u32) -> u64 needs { std.Unsafe, Pool } {
+    let at = m + MT_PIPES + ((prog - 1) * 8 + how).to_u64() * 8
+    if ld64(at) == 0 { st64(at, mtl_make(m, m + MT_FUNCS + (prog - 1).to_u64() * 16, MTL_RGBA8, true, how)) }
+    ld64(at)
+}
+@overflow(wrap)
+fn mtl_make(m: u64, functions: u64, format: u64, efb: bool, how: u32) -> u64 needs { std.Unsafe, Pool } {
+    let pool = Pool.mtl_pool()
+    defer Pool.mtl_unpool(pool)
+    let d = mtl_id(Pool.mtl_new(Pool.mtl_class(c"MTLRenderPipelineDescriptor")))
+    defer Pool.mtl_release(d.raw)
+    Pool.mtl_set_vertex(d, ld64(functions))
+    Pool.mtl_set_fragment(d, ld64(functions + 8))
+    let colors = mtl_id(Pool.mtl_colors(d))
+    let color = mtl_id(Pool.mtl_nth(colors, 0))
+    Pool.mtl_set_format(color, format)
+    Pool.mtl_set_mask(color, (if (how & 1) != 0 { 14u64 } else { 0 }) | (how >> 1 & 1).to_u64())
+    if efb { Pool.mtl_set_depth_format(d, MTL_D32) }
+    if (how & 4) != 0 { Pool.mtl_set_format(mtl_id(Pool.mtl_nth(colors, 1)), MTL_R8) }
+    let error = [0u64]
+    let p = Pool.mtl_new_pipeline(mtl_at(m, MT_DEVICE), d.raw, mut error)
+    if p == 0 { mtl_wrong("a pipeline failed", error[0]) }
+    p
+}
+
+/// Small program `k`, made when it is first needed.
+fn mtl_small(m: u64, k: u32) -> u64 needs { std.Unsafe, Pool } {
+    let at = m + MT_PASSES + k.to_u64() * 8
+    if ld64(at) != 0 { return ld64(at) }
+    let f = Pool.mtl_buffer_new(16)
+    let made: u64 = 0
+    if k >= MTP_FETCH {
+        if mtl_compile(m, mtl_kernel(k), "f", f) {
+            let error = [0u64]
+            made = Pool.mtl_new_kernel(mtl_at(m, MT_DEVICE), ld64(f + 8), mut error)
+            if made == 0 { mtl_wrong("a pipeline failed", error[0]) }
+        }
+    } else {
+        let efb = k < MTP_COPY
+        let kind = if efb { k / 8 * 8 } else { k }
+        if mtl_compile(m, mtl_small_text(kind), "f", f) { made = mtl_make(m, f, if k >= MTP_SHOW { MTL_BGRA8 } else { MTL_RGBA8 }, efb, if efb { k & 7 } else { 3 }) }
+    }
+    Pool.mtl_buffer_free(f)
+    st64(at, made)
+    made
+}
+
+// ---- Framebuffer --------------------------------------------------------------------------------------
+
+/// Runs a small program over a rectangle of the framebuffer, in the console's pixels, within its pass.
+@overflow(wrap)
+fn mtl_cover(m: u64, kind: u32, what: u32, x0: i32, y0: i32, x1: i32, y1: i32, settings: [u32; 12], from: u64) needs { std.Unsafe, Pool } {
+    let boxed = ld64(m + MT_ENCODER) != 0 && ld32(m + MT_BOXED) != 0
+    let e = mtl_pass(m, boxed)
+    if !mtl_scissor(m, e, x0, y0, x1, y1) { return }
+    mtl_use(m, e, mtl_small(m, kind + (what & 3) + (if boxed { 4 } else { 0 })))
+    mtl_test(m, e, if (what & 4) != 0 { 1 | 7 << 4 | 1 << 8 } else { 0 })
+    mtl_count(m, e, 0)
+    if from != 0 {
+        Pool.mtl_fragment_buffer(e, ld64(m + MT_RING), from, 3)
+    }
+    Pool.mtl_fragment_bytes(e, settings, 48, 2)
+    Pool.mtl_draw(e, 3, 0, 3)
+}
+fn mtl_floats(a: [u32; 8], c: [f32; 4]) -> [u32; 12] {
+    [a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], c[0].to_bits(), c[1].to_bits(), c[2].to_bits(), c[3].to_bits()]
+}
+
+/// Fills a rectangle. As `gl_clear` in gl.c.
+@overflow(wrap)
+fn mtl_clear(g: u64, x: i32, y: i32, w: i32, h: i32, color: u32, z: u32, how: u32) needs { std.Unsafe, Pool } {
+    let m = ld64(g + GL_METAL)
+    // Without room for alpha, it is 255 everywhere and clearing it as well makes no difference.
+    let what = if ld32(g + GL_SIX) == 0 { how | (how & 1) << 1 } else { how }
+    if ld64(m + MT_ENCODER) == 0 && what == 7 && x <= 0 && y <= 0 && x + w >= EFB_W && y + h >= EFB_H {
+        st32(m + MT_CLEAR, ld32(m + MT_CLEAR) | 1)
+        st32(m + MT_CLEARC, color)
+        st32(m + MT_CLEARZ, z)
+        return
+    }
+    if what == 0 { return }
+    mtl_cover(m, MTP_CLEAR, what, x, y, x + w, y + h, mtl_floats([color >> 24, color >> 16 & 255, color >> 8 & 255, color & 255, z, 0, 0, 0], [0.0; 4]), 0)
+}
+/// Reads the framebuffer's bits as the other pixel format. As `gl_reformat`.
+fn mtl_reformat(g: u64, six: u32) needs { std.Unsafe, Pool } {
+    mtl_cover(ld64(g + GL_METAL), MTP_FORMAT, 3, 0, 0, EFB_W, EFB_H, mtl_floats([six, 0, 0, 0, 0, 0, 0, 0], [0.0; 4]), 0)
+}
+/// Takes the whole framebuffer from the arrays. As `gl_store`.
+fn mtl_store(g: u64, color: u64, depth: u64, six: u32) needs { std.Unsafe, Pool } {
+    let m = ld64(g + GL_METAL)
+    let n = (EFB_W * EFB_H * 4).to_u32()
+    let at = mtl_room(m, n.to_u64() * 2, 256)
+    blit(ld64(m + MT_RINGP) + at, color, n)
+    blit(ld64(m + MT_RINGP) + at + n.to_u64(), depth, n)
+    mtl_cover(m, MTP_LOAD, 7, 0, 0, EFB_W, EFB_H, mtl_floats([ld32(m + MT_SCALE), six, 0, 0, 0, 0, 0, 0], [0.0; 4]), at)
+}
+
+/// Runs kernel `k` on a `w` by `h` grid with textures `t0` and `t1`; it writes to what the GPU hands back.
+fn mtl_compute(m: u64, k: u32, t0: u64, t1: u64, w: u32, h: u32, settings: [u32; 12]) needs { std.Unsafe, Pool } {
+    mtl_end(m)
+    let b = mtl_buffer(m)
+    let pool = Pool.mtl_pool()
+    let e = mtl_id(Pool.mtl_compute(b))
+    Pool.mtl_set_kernel(e, mtl_small(m, k))
+    Pool.mtl_kernel_texture(e, t0, 0)
+    if t1 != 0 { Pool.mtl_kernel_texture(e, t1, 1) }
+    Pool.mtl_kernel_buffer(e, ld64(m + MT_BACK), 0, 0)
+    Pool.mtl_kernel_bytes(e, settings, 48, 2)
+    Pool.mtl_dispatch(e, MtlGrid { w: w.to_u64(), h: h.to_u64(), d: 1 }, MtlGrid { w: 16, h: 16, d: 1 })
+    Pool.mtl_end_encoding(e)
+    Pool.mtl_unpool(pool)
+}
+/// Writes a rectangle of the framebuffer to the arrays. As `gl_fetch`.
+@overflow(wrap)
+fn mtl_fetch(g: u64, color: u64, depth: u64, six: u32, x: i32, y: i32, w: i32, h: i32) needs { std.Unsafe, Pool } {
+    let m = ld64(g + GL_METAL)
+    // A clear that waits for the next pass has to happen first.
+    if ld32(m + MT_CLEAR) & 1 != 0 { let _ = mtl_pass(m, false) }
+    mtl_compute(m, MTP_FETCH, ld64(m + MT_COLOR), ld64(m + MT_DEPTH), w.to_u32(), h.to_u32(), mtl_floats([ld32(m + MT_SCALE), six, x.to_u32(), y.to_u32(), w.to_u32(), (w * h).to_u32(), 0, 0], [0.0; 4]))
+    mtl_finish(m)
+    let from = ld64(m + MT_BACKP)
+    for to in [color, depth] {
+        if to != 0 { for j in 0..h.to_u64() { blit(to + ((y.to_u64() + j) * 640 + x.to_u64()) * 4, from + j * w.to_u64() * 4, w.to_u32() * 4) } }
+        from += (w * h).to_u64() * 4
+    }
+}
+
+// ---- Copies that stay here ------------------------------------------------------------------------------
+
+/// Draws a small program over the whole of texture `to`, reading the framebuffer.
+@overflow(wrap)
+fn mtl_onto(m: u64, k: u32, n: u32, w: u32, h: u32, settings: [u32; 12]) needs { std.Unsafe, Pool } {
+    let s = ld32(m + MT_SCALE)
+    let to = mtl_size_image(m, n, w * s, h * s, 0, MTL_READ | MTL_TARGET, MTL_PRIVATE)
+    st64(m + MT_IMAGES + n.to_u64() * 32 + 24, ld64(m + MT_NOW))
+    if (ld32(m + MT_CLEAR) & 1) != 0 { let _ = mtl_pass(m, false) }
+    mtl_end(m)
+    let b = mtl_buffer(m)
+    let pool = Pool.mtl_pool()
+    let p = mtl_at(m, MT_OTHER)
+    let color = mtl_id(Pool.mtl_nth(mtl_id(Pool.mtl_colors(p)), 0))
+    Pool.mtl_set_texture(color, to)
+    Pool.mtl_set_load(color, 0)
+    Pool.mtl_set_store(color, 1)
+    let e = mtl_id(Pool.mtl_render(b, p.raw))
+    Pool.mtl_set_pipeline(e, mtl_small(m, k))
+    Pool.mtl_fragment_texture(e, ld64(m + MT_COLOR), 0)
+    Pool.mtl_fragment_texture(e, ld64(m + MT_DEPTH), 1)
+    Pool.mtl_fragment_bytes(e, settings, 48, 2)
+    Pool.mtl_draw(e, 3, 0, 3)
+    Pool.mtl_end_encoding(e)
+    Pool.mtl_set_texture(color, 0)
+    Pool.mtl_unpool(pool)
+}
+/// As `gl_copy_texture` in gl.c.
+@overflow(wrap)
+fn mtl_copy_texture(g: u64, n: u32, x: i32, y: i32, w: i32, h: i32, how: u32) needs { std.Unsafe, Pool } {
+    let m = ld64(g + GL_METAL)
+    let s = ld32(m + MT_SCALE)
+    mtl_onto(m, MTP_COPY, n, w.to_u32(), h.to_u32(), mtl_floats([x.to_u32() * s, y.to_u32() * s, EFB_W.to_u32() * s - 1, EFB_H.to_u32() * s - 1, how & 15, how >> 4 & 15, how >> 8 & 1, how >> 9 & 1], [0.0; 4]))
+}
+/// As `gl_copy_screen` in gl.c. The end of a picture, so the GPU can start on it.
+@overflow(wrap)
+fn mtl_copy_screen(g: u64, n: u32, x: i32, y: i32, w: i32, h: i32, lines: i32, weights: u32, first: i32, last: i32, ratio: f32, power: f32) needs { std.Unsafe, Pool } {
+    let m = ld64(g + GL_METAL)
+    let s = ld32(m + MT_SCALE)
+    mtl_onto(m, MTP_SCREEN, n, w.to_u32(), lines.to_u32(), mtl_floats([x.to_u32() * s, y.to_u32() * s, s, first.to_u32(), weights & 255, weights >> 8 & 255, weights >> 16 & 255, (y + h).to_u32() * s - 1], [ratio, power, last.to_f32(), 0.0]))
+    mtl_commit(m)
+}
+/// Writes image `n` at the console's size to `to`. As `gl_grab`.
+@overflow(wrap)
+fn mtl_grab(g: u64, n: u32, to: u64) needs { std.Unsafe, Pool } {
+    let m = ld64(g + GL_METAL)
+    let i = m + MT_IMAGES + n.to_u64() * 32
+    let s = ld32(m + MT_SCALE)
+    let w = ld32(i + 8) / s
+    let h = ld32(i + 12) / s
+    mtl_compute(m, MTP_GRAB, ld64(i), 0, w, h, mtl_floats([s, w, 0, 0, 0, 0, 0, 0], [0.0; 4]))
+    mtl_finish(m)
+    blit(to, ld64(m + MT_BACKP), w * h * 4)
+}
+
+// ---- What the game counts ---------------------------------------------------------------------------------
+
+/// Adds up the counts so far, for which the GPU has to finish.
+@overflow(wrap)
+fn mtl_tally(m: u64) needs { std.Unsafe, Pool } {
+    if ld32(m + MT_COUNTED) == 0 { return }
+    mtl_finish(m)
+    for k in 0..ld32(m + MT_COUNTED).to_u64() {
+        let at = m + MT_SAMPLES + ld8(m + MT_GROUPS + k).to_u64() * 8
+        st64(at, ld64(at) + ld64(ld64(m + MT_COUNTSP) + k * 8))
+    }
+    st32(m + MT_COUNTED, 0)
+}
+fn mtl_counted(g: u64, group: u32) -> u64 needs { std.Unsafe, Pool } {
+    let m = ld64(g + GL_METAL)
+    mtl_tally(m)
+    let at = m + MT_SAMPLES + group.to_u64() * 8
+    let n = ld64(at) / (ld32(m + MT_SCALE) * ld32(m + MT_SCALE)).to_u64()
+    st64(at, 0)
+    n
+}
+/// Forgets what was drawn for the bounding box.
+fn mtl_box_start(g: u64) needs { std.Unsafe, Pool } {
+    let m = ld64(g + GL_METAL)
+    if ld64(m + MT_MARKS) == 0 {
+        let s = ld32(m + MT_SCALE).to_u64()
+        let pool = Pool.mtl_pool()
+        st64(m + MT_MARKS, mtl_texture(m, MTL_R8, EFB_W.to_u64() * s, EFB_H.to_u64() * s, 0, MTL_READ | MTL_TARGET, MTL_PRIVATE))
+        Pool.mtl_unpool(pool)
+    }
+    mtl_end(m)
+    st32(m + MT_CLEAR, ld32(m + MT_CLEAR) | 2)
+}
+/// Leftmost, rightmost, highest and lowest marked pixel; left is past right if there is none.
+fn mtl_box(g: u64, to: u64) needs { std.Unsafe, Pool } {
+    let m = ld64(g + GL_METAL)
+    let none = [0xFFFFu32, 0, 0xFFFF, 0]
+    let empty = ld64(m + MT_MARKS) == 0 || (ld32(m + MT_CLEAR) & 2) != 0
+    if !empty {
+        let s = ld32(m + MT_SCALE)
+        mtl_finish(m)
+        for k in 0..4u64 { st32(ld64(m + MT_BACKP) + k * 4, none[k]) }
+        mtl_compute(m, MTP_BOX, ld64(m + MT_MARKS), 0, EFB_W.to_u32() * s, EFB_H.to_u32() * s, mtl_floats([s, 0, 0, 0, 0, 0, 0, 0], [0.0; 4]))
+        mtl_finish(m)
+    }
+    for k in 0..4u64 { st32(to + k * 4, if empty { none[k] } else { ld32(ld64(m + MT_BACKP) + k * 4) }) }
+}
+
+// ---- The window -------------------------------------------------------------------------------------------
+
+/// Shows pictures on `layer`, a CAMetalLayer, from now on. `shots` allows `gl_shot` to read them.
+pub fn mtl_to_window(c: Cpu, layer: u64, shots: bool) needs { std.Unsafe, Pool } {
+    if !gl_on(c) || !mtl_on(get64(c, GL_AT)) || layer == 0 { return }
+    let m = ld64(get64(c, GL_AT) + GL_METAL)
+    let l = mtl_id(layer)
+    Pool.mtl_set_device(l, ld64(m + MT_DEVICE))
+    Pool.mtl_set_layer_format(l, MTL_BGRA8)
+    Pool.mtl_set_only_drawn(l, !shots)
+    st64(m + MT_LAYER, layer)
+}
+/// As `gl_show_start` in gl.c, but the top row comes first.
+@overflow(wrap)
+fn mtl_show_start(g: u64, w: i32, h: i32) -> i32 needs { std.Unsafe, Pool } {
+    let m = ld64(g + GL_METAL)
+    if w <= 0 || h <= 0 { return 0 }
+    let v = m + MT_VIEW
+    let pool = Pool.mtl_pool()
+    defer Pool.mtl_unpool(pool)
+    let changed = ld32(v + 16) != w.to_u32() || ld32(v + 20) != h.to_u32()
+    let to: u64 = 0
+    // A picture that was drawn but never shown gives way.
+    if ld64(m + MT_DRAWABLE) != 0 {
+        Pool.mtl_release(ld64(m + MT_DRAWABLE))
+        st64(m + MT_DRAWABLE, 0)
+    }
+    if ld64(m + MT_LAYER) != 0 {
+        let l = mtl_at(m, MT_LAYER)
+        if changed { Pool.mtl_set_drawable_size(l, w.to_f64(), h.to_f64()) }
+        let d = Pool.mtl_next_drawable(l)
+        if d == 0 { return 0 }
+        st64(m + MT_DRAWABLE, Pool.mtl_retain(d))
+        to = Pool.mtl_drawable_texture(mtl_id(d))
+        st64(m + MT_PICTURE, to)
+    } else {
+        if changed || ld64(m + MT_PICTURE) == 0 {
+            mtl_throw(m, ld64(m + MT_PICTURE))
+            st64(m + MT_PICTURE, mtl_texture(m, MTL_BGRA8, w.to_u64(), h.to_u64(), 0, MTL_READ | MTL_TARGET, MTL_PRIVATE))
+        }
+        to = ld64(m + MT_PICTURE)
+    }
+    let wide = w * 3 > h * 4
+    let pw = if wide { h * 4 / 3 } else { w }
+    let ph = if wide { h } else { w * 3 / 4 }
+    let numbers = [(w - pw) / 2, (h - ph) / 2, pw, ph, w, h]
+    for k in 0..6u64 { st32(v + k * 4, numbers[k].to_u32()) }
+    mtl_end(m)
+    let b = mtl_buffer(m)
+    let p = mtl_at(m, MT_OTHER)
+    let color = mtl_id(Pool.mtl_nth(mtl_id(Pool.mtl_colors(p)), 0))
+    Pool.mtl_set_texture(color, to)
+    Pool.mtl_set_load(color, 2)
+    Pool.mtl_set_clear_color(color, 0.0, 0.0, 0.0, 1.0)
+    Pool.mtl_set_store(color, 1)
+    st64(m + MT_SHOWING, Pool.mtl_retain(Pool.mtl_render(b, p.raw)))
+    Pool.mtl_set_texture(color, 0)
+    1
+}
+/// Shows a texture in lines `top` to `bottom` of a picture of `of` lines.
+@overflow(wrap)
+fn mtl_show_part(m: u64, k: u32, texture: u64, top: i32, bottom: i32, of: i32) needs { std.Unsafe, Pool } {
+    let e = mtl_at(m, MT_SHOWING)
+    let v = m + MT_VIEW
+    let h = ld32(v + 12).to_i32()
+    let y0 = h * top / of
+    let y1 = std.num.min(h * bottom / of, h)
+    if y1 <= y0 || ld32(v + 8) == 0 { return }
+    let y = ld32(v + 4).to_i32() + y0
+    Pool.mtl_set_scissor(e, MtlRect { x: ld32(v).to_u64(), y: y.to_u64(), w: ld32(v + 8).to_u64(), h: (y1 - y0).to_u64() })
+    Pool.mtl_set_pipeline(e, mtl_small(m, k))
+    Pool.mtl_fragment_texture(e, texture, 0)
+    // The part may reach below the picture, which must not squeeze it.
+    let whole = (h * bottom / of - y0).to_f32()
+    Pool.mtl_fragment_bytes(e, mtl_floats([0; 8], [ld32(v).to_f32(), y.to_f32(), ld32(v + 8).to_f32(), whole]), 48, 2)
+    Pool.mtl_draw(e, 3, 0, 3)
+}
+fn mtl_show(g: u64, n: u32, top: i32, bottom: i32, of: i32) needs { std.Unsafe, Pool } {
+    let m = ld64(g + GL_METAL)
+    let i = m + MT_IMAGES + n.to_u64() * 32
+    st64(i + 24, ld64(m + MT_NOW))
+    mtl_show_part(m, MTP_SHOW, ld64(i), top, bottom, of)
+}
+/// Shows a picture from memory. As `gl_show_memory`.
+fn mtl_show_memory(g: u64, at: u64, w: u32, h: u32, stride: u32, rgba: u32) needs { std.Unsafe, Pool } {
+    let m = ld64(g + GL_METAL)
+    let wide = if rgba != 0 { w } else { w / 2 }
+    let n = MT_SCREENS
+    let t = mtl_size_image(m, n, wide, h, 0, MTL_READ, MTL_SHARED)
+    Pool.mtl_replace(mtl_id(t), MtlArea { x: 0, y: 0, z: 0, w: wide.to_u64(), h: h.to_u64(), d: 1 }, 0, at, stride.to_u64())
+    st64(m + MT_IMAGES + n.to_u64() * 32 + 24, ld64(m + MT_NOW))
+    mtl_show_part(m, if rgba != 0 { MTP_SHOW } else { MTP_YUYV }, t, 0, 1, 1)
+}
+/// Ends the picture and puts it on the window, if there is one.
+fn mtl_show_end(g: u64) needs { std.Unsafe, Pool } {
+    let m = ld64(g + GL_METAL)
+    if ld64(m + MT_SHOWING) == 0 { return }
+    Pool.mtl_end_encoding(mtl_at(m, MT_SHOWING))
+    Pool.mtl_release(ld64(m + MT_SHOWING))
+    st64(m + MT_SHOWING, 0)
+    if ld64(m + MT_DRAWABLE) != 0 { Pool.mtl_present(mtl_buffer(m), ld64(m + MT_DRAWABLE)) }
+    mtl_commit(m)
+}
+/// Reads the picture, RGBA with the bottom row first, as `gl_show_read`.
+@overflow(wrap)
+fn mtl_show_read(g: u64, to: u64, w: i32, h: i32) needs { std.Unsafe, Pool } {
+    let m = ld64(g + GL_METAL)
+    let size = w.to_u64() * h.to_u64() * 4
+    let pool = Pool.mtl_pool()
+    let out = Pool.mtl_new_buffer(mtl_at(m, MT_DEVICE), size, 0)
+    let e = mtl_id(Pool.mtl_blit(mtl_buffer(m)))
+    Pool.mtl_copy_out(e, ld64(m + MT_PICTURE), 0, 0, MtlGrid { w: 0, h: 0, d: 0 }, MtlGrid { w: w.to_u64(), h: h.to_u64(), d: 1 }, out, 0, w.to_u64() * 4, size)
+    Pool.mtl_end_encoding(e)
+    mtl_finish(m)
+    let from = Pool.mtl_contents(mtl_id(out))
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            let v = ld32(from + (y * w.to_u64() + x) * 4)
+            st32(to + ((h.to_u64() - 1 - y) * w.to_u64() + x) * 4, v & 0xFF00_FF00 | v >> 16 & 255 | (v & 255) << 16)
+        }
+    }
+    Pool.mtl_release(out)
+    Pool.mtl_unpool(pool)
+}
