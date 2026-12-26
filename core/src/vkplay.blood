@@ -498,6 +498,8 @@ fn vk_bind_textures(v: u64, t: u64, set: u64) needs { std.Unsafe, Pool } {
 @overflow(wrap)
 fn vk_flat_draw(v: u64, t: u64, pipe: u32, a: u64, how_a: u32, b: u64, x: i32, y: i32, w: i32, h: i32) needs { std.Unsafe, Pool } {
     if !vk_bind(v, pipe) { return }
+    // Those have a depth test of their own, which undoes the one set before.
+    st32(v + VKO_REC + VKR_Z, NONE)
     let words = vk_put(t + 0x300, [vk_two(a.to_u32() + 1, how_a), if b != 0 { vk_two(b.to_u32() + 1, 1 << 31) } else { 0 }, 0, 0, 0, 0, 0, 0])
     if a != 0 { vk_textures(v, t, words) }
     vk_cut(v, t, x, y, w, h)

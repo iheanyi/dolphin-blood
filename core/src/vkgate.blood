@@ -4,7 +4,7 @@
 /// that the machine only waits when it is several slots ahead, or for something it wants to read.
 namespace gekko
 
-pub const GL_VK: u64 = 64 // in the hardware renderer's block: host address of Vulkan's, or 0
+pub const GL_VK: u64 = 96 // in the hardware renderer's block: host address of Vulkan's, or 0
 
 // ---- Slots ----------------------------------------------------------------------------------------
 
