@@ -373,7 +373,9 @@ fn decode(c: Cpu, p: u64, len: u32) -> u32 needs { std.Unsafe, Pool } {
             0x08 => {
                 if left < 6 { break }
                 rt_spend(c, 12)
-                put(c, G_CP + ld8(q + 1).to_u64() * 4, be32p(q + 2))
+                let r = G_CP + ld8(q + 1).to_u64() * 4
+                if get(c, r) != be32p(q + 2) { put(c, SP_FORM, 0) }
+                put(c, r, be32p(q + 2))
                 at += 6
             }
             0x10 => {
@@ -416,9 +418,11 @@ fn decode(c: Cpu, p: u64, len: u32) -> u32 needs { std.Unsafe, Pool } {
 
 @overflow(wrap)
 fn load_xf(c: Cpu, addr: u32, n: u32, p: u64) needs { std.Unsafe } {
+    if addr < 0x400 || (addr < 0x600 && addr + n > 0x500) { put(c, SP_MATRICES, 0) }
     for k in 0..n {
         let a = addr + k
         if a >= 0x101A && a < 0x1020 { gx_dirty(c) }
+        if a >= 0x1000 && a < 0x1058 && xf(c, a) != be32p(p + k.to_u64() * 4) { put(c, SP_FORM, 0) }
         if a < 0x1058 { put(c, G_XF + a.to_u64() * 4, be32p(p + k.to_u64() * 4)) }
     }
 }
@@ -435,6 +439,8 @@ fn load_bp(c: Cpu, r: u32, raw: u32) needs { std.Unsafe, Pool } {
             put(c, G_MASK, 0xFF_FFFF)
         }
     }
+    // The number of coordinates and colours, and the sizes of textures.
+    if (r == 0 || (r & 0xF0) == 0x30) && bp(c, r) != v { put(c, SP_FORM, 0) }
     put(c, G_BP + r.to_u64() * 4, v)
     gx_dirty(c)
     match r {
