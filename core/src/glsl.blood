@@ -1,0 +1,442 @@
+/// Writes the shaders of the hardware renderer. All arithmetic on colours is done with integers exactly as
+/// in `raster.blood` and `texture.blood`. A program is made from its key alone (see `gl_key`).
+namespace gekko
+
+fn gl_text() -> std.bytes.Bytes { std.bytes.Bytes.with_capacity(8192) }
+
+fn gl_head(mut b: std.bytes.Bytes, k: u64, blend: u32) needs { std.Unsafe } {
+    if (gl_get(k, GLK_FLAGS) & GLF_ES) == 0 {
+        b.push_str("#version 410 core\n")
+        return
+    }
+    b.push_str("#version 300 es\n")
+    if (blend & GLB_FETCH) != 0 { b.push_str("#extension GL_EXT_shader_framebuffer_fetch : require\n") }
+    if (blend & GLB_DUAL) != 0 { b.push_str("#extension GL_EXT_blend_func_extended : require\n") }
+    b.push_str("precision highp float;\nprecision highp int;\nprecision highp sampler2D;\n")
+}
+
+/// Positions are in pixels of the console with the top row first, which is also how the framebuffer is kept.
+fn gl_vertex(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
+    let b = gl_text()
+    let gen = gl_get(k, GLK_GEN)
+    gl_head(mut b, k, 0)
+    b.push_str("layout(location=0) in vec3 p;\nuniform vec4 at;\nout float vz;\n")
+    let main = gl_text()
+    for i in 0..gen >> 4 & 15 {
+        b.push_str("layout(location=${1 + i}) in vec4 c$i;out vec4 C$i;\n")
+        main.push_str("C$i=c$i;")
+    }
+    for i in 0..gen & 15 {
+        b.push_str("layout(location=${3 + i}) in vec3 t$i;out vec3 V$i;\n")
+        main.push_str("V$i=t$i;")
+    }
+    b.push_str("void main(){gl_Position=vec4((p.xy+at.xy)*vec2(2.0/640.0,2.0/528.0)-1.0,p.z*(2.0/16777216.0)-1.0,1.0);vz=p.z;")
+    if (gl_get(k, GLK_FLAGS) & GLF_DEPTH) != 0 { b.push_str("gl_Position.z=0.0;") }
+    b.push_bytes(main.view_of())
+    b.push_str("}\n")
+    b
+}
+
+fn gl_compare_text(f: u32, a: str, b: str) -> str {
+    match f {
+        0 => "false",
+        1 => "$a<$b",
+        2 => "$a==$b",
+        3 => "$a<=$b",
+        4 => "$a>$b",
+        5 => "$a!=$b",
+        6 => "$a>=$b",
+        _ => "true",
+    }
+}
+
+/// How a unit's coordinate wraps in an image whose last texel is `n`.
+fn gl_wrap(mode: u32) -> str {
+    match mode {
+        1 => "v&n",
+        2 => "((v&(n+1))!=0?~v:v)&n",
+        _ => "clamp(v,0,n)",
+    }
+}
+
+/// Functions that sample unit `u`: `xU(coordinate in 1/128 texels, derivatives)`.
+fn gl_sampler(mut b: std.bytes.Bytes, u: u32, v: u32) {
+    let mip = v >> 6 & 3
+    let flat = v >> 10 & 3
+    let fast = (v >> 9 & 1) != 0
+    let near = v >> 4 & 1
+    let far = v >> 5 & 1
+    b.push_str("uniform sampler2D s$u;\n")
+    if !fast {
+        b.push_str("ivec4 g$u(int x,int y,int l){return ivec4(texelFetch(s$u,ivec2(x,y),l)*255.0+0.5);}\n")
+        b.push_str("int h$u(int v,int n){return ${gl_wrap(v & 3)};}\nint k$u(int v,int n){return ${gl_wrap(v >> 2 & 3)};}\n")
+        b.push_str("ivec4 m$u(ivec2 c,int l,bool f){\nl=min(l,T[$u].w>>16);ivec2 z=T[$u].xy>>l;c>>=l;\nif(!f){c>>=7;return g$u(h$u(c.x,z.x),k$u(c.y,z.y),l);}\n")
+        b.push_str("c-=64;ivec2 r=c&127;c>>=7;int x=h$u(c.x,z.x),y=k$u(c.y,z.y),X=h$u(c.x+1,z.x),Y=k$u(c.y+1,z.y);\n")
+        b.push_str("return (g$u(x,y,l)*((128-r.x)*(128-r.y))+g$u(X,y,l)*(r.x*(128-r.y))+g$u(x,Y,l)*((128-r.x)*r.y)+g$u(X,Y,l)*(r.x*r.y))>>14;}\n")
+    } else {
+        b.push_str("ivec4 m$u(ivec2 c,float l){return ivec4(textureLod(s$u,vec2(c)/(128.0*vec2(T[$u].xy+1)),l)*255.0+0.5);}\n")
+    }
+    b.push_str("ivec4 x$u(ivec2 c,vec4 d){\n")
+    if flat != 0 {
+        b.push_str(if fast { "return m$u(c,0.0);}\n" } else if flat == 2 { "return m$u(c,0,true);}\n" } else { "return m$u(c,0,false);}\n" })
+        return
+    }
+    // The coordinates' change across the block, as a level of detail in sixteenths.
+    b.push_str(if (v >> 8 & 1) != 0 { "vec2 e=d.xy+d.zw;" } else { "vec2 e=max(d.xy,d.zw);" })
+    b.push_str("int l=floatBitsToInt(max(e.x,e.y));l=((l&0x7F800000)>>19)-2032+((l&0x7FFFFF)>>19)+T[$u].z;\n")
+    b.push_str("bool f=l>0?${far == 1}:${near == 1};int lo=T[$u].w&255,hi=T[$u].w>>8&255;l=l>hi?hi:l<lo?lo:l;\n")
+    if fast {
+        b.push_str(match mip {
+            0 => "return m$u(c,l>0?0.001:0.0);}\n",
+            1 => "return m$u(c,l>0?max(float((l+8)>>4),0.001):0.0);}\n",
+            2 => "return m$u(c,float(max(l,0))/16.0);}\n",
+            _ => "return m$u(c,l>0?max(float(l>>4),0.001):0.0);}\n",
+        })
+        return
+    }
+    if mip == 0 {
+        b.push_str("return m$u(c,0,f);}\n")
+        return
+    }
+    b.push_str("if(l<=0)return m$u(c,0,f);\n")
+    b.push_str(match mip {
+        1 => "return m$u(c,(l+8)>>4,f);}\n",
+        2 => "int r=l&15;l>>=4;if(r==0)return m$u(c,l,f);return (m$u(c,l,f)*(16-r)+m$u(c,l+1,f)*r)>>4;}\n",
+        _ => "return m$u(c,l>>4,f);}\n",
+    })
+}
+
+/// Four letters choosing components, from a swap table.
+@overflow(wrap)
+fn gl_swizzle(t: u32) -> str {
+    let l = ["r", "g", "b", "a"]
+    "${l[(t & 3).to_u64()]}${l[(t >> 2 & 3).to_u64()]}${l[(t >> 4 & 3).to_u64()]}${l[(t >> 6 & 3).to_u64()]}"
+}
+
+@overflow(wrap)
+fn gl_konst(sel: u32, alpha: bool) -> str {
+    let l = ["r", "g", "b", "a"]
+    if sel < 8 {
+        let v = [255u32, 223, 191, 159, 128, 96, 64, 32][sel.to_u64()]
+        return if alpha { "$v" } else { "ivec3($v)" }
+    }
+    if sel < 12 { return if alpha { "0" } else { "ivec3(0)" } }
+    if sel < 16 { return if alpha { "0" } else { "K[${sel - 12}].rgb" } }
+    let one = l[(sel >> 2 & 3).to_u64()]
+    if alpha { "K[${sel & 3}].$one" } else { "K[${sel & 3}].$one$one$one" }
+}
+@overflow(wrap)
+fn gl_color_arg(a: u32, ks: u32) -> str {
+    match a {
+        0 | 2 | 4 | 6 => "R${a / 2}.rgb",
+        1 | 3 | 5 | 7 => "R${a / 2}.aaa",
+        8 => "tex.rgb",
+        9 => "tex.aaa",
+        10 => "ras.rgb",
+        11 => "ras.aaa",
+        12 => "ivec3(255)",
+        13 => "ivec3(128)",
+        14 => gl_konst(ks, false),
+        _ => "ivec3(0)",
+    }
+}
+@overflow(wrap)
+fn gl_alpha_arg(a: u32, ks: u32) -> str {
+    match a {
+        0 | 1 | 2 | 3 => "R$a.a",
+        4 => "tex.a",
+        5 => "ras.a",
+        6 => gl_konst(ks, true),
+        _ => "0",
+    }
+}
+
+/// What a combiner makes of `a`, `b`, `c` and `d` with settings `w`, before clamping.
+@overflow(wrap)
+fn gl_combine(w: u32, a: str, b: str, c: str, d: str, alpha: bool) -> str {
+    let o = combiner(w, alpha)
+    let mixed = "(($a*(256-($c+($c>>7)))+$b*($c+($c>>7)))<<${o.up})+${o.round}"
+    let e = if o.pre != 0 { "(-($mixed)>>8)" } else if o.post != 0 { "-(($mixed)>>8)" } else { "(($mixed)>>8)" }
+    "(((($d+(${o.bias}))<<${o.up})+$e)>>${o.down})"
+}
+/// The comparisons that look at the colour inputs as one number.
+fn gl_wide(mode: u32, eq: bool) -> str {
+    let o = if eq { "==" } else { ">" }
+    match mode {
+        0 => "a.r${o}b.r",
+        1 => "(a.g<<8|a.r)$o(b.g<<8|b.r)",
+        _ => "(a.b<<16|a.g<<8|a.r)$o(b.b<<16|b.g<<8|b.r)",
+    }
+}
+
+@overflow(wrap)
+fn gl_stage(mut b: std.bytes.Bytes, k: u64, i: u32) needs { std.Unsafe } {
+    let o = GLK_STAGE + i.to_u64() * 4
+    let cc = gl_get(k, o)
+    let ac = gl_get(k, o + 1)
+    let ord = gl_get(k, o + 2)
+    let ind = gl_get(k, o + 3)
+    let gen = gl_get(k, GLK_GEN)
+    let ntex = gen & 15
+    let coord = ord >> 3 & 7
+    if coord >= ntex { coord = 0 }
+    b.push_str("// $i\n")
+    if ind == 0 { b.push_str("tc=u$coord;bump=0;\n") } else { gl_indirect(mut b, ind, coord) }
+    if (ord >> 6 & 1) != 0 {
+        let unit = ord & 7
+        b.push_str(if ntex == 0 { "raw=ivec4(0);" } else { "raw=x$unit(tc,d$coord);" })
+        b.push_str("tex=raw.${gl_swizzle(gl_get(k, GLK_SWAP + (ac >> 2 & 3).to_u64()))};\n")
+    }
+    let chan = ord >> 7 & 7
+    if chan < 2 {
+        if chan < (gen >> 4 & 15) { b.push_str("ras=O$chan.${gl_swizzle(gl_get(k, GLK_SWAP + (ac & 3).to_u64()))};\n") } else { b.push_str("ras=ivec4(0);\n") }
+    } else {
+        b.push_str(match chan {
+            5 => "ras=ivec4(bump);\n",
+            6 => "ras=ivec4(bump|bump>>5);\n",
+            _ => "ras=ivec4(0);\n",
+        })
+    }
+    let ks = ord >> 10
+    let names = ["a", "b", "c", "d"]
+    for n in 0..4u32 {
+        let x = gl_color_arg(cc >> (12 - n * 4) & 15, ks & 31)
+        let y = gl_alpha_arg(ac >> (13 - n * 3) & 7, ks >> 5 & 31)
+        b.push_str("${names[n.to_u64()]}=ivec4($x,$y)${if n < 3 { "&255" } else { "" }};")
+    }
+    let limits = ["-1024,1023", "0,255"]
+    let mode = cc >> 20 & 3
+    let eq = (cc >> 18 & 1) != 0
+    let color = if (cc >> 16 & 3) != 3 { gl_combine(cc, "a.rgb", "b.rgb", "c.rgb", "d.rgb", false) } else if mode == 3 {
+        "d.rgb+c.rgb*ivec3(${if eq { "equal" } else { "greaterThan" }}(a.rgb,b.rgb))"
+    } else { "d.rgb+(${gl_wide(mode, eq)}?c.rgb:ivec3(0))" }
+    let am = ac >> 20 & 3
+    let aq = (ac >> 18 & 1) != 0
+    let alpha = if (ac >> 16 & 3) != 3 { gl_combine(ac, "a.a", "b.a", "c.a", "d.a", true) } else {
+        "d.a+(${if am == 3 { if aq { "a.a==b.a" } else { "a.a>b.a" } } else { gl_wide(am, aq) }}?c.a:0)"
+    }
+    b.push_str("\nR${cc >> 22 & 3}.rgb=clamp($color,${limits[(cc >> 19 & 1).to_u64()]});\n")
+    b.push_str("R${ac >> 22 & 3}.a=clamp($alpha,${limits[(ac >> 19 & 1).to_u64()]});\n")
+}
+
+/// Moves the coordinate by what indirect stage `ind & 3` sampled, as `indirect` does.
+@overflow(wrap)
+fn gl_indirect(mut b: std.bytes.Bytes, ind: u32, coord: u32) {
+    let j = ind & 3
+    let fmt = ind >> 2 & 3
+    let drop: u32 = if fmt == 0 { 0 } else { fmt + 2 }
+    let bump = match ind >> 7 & 3 {
+        0 => "0",
+        1 => "i$j.r",
+        2 => "i$j.g",
+        _ => "i$j.b",
+    }
+    b.push_str(if fmt == 0 { "bump=$bump&0xF8;\n" } else { "bump=$bump<<${8 - drop}&255;\n" })
+    let mi = ind >> 9 & 3
+    let how = ind >> 11 & 3
+    // Undefined: the previous stage's coordinate stays.
+    if mi != 0 && how == 3 { return }
+    b.push_str("dt=ivec2(0);")
+    if mi != 0 {
+        let bias = if fmt == 0 { "-128" } else { "1" }
+        let m = "M[${(mi - 1) * 2}]"
+        let n = "M[${(mi - 1) * 2 + 1}]"
+        b.push_str("n=(i$j.rgb>>$drop)+ivec3(${if (ind >> 4 & 1) != 0 { bias } else { "0" }},${if (ind >> 5 & 1) != 0 { bias } else { "0" }},${if (ind >> 6 & 1) != 0 { bias } else { "0" }});\n")
+        b.push_str(match how {
+            0 => "dt=ivec2($m.x*n.x+$m.y*n.y+$m.z*n.z,$n.x*n.x+$n.y*n.y+$n.z*n.z)>>3;",
+            1 => "dt=u$coord*n.x/256;",
+            _ => "dt=u$coord*n.y/256;",
+        })
+        b.push_str("dt=$m.w>=0?dt>>$m.w:dt<<-$m.w;\n")
+    }
+    let axis = ["x", "y"]
+    for q in 0..2u32 {
+        let w = ind >> (13 + q * 3) & 7
+        let l = axis[q.to_u64()]
+        if w == 0 { b.push_str("dt.$l+=u$coord.$l;") } else if w < 6 { b.push_str("dt.$l+=u$coord.$l&${(0x8000u32 >> (w - 1)) - 1};") }
+    }
+    if (ind >> 20 & 1) != 0 { b.push_str("dt+=tc;") }
+    b.push_str("tc=dt<<8>>8;\n")
+}
+
+fn gl_fog(mut b: std.bytes.Bytes, f: u32) {
+    if (f >> 3 & 1) == 0 {
+        b.push_str("int q=N.x-(z>>N.y);float e=q!=0?F.x*16777215.0/float(q):F.x*1e30;\n")
+    } else {
+        b.push_str("float e=F.x*(float(z)/16777215.0);\n")
+    }
+    if (f >> 4) != 0 {
+        b.push_str("float w=(X-float(N.z))/F.z,i=clamp(9.0-abs(w)*9.0,0.0,9.0);int j=int(i);float r=float(j+1)-i;\n")
+        b.push_str("float y=Q[j>>2][j&3]*r+(j<9?Q[(j+1)>>2][(j+1)&3]:0.0)*(1.0-r);e*=sqrt(w*w+y*y)/y;\n")
+    }
+    b.push_str("e=clamp(e-F.y,0.0,1.0);")
+    b.push_str(match f & 7 {
+        4 => "e=1.0-exp2(-8.0*e);",
+        5 => "e=1.0-exp2(-8.0*e*e);",
+        6 => "e=exp2(-8.0*(1.0-e));",
+        7 => "e=exp2(-8.0*(1.0-e)*(1.0-e));",
+        _ => "",
+    })
+    b.push_str("\nint g=int(e*256.0);v.rgb=(v.rgb*(256-g)+G.rgb*g)>>8;\n")
+}
+
+/// A blend factor before it is stretched to 0..256; `own` is what factors 2 and 3 take.
+fn gl_factor(n: u32, own: str, six: bool) -> str {
+    match n {
+        0 => "ivec4(0)",
+        1 => "ivec4(255)",
+        2 => own.clone(),
+        3 => "255-$own",
+        4 => "ivec4(v.a)",
+        5 => "ivec4(255-v.a)",
+        6 => if six { "ivec4(D.a)" } else { "ivec4(255)" },
+        _ => if six { "ivec4(255-D.a)" } else { "ivec4(0)" },
+    }
+}
+
+/// Turns the pixel `v` into outputs, blending it here if the GPU lets programs read the framebuffer.
+@overflow(wrap)
+fn gl_output(mut b: std.bytes.Bytes, w: u32) {
+    let six = (w & GLB_SIX) != 0
+    let op = w >> 15 & 15
+    if (w & GLB_FETCH) != 0 {
+        b.push_str("ivec4 D=ivec4(o*255.0+0.5);")
+        if !six { b.push_str("D.a=255;") }
+        if (w & GLB_ON) != 0 {
+            if (w & GLB_SUB) != 0 {
+                b.push_str("v=max(D-v,0);\n")
+            } else {
+                b.push_str("ivec4 S=${gl_factor(w & 7, "D", six)},E=${gl_factor(w >> 3 & 7, "v", six)};v=min((v*(S+(S>>7))+D*(E+(E>>7)))>>8,255);\n")
+            }
+        }
+        if (w & GLB_LOGIC) != 0 {
+            b.push_str(match op {
+                0 => "v=ivec4(0);",
+                1 => "v&=D;",
+                2 => "v&=~D;",
+                4 => "v=~v&D;",
+                5 => "v=D;",
+                6 => "v^=D;",
+                7 => "v|=D;",
+                8 => "v=~(v|D)&255;",
+                9 => "v=~(v^D)&255;",
+                10 => "v=~D&255;",
+                11 => "v|=~D&255;",
+                12 => "v=~v&255;",
+                13 => "v=~v&255|D;",
+                14 => "v=~(v&D)&255;",
+                15 => "v=ivec4(255);",
+                _ => "",
+            })
+        }
+    } else if (w & GLB_LOGIC) != 0 {
+        if op == 0 { b.push_str("v=ivec4(0);") } else if op == 15 || op == 10 { b.push_str("v=ivec4(255);") } else if gl_inverts(op) { b.push_str("v=255-v;") }
+    }
+    // OpenGL blends the source colour with this alpha, so a constant one has to wait for the factors.
+    if (w & GLB_DUAL) != 0 { b.push_str("ivec4 S=${if (w & GLB_RAW) != 0 { "ivec4(255)" } else { gl_factor(w & 7, "v", six) }},E=${if six && (w >> 3 & 7) >= 6 { "ivec4(0)" } else { gl_factor(w >> 3 & 7, "v", six) }};") }
+    if (w & GLB_CONST) != 0 { b.push_str("v.a=L.w;") }
+    if (w & GLB_DITHER) != 0 {
+        b.push_str("ivec2 J=ivec2(gl_FragCoord.xy)&1;v.rgb=(v.rgb-(v.rgb>>6)+(J.y==0?J.x*2:3-J.x*2))&0xFC;")
+    } else if six && (w & GLB_DUAL) == 0 {
+        b.push_str("v&=0xFC;")
+    }
+    if six && (w & GLB_DUAL) == 0 { b.push_str("v|=v>>6;") }
+    if (w & GLB_DUAL) == 0 {
+        b.push_str("\no=vec4(v)/255.0;")
+        return
+    }
+    if (w & GLB_KEEP) != 0 { b.push_str("if(!pass){v=ivec4(0);E=ivec4(255);}") }
+    // The console rounds down and OpenGL to the nearest, so a little less than half goes off somewhere.
+    b.push_str("\nvec4 A=vec4(v*(S+(S>>7)))/256.0,B=vec4(E+(E>>7))/256.0;")
+    if (w & GLB_CONST) != 0 { b.push_str("A.a=float(L.w);") }
+    if (w & GLB_RAW) == 0 {
+        b.push_str("vec4 H=vec4(notEqual(E+(E>>7),ivec4(256)))*0.49;B-=max(H-A,0.0)*step(0.01,B)/255.0;A=max(A-0.49,0.0);")
+        if (w & GLB_CONST) != 0 { b.push_str("A.a=float(L.w);") }
+    }
+    b.push_str("\no=A/255.0;o1=B;")
+}
+
+@overflow(wrap)
+fn gl_fragment(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
+    let b = gl_text()
+    let gen = gl_get(k, GLK_GEN)
+    let ntex = gen & 15
+    let ncol = gen >> 4 & 15
+    let flags = gl_get(k, GLK_FLAGS)
+    let w = gl_get(k, GLK_BLEND)
+    let mark = (flags & GLF_MARK) != 0
+    gl_head(mut b, k, w)
+    b.push_str("layout(std140) uniform U{ivec4 I[4];ivec4 K[4];ivec4 L;ivec4 N;ivec4 G;vec4 F;vec4 Q[3];ivec4 M[6];ivec4 T[8];};\nin float vz;uniform vec4 at;\n")
+    for i in 0..ncol { b.push_str("in vec4 C$i;") }
+    for i in 0..ntex { b.push_str("in vec3 V$i;") }
+    b.push_str(if (w & GLB_DUAL) != 0 { "\nlayout(location=0,index=0) out vec4 o;layout(location=0,index=1) out vec4 o1;\n" } else if (w & GLB_FETCH) != 0 { "\nlayout(location=0) inout vec4 o;\n" } else { "\nlayout(location=0) out vec4 o;\n" })
+    let lods = false
+    for u in 0..8u32 {
+        let v = gl_get(k, GLK_UNIT + u.to_u64())
+        if v == 0 || ntex == 0 { continue }
+        gl_sampler(mut b, u, v)
+        if (v >> 10 & 3) == 0 { lods = true }
+    }
+    if ntex != 0 {
+        // Lands just past the truncated value the slopes give, however the GPU rounds on the way.
+        b.push_str("ivec2 uv(vec3 v){vec2 p=v.xy/v.z*128.0;p+=sign(p)*(abs(p)*3e-7+0.01);return ivec2(clamp(p,-2147483520.0,2147483520.0))<<8>>8;}\n")
+    }
+    if lods {
+        // Change to the right and downwards from the first pixel of the block of four.
+        b.push_str("vec4 dd(vec3 v){vec3 x=dFdx(v),y=dFdy(v);vec2 p=vec2(ivec2(gl_FragCoord.xy)&1);v-=x*p.x+y*p.y;x+=v;y+=v;vec2 a=v.xy/v.z;return abs(vec4(a-x.xy/x.z,a-y.xy/y.z));}\n")
+    }
+    b.push_str("void main(){\nivec4 R0=I[0],R1=I[1],R2=I[2],R3=I[3],a,b,c,d,tex=ivec4(0),ras,raw=ivec4(0);ivec3 n;ivec2 tc=ivec2(0),dt;int bump=0;\n")
+    for i in 0..ncol { b.push_str("ivec4 O$i=ivec4(clamp(C$i+0.004,0.0,255.0));") }
+    if ntex == 0 { b.push_str("ivec2 u0=ivec2(0);") }
+    for i in 0..ntex {
+        b.push_str("ivec2 u$i=uv(V$i);")
+        b.push_str(if lods { "vec4 d$i=dd(V$i);\n" } else { "vec4 d$i=vec4(0);\n" })
+    }
+    for i in 0..gen >> 8 & 15 {
+        let s = gl_get(k, GLK_INDS + i.to_u64())
+        // Named by the channels the matrices take them from.
+        if ntex == 0 { b.push_str("ivec3 i$i=ivec3(0);") } else { b.push_str("ivec3 i$i=x${s & 15}(u${s >> 4 & 15}>>ivec2(${s >> 12 & 15},${s >> 16 & 15}),d${s >> 4 & 15}).abg;\n") }
+    }
+    for i in (gen >> 8 & 15)..4 { b.push_str("ivec3 i$i=ivec3(0);") }
+    let last = gen >> 12 & 15
+    for i in 0..last + 1 { gl_stage(mut b, k, i) }
+    let end = GLK_STAGE + last.to_u64() * 4
+    b.push_str("ivec4 v=ivec4(R${gl_get(k, end) >> 22 & 3}.rgb,R${gl_get(k, end + 1) >> 22 & 3}.a)&255;bool pass=true;\n")
+    let at = gl_get(k, GLK_ALPHA)
+    if at != 0 {
+        let j = match at >> 6 & 3 {
+            0 => "&&",
+            1 => "||",
+            2 => "!=",
+            _ => "==",
+        }
+        b.push_str("pass=(${gl_compare_text(at & 7, "v.a", "L.x")})$j(${gl_compare_text(at >> 3 & 7, "v.a", "L.y")});\n")
+        b.push_str(if (w & GLB_KEEP) == 0 || mark { "if(!pass)discard;\n" } else if (w & GLB_FETCH) != 0 { "if(!pass)return;\n" } else { "" })
+    }
+    let zt = gl_get(k, GLK_ZTEX)
+    let fog = gl_get(k, GLK_FOG)
+    if zt != 0 || fog != 0 || (flags & GLF_DEPTH) != 0 { b.push_str("int z=int(clamp(vz,0.0,16777215.0));\n") }
+    if zt != 0 {
+        b.push_str(match zt & 3 {
+            0 => "int zt=L.z+raw.a",
+            1 => "int zt=L.z+(raw.a<<8|raw.r)",
+            _ => "int zt=L.z+(raw.r<<16|raw.g<<8|raw.b)",
+        })
+        b.push_str(if (zt >> 2 & 3) == 1 { "+z;" } else { ";" })
+    }
+    // A pixel tested before its depth is replaced keeps the first for the framebuffer.
+    if (flags & GLF_DEPTH) != 0 && (flags & GLF_EARLY) != 0 { b.push_str("gl_FragDepth=float(z)/16777216.0;") }
+    if zt != 0 { b.push_str("z=zt&0xFFFFFF;") }
+    if (flags & GLF_DEPTH) != 0 && (flags & GLF_EARLY) == 0 { b.push_str("gl_FragDepth=float(z)/16777216.0;") }
+    if mark {
+        b.push_str("o=vec4(1.0);}\n")
+        return b
+    }
+    if fog != 0 {
+        if (fog >> 4) != 0 { b.push_str(if (flags & GLF_SCALED) != 0 { "float X=gl_FragCoord.x*at.z-0.5;" } else { "float X=floor(gl_FragCoord.x);" }) }
+        gl_fog(mut b, fog)
+    }
+    gl_output(mut b, w)
+    b.push_str("}\n")
+    b
+}

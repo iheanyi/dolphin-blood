@@ -11,6 +11,20 @@ pub extern service Pool {
     fn pause() = "host_sync_pause";
     fn start(run: u64, queue: u64, mem: u64, count: u32) -> i32 = "host_pool_start";
     fn cpus() -> u32 = "host_cpus";
+    // The hardware renderer, see gl.c.
+    fn gl_open(how: u32, scale: u32, dir: [u8]) -> u32 = "gl_open";
+    fn gl_scale() -> u32 = "gl_scale";
+    fn gl_program(vertex: [u8], fragment: [u8]) -> u32 = "gl_program";
+    fn gl_image(n: u32, w: u32, h: u32, levels: u32, pixels: u64) = "gl_image";
+    fn gl_draw(record: u64, vertices: u64, n: u32, uniform_bytes: u32) = "gl_draw";
+    fn gl_fetch(color: u64, depth: u64, six: u32, x: i32, y: i32, w: i32, h: i32) = "gl_fetch";
+    fn gl_store(color: u64, depth: u64, six: u32) = "gl_store";
+    fn gl_reformat(six: u32) = "gl_reformat";
+    fn gl_clear(x: i32, y: i32, w: i32, h: i32, color: u32, z: u32, what: u32) = "gl_clear";
+    fn gl_counted(group: u32) -> u64 = "gl_counted";
+    fn gl_box_start() = "gl_box_start";
+    fn gl_box(to: u64) = "gl_box";
+    fn gl_compare(color: u64, depth: u64, six: u32, x: i32, y: i32, w: i32, h: i32, note: u32) = "gl_compare";
 }
 pub extern service PoolSym { @c_symbol("gekko_work") fn work() -> std.ffi.CFn<fn(u64, u64, u32, u32)>; }
 
@@ -116,9 +130,16 @@ pub fn gpu_kick(c: Cpu) needs { std.Unsafe, Pool } {
     if q != 0 && ld64(q + Q_NEXT) - ld64(q + Q_TAIL) >= 32 { Pool.post(q + Q_TAIL, ld64(q + Q_NEXT)) }
 }
 
-/// Waits for all drawing to finish and collects the workers' pixel counts and bounding boxes.
-@overflow(wrap)
+/// Finishes all drawing and brings the framebuffer, pixel counts and bounding box in the state block up to date.
 pub fn gpu_finish(c: Cpu) needs { std.Unsafe, Pool } {
+    gpu_wait(c)
+    if gl_on(c) { gl_finish(c) }
+}
+/// Waits for all drawing to finish, or to be handed to the GPU, and collects the workers' pixel counts and
+/// bounding boxes.
+@overflow(wrap)
+pub fn gpu_wait(c: Cpu) needs { std.Unsafe, Pool } {
+    if gl_on(c) { gl_flush(c) }
     let q = get64(c, G_QUEUE)
     if q == 0 || ld64(q + Q_DONE) == ld64(q + Q_NEXT) { return }
     catch_up(q, ld64(q + Q_NEXT))

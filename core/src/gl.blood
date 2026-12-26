@@ -1,0 +1,717 @@
+/// The hardware renderer. Triangles still come from `vertex.blood`, clipped and divided; here they are put
+/// into batches, each with a record of everything that decides how it is drawn: a program, blending, depth,
+/// textures and a block of numbers for the program. `glsl.blood` writes the programs and `gl.c` talks to
+/// OpenGL. The rules are those of `raster.blood`, which stays the reference.
+namespace gekko
+
+pub const GL_AT: u64 = O_HW + 0x1D000 // host address of the block below, or 0 to draw with `raster.blood`
+const GL_SIZE: u64 = 0x20_0000
+
+const GL_OWNER: u64 = 0 // who has the framebuffer: 0 the arrays in the state block, 1 the GPU, 2 both
+const GL_CAPS: u64 = 4 // as in gl.c
+const GL_COUNT: u64 = 8 // vertices waiting
+const GL_STRIDE: u64 = 12 // bytes of each
+const GL_SCALE: u64 = 16
+const GL_CHECK: u64 = 20 // draw everything with `raster.blood` too, and compare at every copy
+const GL_SIX: u64 = 24 // the GPU's framebuffer holds 6 bits for each of four channels
+const GL_FAST: u64 = 28 // filter textures with the GPU's own hardware
+const GL_COUNTING: u64 = 32 // the game uses the pixel counters
+const GL_BOXING: u64 = 36 // copies to the screen until the bounding box is no longer kept
+const GL_BOXED: u64 = 40 // something was drawn since the box was last read back
+const GL_PROGS: u64 = 44 // programs made
+const GL_ORDERS: u64 = 48 // batches that used what the pixel before left behind, which a GPU cannot know
+const GL_FOUND: u64 = 0x40 // i32 x 4: bounding box read back
+const GL_REC: u64 = 0x400 // the batch being filled
+const GL_NEXT: u64 = 0xC00 // the same for the current registers
+const GL_KEY: u64 = 0x1400 // u32 x GLK_WORDS: what the program depends on
+const GL_TABLE: u64 = 0x2_0000 // hash of a key u64, program u32
+const GL_SLOTS: u64 = 4096
+const GL_VERTS: u64 = 0x4_0000
+const GL_ROOM: u32 = 0x18_0000
+
+const GLC_ES: u32 = 1
+const GLC_FETCH: u32 = 2
+const GLC_DUAL: u32 = 4
+const GLC_LOGIC: u32 = 8
+const GLC_CLAMP: u32 = 16
+
+// Words of a record.
+const GLR_PROG: u64 = 0
+const GLR_LAYOUT: u64 = 1 // colours, coordinates << 4
+const GLR_BLEND: u64 = 2 // on, equation, source and destination factor, the same two for alpha
+const GLR_EQ: u64 = 3
+const GLR_SRC: u64 = 4
+const GLR_DST: u64 = 5
+const GLR_SRCA: u64 = 6
+const GLR_DSTA: u64 = 7
+const GLR_MASK: u64 = 8 // 1 colour, 2 alpha
+const GLR_DEPTH: u64 = 9 // 1 test, function << 4, write << 8
+const GLR_LOGIC: u64 = 10 // operation + 1
+const GLR_RECTS: u64 = 11 // scissor rectangles, then their six numbers each
+const GLR_RECT: u64 = 12
+const GLR_TEX: u64 = 68 // image + 1 and sampler of each unit
+const GLR_BOX: u64 = 84 // program that marks pixels for the bounding box
+const GLR_GROUP: u64 = 85 // which pixel counter
+const GLR_EQA: u64 = 86
+const GLR_SIX: u64 = 87
+const GLR_UNI: u64 = 96 // the uniform block, four words an entry
+const GLU_REG: u64 = 0
+const GLU_KONST: u64 = 4
+const GLU_MISC: u64 = 8 // alpha references, depth texture bias, constant alpha
+const GLU_FOGI: u64 = 9 // b, shift, middle column
+const GLU_FOGC: u64 = 10
+const GLU_FOGF: u64 = 11 // a, c, viewport width
+const GLU_FOGK: u64 = 12
+const GLU_IND: u64 = 15 // two for each indirect matrix
+const GLU_TEX: u64 = 21 // width and height less one, bias, limits and last level
+const GLU_WORDS: u64 = 116
+const GLR_BYTES: u64 = (96 + 116) * 4
+
+const GLK_WORDS: u64 = 96
+const GLK_GEN: u64 = 0 // coordinates, colours << 4, indirect stages << 8, last stage << 12
+const GLK_FLAGS: u64 = 1
+const GLK_STAGE: u64 = 4 // colour word, alpha word, order | constants << 10, indirect word
+const GLK_SWAP: u64 = 68
+const GLK_INDS: u64 = 72 // unit, coordinate << 4, raw coordinate << 8, shifts << 12 and 16
+const GLK_ALPHA: u64 = 76 // functions and logic + 1 << 8, or 0
+const GLK_FOG: u64 = 77 // type, projection << 3, range << 4
+const GLK_ZTEX: u64 = 78
+const GLK_BLEND: u64 = 79
+const GLK_UNIT: u64 = 80 // wrap s, t << 2, linear when near << 4, far << 5, mipmaps << 6, diagonal << 8, fast << 9, flat << 10
+const GLF_ES: u32 = 1
+const GLF_SCALED: u32 = 2
+const GLF_DEPTH: u32 = 4 // the program works the depth out
+const GLF_EARLY: u32 = 8 // depth was tested and written before alpha
+const GLF_MARK: u32 = 16 // only marks pixels
+// How colours leave the program: factors, then
+const GLB_ON: u32 = 1 << 6
+const GLB_SUB: u32 = 1 << 7
+const GLB_SIX: u32 = 1 << 8
+const GLB_DITHER: u32 = 1 << 9
+const GLB_CONST: u32 = 1 << 10 // constant alpha
+const GLB_FETCH: u32 = 1 << 11
+const GLB_DUAL: u32 = 1 << 12
+const GLB_KEEP: u32 = 1 << 13 // a pixel failing the alpha test still writes its depth
+const GLB_LOGIC: u32 = 1 << 14 // operation << 15
+const GLB_RAW: u32 = 1 << 19 // the source factor is OpenGL's
+
+@inline(always) pub fn gl_on(c: Cpu) -> bool needs { std.Unsafe } { get64(c, GL_AT) != 0 }
+/// Whether only the GPU draws.
+@inline(always) fn gl_alone(c: Cpu) -> bool needs { std.Unsafe } {
+    let g = get64(c, GL_AT)
+    g != 0 && ld32(g + GL_CHECK) == 0
+}
+@inline(always) @overflow(wrap) fn gl_put(n: u64, k: u64, v: u32) needs { std.Unsafe } { st32(n + k * 4, v) }
+@inline(always) @overflow(wrap) fn gl_get(n: u64, k: u64) -> u32 needs { std.Unsafe } { ld32(n + k * 4) }
+
+/// Starts the hardware renderer at `scale` times the console's resolution. `how` is 0 to make a hidden
+/// context and 1 to use the calling thread's; `mode` adds 1 to compare with `raster.blood` and 2 to filter
+/// textures in hardware. Compiled programs are kept in `dir`, if it isn't empty.
+pub fn gl_start(c: Cpu, how: u32, scale: u32, mode: u32, dir: [u8]) -> bool needs { std.Unsafe, Host, Pool } {
+    let caps = Pool.gl_open(how, scale, dir)
+    if caps == 0 { return false }
+    let g = Host.zeroed(GL_SIZE)
+    if g == 0 { return false }
+    st32(g + GL_CAPS, caps)
+    st32(g + GL_SCALE, Pool.gl_scale())
+    st32(g + GL_CHECK, mode & 1)
+    st32(g + GL_FAST, mode >> 1 & 1)
+    put64(c, GL_AT, g)
+    gx_dirty(c)
+    true
+}
+
+// ---- Records --------------------------------------------------------------------------------------
+
+/// Starts another batch if the registers no longer ask for what the current one does.
+@overflow(wrap)
+fn gl_begin(c: Cpu) needs { std.Unsafe, Pool } {
+    let g = get64(c, GL_AT)
+    let n = g + GL_NEXT
+    let k = g + GL_KEY
+    for i in 0..GLR_BYTES / 8 { st64(n + i * 8, 0) }
+    for i in 0..GLK_WORDS / 2 { st64(k + i * 8, 0) }
+    gl_key(c, k)
+    gl_fixed(c, g, k, n)
+    gl_numbers(c, k, n + GLR_UNI * 4)
+    gl_put(n, GLR_PROG, gl_program(g, k))
+    if ld32(g + GL_BOXING) != 0 {
+        gl_put(k, GLK_FLAGS, gl_get(k, GLK_FLAGS) & ~GLF_EARLY | GLF_MARK)
+        gl_put(k, GLK_BLEND, 0)
+        gl_put(n, GLR_BOX, gl_program(g, k))
+    }
+    if get(c, R_ORDER) != 0 { st32(g + GL_ORDERS, ld32(g + GL_ORDERS) + 1) }
+    let same = true
+    for i in 0..GLR_BYTES / 8 {
+        if ld64(n + i * 8) != ld64(g + GL_REC + i * 8) {
+            same = false
+            break
+        }
+    }
+    if same { return }
+    gl_flush(c)
+    blit(g + GL_REC, n, GLR_BYTES.to_u32())
+    let l = gl_get(n, GLR_LAYOUT)
+    st32(g + GL_STRIDE, 12 + (l & 15) * 16 + (l >> 4) * 12)
+}
+
+/// Number of the program for key `k`, made if there is none yet.
+@overflow(wrap)
+fn gl_program(g: u64, k: u64) -> u32 needs { std.Unsafe, Pool } {
+    let h: u64 = 1
+    for i in 0..GLK_WORDS / 2 { h = stir(h, ld64(k + i * 8)) }
+    if h == 0 { h = 1 }
+    let at = h
+    while true {
+        let e = g + GL_TABLE + at % GL_SLOTS * 16
+        if ld64(e) == h { return ld32(e + 8) }
+        if ld64(e) == 0 {
+            // A full table would make every search endless.
+            if ld32(g + GL_PROGS) + 1 < GL_SLOTS.to_u32() {
+                st32(g + GL_PROGS, ld32(g + GL_PROGS) + 1)
+                st64(e, h)
+            }
+            let p = Pool.gl_program(gl_vertex(k), gl_fragment(k))
+            st32(e + 8, p)
+            return p
+        }
+        at += 1
+    }
+    0
+}
+
+/// Fills in the key with everything the program depends on and nothing else.
+@overflow(wrap)
+fn gl_key(c: Cpu, k: u64) needs { std.Unsafe } {
+    let g = get64(c, GL_AT)
+    let gen = bp(c, 0)
+    let ntex = std.num.min(gen & 15, 8)
+    let ncol = std.num.min(gen >> 4 & 7, 2)
+    let nind = std.num.min(gen >> 16 & 7, 4)
+    let last = gen >> 10 & 15
+    let caps = ld32(g + GL_CAPS)
+    gl_put(k, GLK_GEN, ntex | ncol << 4 | nind << 8 | last << 12)
+    let swaps: u32 = 0
+    let units: u32 = 0
+    for i in 0..last + 1 {
+        let cc = bp(c, 0xC0 + i * 2)
+        let ac = bp(c, 0xC1 + i * 2)
+        let ord = bp(c, 0x28 + i / 2) >> ((i & 1) * 12) & 0x3FF
+        let ks = bp(c, 0xF6 + i / 2) >> (4 + (i & 1) * 10) & 0x3FF
+        if (ord >> 6 & 1) == 0 {
+            ord = ord & ~7u32
+            ac = ac & ~12u32
+        } else {
+            units |= 1 << (ord & 7)
+            swaps |= 1 << (ac >> 2 & 3)
+        }
+        if (ord >> 7 & 7) >= 2 { ac = ac & ~3u32 } else { swaps |= 1 << (ac & 3) }
+        let color = false
+        let alpha = false
+        for a in 0..4u32 {
+            if (cc >> (a * 4) & 15) == 14 { color = true }
+            if (ac >> (4 + a * 3) & 7) == 6 { alpha = true }
+        }
+        if !color { ks = ks & 0x3E0 }
+        if !alpha { ks = ks & 31 }
+        let o = GLK_STAGE + i.to_u64() * 4
+        gl_put(k, o, cc)
+        gl_put(k, o + 1, ac)
+        gl_put(k, o + 2, ord | ks << 10)
+        gl_put(k, o + 3, bp(c, 0x10 + i))
+    }
+    for i in 0..4u32 {
+        if (swaps >> i & 1) != 0 { gl_put(k, GLK_SWAP + i.to_u64(), (bp(c, 0xF6 + i * 2) & 15) | (bp(c, 0xF7 + i * 2) & 15) << 4) }
+    }
+    for i in 0..nind {
+        let o = R_IND + i.to_u64() * 32
+        units |= 1 << get(c, o)
+        gl_put(k, GLK_INDS + i.to_u64(), get(c, o) | get(c, o + 8) << 4 | get(c, o + 4) << 8 | get(c, o + 12) << 12 | get(c, o + 16) << 16)
+    }
+    let at = bp(c, 0xF3) >> 16
+    if at != 0x3F { gl_put(k, GLK_ALPHA, at & 0xFF | 0x100) }
+    let fog = bp(c, 0xF1)
+    if (fog >> 21 & 7) != 0 { gl_put(k, GLK_FOG, fog >> 21 & 7 | (fog >> 20 & 1) << 3 | (bp(c, 0xE8) >> 10 & 1) << 4) }
+    let zt = bp(c, 0xF5)
+    let zm = bp(c, 0x40)
+    let early = (zm & 1) != 0 && (bp(c, 0x43) >> 6 & 1) != 0
+    if (zt >> 2 & 3) != 0 { gl_put(k, GLK_ZTEX, zt & 15) }
+    let f: u32 = if ld32(g + GL_SCALE) > 1 { GLF_SCALED } else { 0 }
+    f |= caps & GLC_ES
+    if early { f |= GLF_EARLY }
+    if (zm & 1) != 0 && ((zt >> 2 & 3) != 0 && !early || (caps & GLC_CLAMP) == 0) { f |= GLF_DEPTH }
+    gl_put(k, GLK_FLAGS, f)
+    for i in 0..8u32 {
+        if (units >> i & 1) == 0 { continue }
+        let u = tex_unit(c, i)
+        let m = ld32(u + T_MODE)
+        let w = ld32(u + T_W)
+        let h = ld32(u + T_H)
+        let odd_w = (w & (w + 1)) != 0
+        let odd_h = (h & (h + 1)) != 0
+        let mip = m >> 5 & 3
+        let v = m & 15 | (m >> 4 & 1) << 4 | (m >> 7 & 1) << 5 | mip << 6 | (m >> 8 & 1) << 8 | ld32(u + T_FLAT) << 10 | 0x1000
+        // Hardware can only do sizes and wraps that it agrees with the console about.
+        let odd = odd_w && ((m & 3) == 1 || (m & 3) == 2) || odd_h && ((m >> 2 & 3) == 1 || (m >> 2 & 3) == 2) || (odd_w || odd_h) && mip != 0
+        if ld32(g + GL_FAST) != 0 && !odd { v |= 0x200 }
+        gl_put(k, GLK_UNIT + i.to_u64(), v)
+    }
+}
+
+/// The parts of the pipeline that aren't programmable. Also finishes the key, since blending is shared
+/// between the program and OpenGL.
+@overflow(wrap)
+fn gl_fixed(c: Cpu, g: u64, k: u64, n: u64) needs { std.Unsafe } {
+    let gen = gl_get(k, GLK_GEN)
+    let caps = ld32(g + GL_CAPS)
+    gl_put(n, GLR_LAYOUT, (gen >> 4 & 15) | (gen & 15) << 4)
+    let zm = bp(c, 0x40)
+    if (zm & 1) != 0 { gl_put(n, GLR_DEPTH, 1 | (zm >> 1 & 7) << 4 | (zm >> 4 & 1) << 8) }
+    let count = get(c, R_SCN)
+    gl_put(n, GLR_RECTS, count)
+    for i in 0..(count * 6).to_u64() { gl_put(n, GLR_RECT + i, get(c, R_SC + i * 4)) }
+    if ld32(g + GL_COUNTING) != 0 && ld32(g + GL_CHECK) == 0 { gl_put(n, GLR_GROUP, if (gl_get(k, GLK_FLAGS) & GLF_EARLY) != 0 { 1 } else { 2 }) }
+    for i in 0..8u32 {
+        let v = gl_get(k, GLK_UNIT + i.to_u64())
+        if v == 0 { continue }
+        let o = GLR_TEX + (i * 2).to_u64()
+        gl_put(n, o, ld32(tex_unit(c, i) + T_IMAGE) + 1)
+        // Without mipmaps a unit may still filter differently near and far.
+        let mips: u32 = match v >> 6 & 3 {
+            0 => 0,
+            2 => 2,
+            _ => 1,
+        }
+        gl_put(n, o + 1, if (v & 0x200) != 0 { v & 63 | mips << 6 | 255 << 16 } else { 1 << 31 })
+    }
+
+    let bm = bp(c, 0x41)
+    let six = (bp(c, 0x43) & 7) == 1
+    let fixed = (bp(c, 0x42) >> 8 & 1) != 0
+    let on = (bm & 1) != 0
+    let sub = on && (bm >> 11 & 1) != 0
+    let logic = !on && (bm >> 1 & 1) != 0
+    let op = bm >> 12 & 15
+    let sf = bm >> 8 & 7
+    let df = bm >> 5 & 7
+    let b: u32 = 0
+    if six {
+        b |= GLB_SIX
+        gl_put(n, GLR_SIX, 1)
+        if (bm >> 2 & 1) != 0 && (bm >> 3 & 1) != 0 { b |= GLB_DITHER }
+        if fixed { b |= GLB_CONST }
+    }
+    gl_put(n, GLR_MASK, bm >> 3 & 1 | (if six && (bm >> 4 & 1) != 0 { 2 } else { 0 }))
+    // An alpha test after the depth test leaves the depth written and the colour alone.
+    let keep = (gl_get(k, GLK_FLAGS) & GLF_EARLY) != 0 && gl_get(k, GLK_ALPHA) != 0 && (zm >> 4 & 1) != 0
+    if (caps & GLC_FETCH) != 0 {
+        b |= GLB_FETCH
+        if on { b |= GLB_ON | sf | df << 3 | (if sub { GLB_SUB } else { 0 }) }
+        if logic && op != 3 { b |= GLB_LOGIC | op << 15 }
+        if keep { b |= GLB_KEEP }
+    } else if logic && op != 3 {
+        if (caps & GLC_LOGIC) != 0 { gl_put(n, GLR_LOGIC, op + 1) } else {
+            b |= GLB_LOGIC | op << 15
+            gl_logic(n, op)
+        }
+    } else if sub {
+        b |= GLB_SUB
+        if keep { b |= GLB_KEEP }
+        gl_blend(n, 0x800B, 1, 1)
+    } else if on {
+        let theirs = sf == 2 || sf == 3 || six && sf >= 6
+        let behind = six && df >= 6
+        if (caps & GLC_DUAL) != 0 {
+            b |= GLB_ON | GLB_DUAL | sf | df << 3
+            if theirs { b |= GLB_RAW }
+            if keep && !behind { b |= GLB_KEEP }
+            gl_blend(n, 0x8006, if theirs { gl_source(sf) } else { 1 }, if behind { 0x304 + df - 6 } else { 0x88F9 })
+            if !behind { gl_put(n, GLR_DSTA, 0x8589) }
+        } else {
+            gl_blend(n, 0x8006, if !six && sf == 6 { 1 } else if !six && sf == 7 { 0 } else { gl_source(sf) }, match df {
+                0 => 0,
+                1 => 1,
+                2 => 0x300,
+                3 => 0x301,
+                4 => 0x302,
+                5 => 0x303,
+                6 => if six { 0x304 } else { 1 },
+                _ => if six { 0x305 } else { 0 },
+            })
+        }
+    } else if keep && (caps & GLC_DUAL) != 0 {
+        // Source plus nothing, unless the program says otherwise.
+        b |= GLB_ON | GLB_DUAL | GLB_KEEP | 1
+        gl_blend(n, 0x8006, 1, 0x88F9)
+        gl_put(n, GLR_DSTA, 0x8589)
+    }
+    // A constant alpha replaces the blended one.
+    let plain = (b & (GLB_ON | GLB_DUAL)) == 0 && on && !sub && (sf == 4 || sf == 5 || df == 4 || df == 5)
+    if fixed && gl_get(n, GLR_BLEND) != 0 && (b & GLB_KEEP) == 0 && !plain {
+        gl_put(n, GLR_EQA, 0x8006)
+        gl_put(n, GLR_SRCA, 1)
+        gl_put(n, GLR_DSTA, 0)
+    }
+    if plain { b = b & ~GLB_CONST }
+    gl_put(k, GLK_BLEND, b)
+}
+@inline(always) fn gl_source(f: u32) -> u32 {
+    match f {
+        0 => 0,
+        1 => 1,
+        2 => 0x306,
+        3 => 0x307,
+        4 => 0x302,
+        5 => 0x303,
+        6 => 0x304,
+        _ => 0x305,
+    }
+}
+fn gl_blend(n: u64, eq: u32, src: u32, dst: u32) needs { std.Unsafe } {
+    gl_put(n, GLR_BLEND, 1)
+    gl_put(n, GLR_EQ, eq)
+    gl_put(n, GLR_EQA, eq)
+    gl_put(n, GLR_SRC, src)
+    gl_put(n, GLR_DST, dst)
+    gl_put(n, GLR_SRCA, src)
+    gl_put(n, GLR_DSTA, dst)
+}
+/// Stands in for logic operations where OpenGL has none, treating 0 to 255 as fractions; exact where either
+/// side is all zeros or ones. For some the program inverts its colour, see `gl_inverts`.
+fn gl_logic(n: u64, op: u32) needs { std.Unsafe } {
+    match op {
+        1 | 4 => gl_blend(n, 0x8006, 0x306, 0),
+        2 | 8 | 10 => gl_blend(n, 0x8006, 0x307, 0),
+        5 => gl_blend(n, 0x8006, 0, 1),
+        6 | 9 => gl_blend(n, 0x8006, 0x307, 0x301),
+        7 | 13 => gl_blend(n, 0x8006, 0x307, 1),
+        // Dolphin's choice.
+        11 | 14 => gl_blend(n, 0x8006, 1, 0x305),
+        _ => (),
+    }
+}
+@inline(always) fn gl_inverts(op: u32) -> bool { op == 4 || op == 8 || op == 9 || op == 12 || op == 13 || op == 14 }
+
+/// The numbers a program works with. Those its key says it ignores stay 0, so they don't end a batch.
+@overflow(wrap)
+fn gl_numbers(c: Cpu, k: u64, u: u64) needs { std.Unsafe } {
+    for i in 0..32u64 { gl_put(u, GLU_REG * 4 + i, get(c, G_TEVC + i * 4)) }
+    let m = GLU_MISC * 4
+    let at = bp(c, 0xF3)
+    if gl_get(k, GLK_ALPHA) != 0 {
+        gl_put(u, m, at & 255)
+        gl_put(u, m + 1, at >> 8 & 255)
+    }
+    if gl_get(k, GLK_ZTEX) != 0 { gl_put(u, m + 2, bp(c, 0xF4)) }
+    if (gl_get(k, GLK_BLEND) & GLB_CONST) != 0 { gl_put(u, m + 3, bp(c, 0x42) & 255) }
+    let fog = gl_get(k, GLK_FOG)
+    if fog != 0 {
+        let p0 = bp(c, 0xEE)
+        let p3 = bp(c, 0xF1)
+        let a = (p0 >> 19 & 1) << 31 | (p0 & 0x7FFFF) << 12
+        let b = (p3 >> 19 & 1) << 31 | (p3 & 0x7FFFF) << 12
+        if (p0 >> 11 & 255) == 255 && (p3 >> 11 & 255) == 255 {
+            // As good as the infinities `fog` uses.
+            a = 0
+            b = if (p0 >> 19 & 1) == 0 && (p3 >> 19 & 1) == 0 { 0xF149_F2CA } else { 0x7149_F2CA }
+        }
+        gl_put(u, GLU_FOGI * 4, bp(c, 0xEF))
+        gl_put(u, GLU_FOGI * 4 + 1, bp(c, 0xF0) & 31)
+        let col = bp(c, 0xF2)
+        for i in 0..3u32 { gl_put(u, GLU_FOGC * 4 + i.to_u64(), col >> (16 - i * 8) & 255) }
+        gl_put(u, GLU_FOGF * 4, a)
+        gl_put(u, GLU_FOGF * 4 + 1, b)
+        if (fog >> 4) != 0 {
+            gl_put(u, GLU_FOGI * 4 + 2, (bp(c, 0xE8) & 0x3FF) - 342)
+            gl_put(u, GLU_FOGF * 4 + 2, xf(c, 0x101A))
+            for i in 0..10u32 { gl_put(u, GLU_FOGK * 4 + i.to_u64(), fog_k(c, i).to_bits()) }
+        }
+    }
+    let used: u32 = 0
+    for i in 0..(gl_get(k, GLK_GEN) >> 12) + 1 { used |= 1 << (gl_get(k, GLK_STAGE + i.to_u64() * 4 + 3) >> 9 & 3) }
+    for i in 0..3u32 {
+        if (used >> (i + 1) & 1) == 0 { continue }
+        let r = 6 + i * 3
+        let o = GLU_IND * 4 + (i * 8).to_u64()
+        for j in 0..3u32 {
+            gl_put(u, o + j.to_u64(), sbits(bp(c, r + j), 0, 11).to_u32())
+            gl_put(u, o + 4 + j.to_u64(), sbits(bp(c, r + j), 11, 11).to_u32())
+        }
+        gl_put(u, o + 3, 17 - ((bp(c, r) >> 22 & 3) | (bp(c, r + 1) >> 22 & 3) << 2 | (bp(c, r + 2) >> 22 & 1) << 4))
+    }
+    for i in 0..8u32 {
+        let v = gl_get(k, GLK_UNIT + i.to_u64())
+        if v == 0 { continue }
+        let t = tex_unit(c, i)
+        let o = GLU_TEX * 4 + (i * 4).to_u64()
+        gl_put(u, o, ld32(t + T_W))
+        gl_put(u, o + 1, ld32(t + T_H))
+        if (v >> 10 & 3) == 0 {
+            let lim = ld32(t + T_LODS)
+            gl_put(u, o + 2, (sbits(ld32(t + T_MODE), 9, 8) >> 1).to_u32())
+            gl_put(u, o + 3, lim & 0xFFFF | gl_last(ld32(t + T_W), ld32(t + T_H), std.num.max(lim & 255, lim >> 8 & 255) / 16 + 1) << 16)
+        }
+    }
+}
+/// The smallest of `n` further levels that OpenGL has room for; the ones after it are single pixels too.
+@overflow(wrap)
+fn gl_last(w: u32, h: u32, n: u32) -> u32 {
+    let l = n
+    while l != 0 && ((w | h) >> (l - 1)) == 0 { l -= 1 }
+    l
+}
+
+// ---- Triangles ------------------------------------------------------------------------------------
+
+/// Hands what is waiting to the GPU.
+@overflow(wrap)
+pub fn gl_flush(c: Cpu) needs { std.Unsafe, Pool } {
+    let g = get64(c, GL_AT)
+    let n = ld32(g + GL_COUNT)
+    if n == 0 { return }
+    st32(g + GL_COUNT, 0)
+    let r = g + GL_REC
+    gl_ready(c, gl_get(r, GLR_SIX))
+    Pool.gl_draw(r, g + GL_VERTS, n, GLU_WORDS.to_u32() * 4)
+    st32(g + GL_OWNER, 1)
+    st32(g + GL_BOXED, 1)
+}
+
+/// Makes sure the GPU has the framebuffer, in the pixel format asked for.
+fn gl_ready(c: Cpu, six: u32) needs { std.Unsafe, Pool } {
+    let g = get64(c, GL_AT)
+    if ld32(g + GL_OWNER) == 0 {
+        Pool.gl_store(c.st + G_EFBC, c.st + G_EFBZ, six)
+        st32(g + GL_OWNER, 2)
+    } else if ld32(g + GL_SIX) != six {
+        Pool.gl_reformat(six)
+    }
+    st32(g + GL_SIX, six)
+}
+
+/// Adds a triangle. The vertices are where the console's grid puts them, and what varies over the triangle
+/// is worked out for there from the same slopes `raster_in` uses.
+@overflow(wrap)
+fn gl_triangle(c: Cpu, a: u64, b: u64, d: u64) needs { std.Unsafe, Pool } {
+    let rects = get(c, R_SCN)
+    if rects == 0 { return }
+    let ox = get(c, R_SC).to_i32()
+    let oy = get(c, R_SC + 4).to_i32()
+    z_slope(c, a, b, d, ox, oy)
+    let g = get64(c, GL_AT)
+    // Before `raster_in` draws into the arrays too, if it does.
+    if ld32(g + GL_OWNER) == 0 { gl_ready(c, gl_get(g + GL_REC, GLR_SIX)) }
+    let v = [a, b, d]
+    let px = [0.0f32; 3]
+    let py = [0.0f32; 3]
+    let times = ld32(g + GL_SCALE)
+    let shift: f32 = 0.005
+    if times == 1 {
+        let xs: [i32; 3] = [0; 3]
+        let ys: [i32; 3] = [0; 3]
+        for i in 0..3u64 {
+            xs[i] = snap(ldf(v[i] + V_SC), ox)
+            ys[i] = snap(ldf(v[i] + V_SC + 4), oy)
+            px[i] = xs[i].to_f32() / 16.0f32 + 0.5f32
+            py[i] = ys[i].to_f32() / 16.0f32 + 0.5f32
+        }
+        if prod(xs[1] - xs[0], ys[2] - ys[0]) == prod(xs[2] - xs[0], ys[1] - ys[0]) { return }
+    } else {
+        let part = 1.0f32 / times.to_f32()
+        shift = shift * part
+        for i in 0..3u64 {
+            px[i] = ldf(v[i] + V_SC) - ox.to_f32() - 0.0625f32 * part
+            py[i] = ldf(v[i] + V_SC + 4) - oy.to_f32() - 0.0625f32 * part
+        }
+    }
+    let seen = false
+    for k in 0..rects {
+        let o = R_SC + (k * 24).to_u64()
+        let mx = (get(c, o).to_i32() - ox).to_f32()
+        let my = (get(c, o + 4).to_i32() - oy).to_f32()
+        let x0 = get(c, o + 8).to_i32().to_f32() + mx
+        let y0 = get(c, o + 12).to_i32().to_f32() + my
+        let x1 = get(c, o + 16).to_i32().to_f32() + mx
+        let y1 = get(c, o + 20).to_i32().to_f32() + my
+        if (px[0] >= x0 || px[1] >= x0 || px[2] >= x0) && (px[0] <= x1 || px[1] <= x1 || px[2] <= x1) && (py[0] >= y0 || py[1] >= y0 || py[2] >= y0) && (py[0] <= y1 || py[1] <= y1 || py[2] <= y1) { seen = true }
+    }
+    if !seen { return }
+    let e = edges(a, b, d)
+    let dx = [0.0f32; 3]
+    let dy = [0.0f32; 3]
+    let at = g + GL_VERTS + (ld32(g + GL_COUNT) * ld32(g + GL_STRIDE)).to_u64()
+    let stride = ld32(g + GL_STRIDE).to_u64()
+    let z = c.st + R_Z
+    for i in 0..3u64 {
+        dx[i] = px[i] - shift - (ldf(a + V_SC) - ox.to_f32())
+        dy[i] = py[i] - shift - (ldf(a + V_SC + 4) - oy.to_f32())
+        let zx = px[i] - ld32(z + 12).to_i32().to_f32() + ldf(z + 20) - 0.495f32 - shift
+        let zy = py[i] - ld32(z + 16).to_i32().to_f32() + ldf(z + 24) - 0.495f32 - shift
+        stf(at + i * stride, px[i])
+        stf(at + i * stride + 4, py[i])
+        stf(at + i * stride + 8, fma(ldf(z + 4), zy, fma(ldf(z), zx, ldf(z + 8))))
+    }
+    let l = gl_get(g + GL_REC, GLR_LAYOUT)
+    let o = at + 12
+    for k in 0..((l & 15) * 4).to_u64() {
+        gl_spread(o, stride, ld8(a + V_COL + k).to_f32(), ld8(b + V_COL + k).to_f32(), ld8(d + V_COL + k).to_f32(), e, dx, dy)
+        o += 4
+    }
+    let w0 = 1.0f32 / ldf(a + V_PJ + 12)
+    let w1 = 1.0f32 / ldf(b + V_PJ + 12)
+    let w2 = 1.0f32 / ldf(d + V_PJ + 12)
+    for k in 0..(l >> 4).to_u64() {
+        let t = V_TX + k * 12
+        for i in 0..2u64 {
+            gl_spread(o, stride, ldf(a + t + i * 4) * w0, ldf(b + t + i * 4) * w1, ldf(d + t + i * 4) * w2, e, dx, dy)
+            o += 4
+        }
+        let q0 = ldf(a + t + 8)
+        let q1 = ldf(b + t + 8)
+        let q2 = ldf(d + t + 8)
+        // A coordinate without a third part isn't divided by it, only by w.
+        if q0 == 0.0 && q1 == 0.0 && q2 == 0.0 {
+            q0 = 1.0
+            q1 = 1.0
+            q2 = 1.0
+        }
+        gl_spread(o, stride, q0 * w0, q1 * w1, q2 * w2, e, dx, dy)
+        o += 4
+    }
+    let n = ld32(g + GL_COUNT) + 3
+    st32(g + GL_COUNT, n)
+    // With several rectangles each triangle has to reach all of them before the next one.
+    if rects > 1 || (n + 3) * stride.to_u32() > GL_ROOM { gl_flush(c) }
+}
+/// Writes a value that is `f0`, `f1`, `f2` at the real corners as it is at the three given points.
+@inline(always) @overflow(wrap)
+fn gl_spread(o: u64, stride: u64, f0: f32, f1: f32, f2: f32, e: Edges, dx: [f32; 3], dy: [f32; 3]) needs { std.Unsafe } {
+    let d20 = f2 - f0
+    let d10 = f1 - f0
+    let sx = fma(d20, e.dy10, -(d10 * e.dy20)) / e.det
+    let sy = fma(e.dx20, d10, -(e.dx10 * d20)) / e.det
+    for i in 0..3u64 { stf(o + i * stride, fma(sy, dy[i], fma(sx, dx[i], f0))) }
+}
+
+// ---- Framebuffer ----------------------------------------------------------------------------------
+
+/// Brings the arrays in the state block up to date, for a peek, a save state or a change of renderer.
+pub fn gl_finish(c: Cpu) needs { std.Unsafe, Pool } {
+    let g = get64(c, GL_AT)
+    gl_flush(c)
+    if ld32(g + GL_CHECK) != 0 { return }
+    gl_tally(c)
+    if ld32(g + GL_OWNER) != 1 { return }
+    Pool.gl_fetch(c.st + G_EFBC, c.st + G_EFBZ, ld32(g + GL_SIX), 0, 0, EFB_W, EFB_H)
+    st32(g + GL_OWNER, 2)
+}
+/// As `gl_finish`, after which the state block may be replaced: the GPU takes the framebuffer from it again.
+pub fn gl_leave(c: Cpu) needs { std.Unsafe, Pool } {
+    gl_finish(c)
+    st32(get64(c, GL_AT) + GL_OWNER, 0)
+}
+
+/// Adds what the GPU counted to the registers.
+@overflow(wrap)
+fn gl_tally(c: Cpu) needs { std.Unsafe, Pool } {
+    let g = get64(c, GL_AT)
+    if ld32(g + GL_COUNTING) != 0 {
+        // Pixels are only counted after the depth test, so as in Dolphin the counts before it are the same.
+        for k in 0..2u64 {
+            let n = Pool.gl_counted(k.to_u32() + 1).to_u32()
+            for r in [k * 2, k * 2 + 1, 4] { put(c, G_PERF + r * 4, get(c, G_PERF + r * 4) + n) }
+        }
+    }
+    if ld32(g + GL_BOXING) != 0 && ld32(g + GL_BOXED) != 0 {
+        st32(g + GL_BOXED, 0)
+        let b = [0i32; 4]
+        Pool.gl_box(g + GL_FOUND)
+        for k in 0..4u64 { b[k] = ld32(g + GL_FOUND + k * 4).to_i32() }
+        if b[0] > b[1] { return }
+        put(c, G_BBOX, std.num.min(get(c, G_BBOX), (b[0] & ~1i32).to_u32()))
+        put(c, G_BBOX + 4, std.num.max(get(c, G_BBOX + 4), (b[1] | 1).to_u32()))
+        put(c, G_BBOX + 8, std.num.min(get(c, G_BBOX + 8), (b[2] & ~1i32).to_u32()))
+        put(c, G_BBOX + 12, std.num.max(get(c, G_BBOX + 12), (b[3] | 1).to_u32()))
+    }
+}
+
+/// Before the game sets the bounding box: what was drawn until now no longer counts.
+pub fn gl_box_set(c: Cpu) needs { std.Unsafe, Pool } {
+    let g = get64(c, GL_AT)
+    gl_flush(c)
+    if ld32(g + GL_BOXING) == 0 { gx_dirty(c) }
+    st32(g + GL_BOXING, 60)
+    st32(g + GL_BOXED, 0)
+    Pool.gl_box_start()
+}
+/// Before the game reads the box or, with `counts`, the pixel counters.
+pub fn gl_ask(c: Cpu, counts: bool) needs { std.Unsafe, Pool } {
+    let g = get64(c, GL_AT)
+    gl_flush(c)
+    if counts {
+        if ld32(g + GL_COUNTING) == 0 { gx_dirty(c) }
+        st32(g + GL_COUNTING, 1)
+    } else {
+        if ld32(g + GL_BOXING) == 0 {
+            gx_dirty(c)
+            Pool.gl_box_start()
+        }
+        st32(g + GL_BOXING, 60)
+    }
+    if ld32(g + GL_CHECK) == 0 { gl_tally(c) }
+}
+
+/// Before a copy out of lines `top` to `bottom`: brings those the copy reads, and a line around them, to the
+/// arrays. When checking, compares them instead.
+@overflow(wrap)
+fn gl_copy(c: Cpu, left: i32, top: i32, right: i32, bottom: i32, depth: bool, screen: bool) needs { std.Unsafe, Pool } {
+    let g = get64(c, GL_AT)
+    gl_flush(c)
+    let six = if (bp(c, 0x43) & 7) == 1 { 1u32 } else { 0 }
+    let old = ld32(g + GL_BOXING)
+    if screen && old != 0 {
+        st32(g + GL_BOXING, old - 1)
+        if old == 1 { gx_dirty(c) }
+    }
+    if ld32(g + GL_CHECK) != 0 {
+        gl_ready(c, six)
+        Pool.gl_compare(c.st + G_EFBC, c.st + G_EFBZ, six, left, top, right - left, bottom - top, ld32(g + GL_ORDERS))
+        st32(g + GL_ORDERS, 0)
+        st32(g + GL_OWNER, 0)
+        return
+    }
+    if ld32(g + GL_OWNER) != 1 { return }
+    gl_ready(c, six)
+    let y0 = std.num.max(top - 1, 0)
+    let y1 = std.num.min(bottom + 1, EFB_H)
+    Pool.gl_fetch(if depth { 0 } else { c.st + G_EFBC }, if depth { c.st + G_EFBZ } else { 0 }, six, left, y0, right - left, y1 - y0)
+}
+
+/// Clears on the GPU if it has the framebuffer; otherwise the caller does.
+@overflow(wrap)
+fn gl_clear(c: Cpu, left: i32, top: i32, right: i32, bottom: i32, color: u32, z: u32) -> bool needs { std.Unsafe, Pool } {
+    let g = get64(c, GL_AT)
+    if g == 0 || ld32(g + GL_OWNER) == 0 { return false }
+    let six = (bp(c, 0x43) & 7) == 1
+    let bm = bp(c, 0x41)
+    gl_ready(c, if six { 1 } else { 0 })
+    let what = bm >> 3 & 1 | (if six { bm >> 4 & 1 } else { 0 }) << 1 | (bp(c, 0x40) >> 4 & 1) << 2
+    Pool.gl_clear(left, top, right - left, bottom - top, gl_shade(color, six), z, what)
+    st32(g + GL_OWNER, 1)
+    true
+}
+/// RRGGBBAA as the framebuffer would give it back.
+@overflow(wrap)
+fn gl_shade(v: u32, six: bool) -> u32 {
+    if !six { return v | 255 }
+    let t = v >> 2 & 0x3F3F_3F3F
+    t << 2 | t >> 4 & 0x0303_0303
+}
+/// Follows a write by the processor to the arrays at (x, y).
+fn gl_poke(c: Cpu, x: i32, y: i32, color: u32, z: u32, what: u32) needs { std.Unsafe, Pool } {
+    let g = get64(c, GL_AT)
+    if g == 0 || ld32(g + GL_OWNER) == 0 { return }
+    let six = (bp(c, 0x43) & 7) == 1
+    gl_ready(c, if six { 1 } else { 0 })
+    Pool.gl_clear(x, y, 1, 1, gl_shade(color, six), z, if six { what } else { what & ~2u32 })
+}

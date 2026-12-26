@@ -16,6 +16,7 @@ pub const T_MODE: u64 = 40
 pub const T_LODS: u64 = 44
 const T_PIX: u64 = 48 // host address of the decoded image: offsets of 32 levels in texels, then the texels
 pub const T_FLAT: u64 = 56 // 1 or 2 when only level 0 is ever used, unfiltered or filtered
+const T_IMAGE: u64 = 60 // place of the image in the cache, which is also its number on the GPU
 
 // Decoded images are kept outside the state block, since they can always be made again.
 pub const G_CACHE: u64 = G_WORK + 0x4C98 // host address of the cache
@@ -138,7 +139,10 @@ fn find_image(c: Cpu, u: u64, levels: u32) -> u64 needs { std.Unsafe, Pool } {
             break
         }
         if ld64(e) == src && ld64(e + 8) == odd && ld64(e + 16) == lut && ld64(e + 24) == shape {
-            if ld64(e + 48) == age { return ld64(e + 40) }
+            if ld64(e + 48) == age {
+                st32(u + T_IMAGE, ((at + k) % C_WAYS).to_u32())
+                return ld64(e + 40)
+            }
             spot = e
             old = true
             break
@@ -150,6 +154,7 @@ fn find_image(c: Cpu, u: u64, levels: u32) -> u64 needs { std.Unsafe, Pool } {
     let sum = hash_bytes(src, if odd != 0 { n / 2 } else { n }, n)
     if odd != 0 { sum = hash_bytes(odd, n / 2, sum) }
     if paletted { sum = hash_bytes(lut, if f == 8 { 32 } else if f == 9 { 512 } else { 0x8000 }, sum) }
+    st32(u + T_IMAGE, ((spot - cache - C_SETS) / 64).to_u32())
     if old && ld64(spot + 32) == sum {
         st64(spot + 48, age)
         return ld64(spot + 40)
@@ -173,7 +178,7 @@ fn find_image(c: Cpu, u: u64, levels: u32) -> u64 needs { std.Unsafe, Pool } {
         st64(spot + 56, size)
     }
     // Triangles still waiting may use the image this replaces.
-    gpu_finish(c)
+    gpu_wait(c)
     st64(spot, src)
     st64(spot + 8, odd)
     st64(spot + 16, lut)
@@ -182,6 +187,7 @@ fn find_image(c: Cpu, u: u64, levels: u32) -> u64 needs { std.Unsafe, Pool } {
     st64(spot + 40, to)
     st64(spot + 48, age)
     decode_image(u, to, levels)
+    if gl_on(c) { Pool.gl_image(ld32(u + T_IMAGE), w, h, levels, to) }
     to
 }
 

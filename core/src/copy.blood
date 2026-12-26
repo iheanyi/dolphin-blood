@@ -8,7 +8,7 @@ const X_WHICH: u64 = G_WORK + 0x7100
 const X_LINE: u64 = G_WORK + 0x7200 // u8 x 1280: one encoded line
 
 @overflow(wrap)
-fn efb_copy(c: Cpu, v: u32) needs { std.Unsafe } {
+fn efb_copy(c: Cpu, v: u32) needs { std.Unsafe, Pool } {
     let tl = bp(c, 0x49)
     let wh = bp(c, 0x4A)
     let left = (tl & 0x3FF).to_i32()
@@ -19,20 +19,23 @@ fn efb_copy(c: Cpu, v: u32) needs { std.Unsafe } {
     if right > EFB_W { right = EFB_W }
     if bottom > EFB_H { bottom = EFB_H }
     let stride = (bp(c, 0x4D) & 0x3FF) << 5
+    let screen = (v >> 14 & 1) != 0
+    if gl_on(c) { gl_copy(c, left, top, right, bottom, !screen && (bp(c, 0x43) & 7) == 3, screen) }
     if stride != 0 {
-        if (v >> 14 & 1) != 0 { copy_xfb(c, v, left, top, right, bottom, stride) } else { copy_texture(c, v, left, top, stride) }
+        if screen { copy_xfb(c, v, left, top, right, bottom, stride) } else { copy_texture(c, v, left, top, stride) }
     }
     if (v >> 11 & 1) != 0 { clear(c, left, top, right, bottom) }
 }
 
 @overflow(wrap)
-fn clear(c: Cpu, left: i32, top: i32, right: i32, bottom: i32) needs { std.Unsafe } {
+fn clear(c: Cpu, left: i32, top: i32, right: i32, bottom: i32) needs { std.Unsafe, Pool } {
     let ar = bp(c, 0x4F)
     let color = (ar & 255) << 24 | bp(c, 0x50) << 8 | (ar >> 8 & 255)
     let z = bp(c, 0x51) & 0xFF_FFFF
     let fmt = bp(c, 0x43) & 7
     let bm = bp(c, 0x41)
     let depth = (bp(c, 0x40) >> 4 & 1) != 0
+    if gl_clear(c, left, top, right, bottom, color, z) { return }
     let y = top
     while y < bottom {
         let o = pixel_at(left, y)
@@ -244,7 +247,9 @@ pub fn efb_poke(c: Cpu, ea: u32, v: u32) needs { std.Unsafe, Pool } {
     gpu_finish(c)
     if (ea >> 22 & 3) == 1 {
         put(c, G_EFBZ + pixel_at(x, y), v & 0xFF_FFFF)
+        gl_poke(c, x, y, 0, v & 0xFF_FFFF, 4)
         return
     }
     put_pixel(c.st + G_EFBC + pixel_at(x, y), bp(c, 0x43) & 7, 0x18, v << 8 | v >> 24)
+    gl_poke(c, x, y, v << 8 | v >> 24, 0, 3)
 }
