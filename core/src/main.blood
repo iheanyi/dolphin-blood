@@ -135,6 +135,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let wav = ""
     let cards = ["", ""]
     let sram = ""
+    let other = ""
     let held = (0x8080u32, 0x8080_0000u32)
     let pal = false
     let save = ""
@@ -218,6 +219,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             k += 2
             continue
         }
+        if args[k] == "--disc2" && k + 1 < args.len() {
+            other = args[k + 1].clone()
+            k += 2
+            continue
+        }
         if args[k] == "--sram" && k + 1 < args.len() {
             sram = args[k + 1].clone()
             k += 2
@@ -227,7 +233,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         k += 1
     }
     if path == "" {
-        std.sys.Stdio.eprintln("usage: gekko [--interp] [--pal] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--sram FILE] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--hash] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
+        std.sys.Stdio.eprintln("usage: gekko [--interp] [--pal] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--sram FILE] [--disc2 FILE] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--hash] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
         return 2
     }
     provide { std.Unsafe } {
@@ -251,6 +257,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             for n in 0..2u64 {
                 if cards[n] != "" && !use_card(c, n.to_u32(), cards[n]) { std.sys.Stdio.eprintln("could not use the memory card ${cards[n]}") }
             }
+            if other != "" && !disc_other(c, other) { std.sys.Stdio.eprintln("could not use the disc $other") }
             if resume != "" && !load_state(c, std.sys.Fs.read(resume) catch { _ => std.bytes.of_str("") }) {
                 std.sys.Stdio.eprintln("could not load the state $resume")
                 return 1

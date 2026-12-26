@@ -5,6 +5,8 @@ guest/ref holds Dolphin's own output, except for sound.txt and state.txt: those 
 first of runs whose samples were compared with Dolphin's, the second only to notice a change."""
 import gzip, hashlib, os, random, re, subprocess, sys, tempfile
 here = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, here)
+import mkwia
 gekko = os.path.join(here, '..', 'out', 'gekko')
 tmp = tempfile.mkdtemp()
 failed = False
@@ -63,6 +65,17 @@ for region in 'ntsc', 'pal':
     compare(f'devices, {region}', ref(f'io_{region}.txt.gz'), got, known=('d0164', 'd0165', 'd0166'), slack=1)
 # Seek times depend on where the last read ended to the nearest sector, hence the slack.
 compare('disc', ref('disc.txt.gz'), run(dol('disctest.iso')), slack=20)
+purged = os.path.join(tmp, 'purge.wia')
+open(purged, 'wb').write(mkwia.build(open(dol('disctest.iso'), 'rb').read()))
+compare('disc, purged image', ref('disc.txt.gz'), run(purged), slack=20)
+swap = ['--fields', 6000, '--disc2', dol('swap1.iso')]
+whole = run(*swap, dol('swap0.iso'))
+compare('two discs', ref('swap.txt.gz'), whole, slack=8)
+state = os.path.join(tmp, 'swap.state')
+for field, what in (200, 'lid open'), (450, 'second disc'):
+    run('--save-state', state, field, *swap, dol('swap0.iso'))
+    rest = bench(run('--load-state', state, *swap, dol('swap0.iso')))
+    report('state with the ' + what, len(rest) > 100 and rest == {k: v for k, v in bench(whole).items() if k in rest}, f'{len(rest)} results after loading')
 
 for f in 'boottest.dol', 'bootE.iso', 'bootJ.iso', 'bootP.iso':
     compare('start of ' + f, ref(f[:-4] + '.txt.gz'), run('--fields', 400, dol(f)))

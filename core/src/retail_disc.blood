@@ -1,0 +1,314 @@
+/// Keeping up with the drive: compressed images are decoded ahead of the reads that need them, on a thread
+/// of their own, into a cache of blocks. Plain ones are paged in the same way, because a slow card can hold
+/// a field up just as well. Also: changing the disc while a game runs.
+///
+/// The machine's thread alone decides which block goes where. It posts jobs, the reader does them in order,
+/// and a block may be used once the reader has done as many jobs as its ticket says. Without the reader the
+/// machine's thread decodes what it needs itself; the data is the same either way.
+namespace gekko
+
+const RT_READER: u64 = RT + 0x40 // host address of the job queue, 0 without a reader
+const RT_SWAPAT: u64 = RT + 0x48 // u64 cycle at which the next disc goes in, or 0
+const RT_EJECTAT: u64 = RT + 0x50 // u64 cycle at which the lid opens, or 0
+const RT_OUT: u64 = RT + 0x58 // the file of the disc that was taken out
+const RT_AUTO: u64 = RT + 0x60 // swap discs when the game stops the motor
+const RT_NEXT: u64 = RT + 0x100 // the next disc, or the one before it, as at DISC
+
+const J_TAIL: u64 = 0 // u64 jobs posted
+const J_HEAD: u64 = 128 // u64 jobs done
+const J_RING: u64 = 256 // u64 x JOBS: slot number, or JOB_TOUCH and a file offset
+const JOBS: u64 = 64
+const JOB_TOUCH: u64 = 0x8000_0000_0000_0000
+const TOUCH: u64 = 0x2_0000 // bytes paged in by one job
+
+// One cached block, 32 bytes.
+const S_ID: u64 = 0 // u64 block number plus one, 0 = empty
+const S_AT: u64 = 8 // u64 disc offset inside the block
+const S_TICKET: u64 = 16 // u64 ready when this many jobs are done
+const S_USED: u64 = 24 // u32 when it was last wanted; u32 whether the data is good
+const MOST_SLOTS: u64 = 64
+
+/// Starts the thread that decodes ahead.
+pub fn read_thread(c: Cpu) needs { std.Unsafe, Host, Pool, PoolSym } {
+    if get64(c, RT_READER) != 0 { return }
+    let q = Host.zeroed(0x1000)
+    if q == 0 { return }
+    put64(c, RT_READER, q)
+    if Pool.start(std.ffi.CFn.raw(PoolSym.read()), c.st, c.mem, 1) == 0 { put64(c, RT_READER, 0) }
+}
+
+@c_fn("gekko_read") @overflow(wrap)
+fn on_read(st: u64, mem: u64, index: u32, count: u32) {
+    provide { std.Unsafe, Pool } {
+        let c = Cpu { st, mem }
+        let q = get64(c, RT_READER)
+        let n: u64 = 0
+        while true {
+            if Pool.load(q + J_TAIL) == n {
+                Pool.wait(q + J_TAIL, n)
+                continue
+            }
+            let job = ld64(q + J_RING + n % JOBS * 8)
+            if (job & JOB_TOUCH) != 0 { touch(c, job & ~JOB_TOUCH) } else { slot_fill(c, job) }
+            n += 1
+            Pool.store(q + J_HEAD, n)
+        }
+    }
+}
+
+/// Reads a byte of each page, so that the system fetches them.
+@overflow(wrap)
+fn touch(c: Cpu, from: u64) needs { std.Unsafe } {
+    let end = std.num.min(from + TOUCH, get64(c, B_LEN))
+    let at = from
+    let sum: u32 = 0
+    while at < end {
+        sum += ld8(get64(c, B_FILE) + at).to_u32()
+        at += 0x1000
+    }
+    // Stored so that the reads aren't dropped.
+    st32(get64(c, RT_READER) + 192, sum)
+}
+
+/// Room for as many blocks of `block` bytes as is reasonable.
+@overflow(wrap)
+fn cache_open(c: Cpu, block: u64) -> bool needs { std.Unsafe, Host } {
+    let n = std.num.max(std.num.min(0x100_0000 / block, MOST_SLOTS), 4)
+    let p = Host.zeroed(MOST_SLOTS * 32 + block * n)
+    put64(c, B_CACHE, p)
+    put64(c, B_SLOTS, n)
+    p != 0
+}
+@inline(always) @overflow(wrap) fn slot(c: Cpu, k: u64) -> u64 needs { std.Unsafe } { get64(c, B_CACHE) + k * 32 }
+@inline(always) @overflow(wrap) fn slot_data(c: Cpu, k: u64) -> u64 needs { std.Unsafe } { get64(c, B_CACHE) + MOST_SLOTS * 32 + k * get64(c, B_BLOCK) }
+
+fn slot_fill(c: Cpu, k: u64) needs { std.Unsafe } {
+    let s = slot(c, k)
+    let ok = if get64(c, B_KIND) == K_GCZ { gcz_block(c, ld64(s + S_ID) - 1, slot_data(c, k)) } else { wia_block(c, ld64(s + S_AT), slot_data(c, k)) }
+    st32(s + S_USED + 4, if ok { 1 } else { 0 })
+}
+
+@inline(always)
+fn jobs_done(c: Cpu) -> u64 needs { std.Unsafe, Pool } {
+    let q = get64(c, RT_READER)
+    if q == 0 { 0 } else { Pool.load(q + J_HEAD) }
+}
+fn job_wait(c: Cpu, ticket: u64) needs { std.Unsafe, Pool } {
+    while jobs_done(c) < ticket { Pool.pause() }
+}
+/// Waits until the reader isn't using the disc.
+pub fn reader_idle(c: Cpu) needs { std.Unsafe, Pool } {
+    let q = get64(c, RT_READER)
+    if q != 0 { job_wait(c, ld64(q + J_TAIL)) }
+}
+
+fn slot_of(c: Cpu, id: u64) -> u64 needs { std.Unsafe } {
+    for k in 0..get64(c, B_SLOTS) { if ld64(slot(c, k) + S_ID) == id + 1 { return k } }
+    MOST_SLOTS
+}
+/// Marks slot `k` as the one wanted last.
+@overflow(wrap)
+fn slot_use(c: Cpu, k: u64) needs { std.Unsafe } {
+    let now = get64(c, B_CLOCK) + 1
+    put64(c, B_CLOCK, now)
+    st32(slot(c, k) + S_USED, now.to_u32())
+}
+/// Empties the slot that was wanted longest ago, of those the reader has finished with.
+@overflow(wrap)
+fn slot_free(c: Cpu, id: u64, at: u64) -> u64 needs { std.Unsafe, Pool } {
+    let done = jobs_done(c)
+    let best = MOST_SLOTS
+    let age: u32 = 0
+    for k in 0..get64(c, B_SLOTS) {
+        let s = slot(c, k)
+        let a = get64(c, B_CLOCK).to_u32() - ld32(s + S_USED)
+        if ld64(s + S_TICKET) <= done && (best == MOST_SLOTS || a > age) {
+            best = k
+            age = a
+        }
+    }
+    if best == MOST_SLOTS { return best }
+    st64(slot(c, best) + S_ID, id + 1)
+    st64(slot(c, best) + S_AT, at)
+    slot_use(c, best)
+    best
+}
+
+/// Host address of block `id`, which holds disc offset `at`, decoded; 0 if it is damaged.
+fn block_get(c: Cpu, id: u64, at: u64) -> u64 needs { std.Unsafe, Pool } {
+    let k = slot_of(c, id)
+    if k < MOST_SLOTS {
+        job_wait(c, ld64(slot(c, k) + S_TICKET))
+        slot_use(c, k)
+    } else {
+        k = slot_free(c, id, at)
+        if k == MOST_SLOTS {
+            reader_idle(c)
+            k = slot_free(c, id, at)
+        }
+        st64(slot(c, k) + S_TICKET, 0)
+        slot_fill(c, k)
+    }
+    if ld32(slot(c, k) + S_USED + 4) != 0 { slot_data(c, k) } else { 0 }
+}
+
+@overflow(wrap)
+fn job_post(c: Cpu, job: u64) -> u64 needs { std.Unsafe, Pool } {
+    let q = get64(c, RT_READER)
+    let n = ld64(q + J_TAIL)
+    st64(q + J_RING + n % JOBS * 8, job)
+    Pool.post(q + J_TAIL, n + 1)
+    n + 1
+}
+
+/// Has the `n` bytes at `off` decoded, or as many as there is room for, and what follows them.
+@overflow(wrap)
+fn blob_ahead(c: Cpu, off: u64, n: u64) needs { std.Unsafe, Pool } {
+    let q = get64(c, RT_READER)
+    if q == 0 || !has_disc(c) { return }
+    let kind = get64(c, B_KIND)
+    if kind == K_ISO {
+        let asked = get64(c, B_ASKED)
+        let end = std.num.min(off + std.num.min(n, 0x40_0000) + TOUCH, get64(c, B_LEN))
+        let at = if off <= asked && asked <= off + 0x80_0000 { asked } else { off & ~(TOUCH - 1) }
+        while at < end && ld64(q + J_TAIL) - Pool.load(q + J_HEAD) < JOBS - 4 {
+            let _ = job_post(c, JOB_TOUCH | at)
+            at += TOUCH
+        }
+        put64(c, B_ASKED, at)
+        return
+    }
+    if kind == K_CISO { return }
+    let at = off
+    let most = get64(c, B_SLOTS) / 2
+    for b in 0..most {
+        if at >= get64(c, B_SIZE) || b > 0 && at >= off + n + get64(c, B_BLOCK) { return }
+        let next = at
+        let id: u64 = 0
+        let plain = false
+        if kind == K_GCZ {
+            id = at / get64(c, B_BLOCK)
+            next = (id + 1) * get64(c, B_BLOCK)
+        } else {
+            let g = wia_find(c, at)
+            if g.end == 0 { return }
+            id = g.id
+            next = g.end
+            plain = g.plain
+        }
+        let have = if plain { 0 } else { slot_of(c, id) }
+        if !plain && have != MOST_SLOTS { slot_use(c, have) }
+        if have == MOST_SLOTS {
+            if ld64(q + J_TAIL) - Pool.load(q + J_HEAD) >= JOBS - 4 { return }
+            let k = slot_free(c, id, at)
+            if k == MOST_SLOTS { return }
+            // The ticket is what keeps the slot from being used before the job is posted, too.
+            st64(slot(c, k) + S_TICKET, ld64(q + J_TAIL) + 1)
+            let _ = job_post(c, k)
+        }
+        at = next
+    }
+}
+
+// ---- Changing the disc --------------------------------------------------------------------------------
+
+/// The lid's position follows from whether there is a disc; a change interrupts the game.
+fn di_lid(c: Cpu) needs { std.Unsafe } {
+    let shut: u32 = if has_disc(c) { 0 } else { 1 }
+    let old = r32(c, 0x6004)
+    if (old & 1) != shut { w32(c, 0x6004, old & 2 | 4 | shut) }
+    di_size(c)
+    di_restart(c, false)
+    di_irq(c)
+    end_slice(c)
+}
+
+/// Opens the lid and takes the disc out.
+pub fn disc_eject(c: Cpu) needs { std.Unsafe, Pool } {
+    if !has_disc(c) { return }
+    reader_idle(c)
+    put64(c, RT_OUT, get64(c, B_FILE))
+    put64(c, B_FILE, 0)
+    di_lid(c)
+}
+
+/// Opens the image at `path` as the disc to go in next.
+fn disc_ready(c: Cpu, path: str) -> bool needs { std.Unsafe, Host, Pool } {
+    let p = Host.file_map(std.bytes.of_str(path))
+    let n = Host.file_size()
+    if p == 0 || !is_disc(p, n) { return false }
+    reader_idle(c)
+    let old: [u64; 32] = [0; 32]
+    for k in 0..32u64 { old[k] = get64(c, DISC + k * 8) }
+    let ok = blob_open(c, p, n)
+    for k in 0..32u64 {
+        if ok { put64(c, RT_NEXT + k * 8, get64(c, DISC + k * 8)) }
+        put64(c, DISC + k * 8, old[k])
+    }
+    ok
+}
+
+/// Swaps the disc for the image at `path`, as a player would: the lid opens now and closes on the new disc
+/// a second later. False, with everything as it was, if the file is no disc image.
+@overflow(wrap)
+pub fn disc_change(c: Cpu, path: str) -> bool needs { std.Unsafe, Host, Pool } {
+    if !disc_ready(c, path) { return false }
+    disc_eject(c)
+    put(c, RT_AUTO, 0)
+    put64(c, RT_EJECTAT, 0)
+    put64(c, RT_SWAPAT, cycles(c) + CPU_HZ)
+    true
+}
+
+/// Has the game's other disc, the image at `path`, go in by itself when the game stops the drive to ask for
+/// it, and the first one again the next time.
+pub fn disc_other(c: Cpu, path: str) -> bool needs { std.Unsafe, Host, Pool } {
+    if !disc_ready(c, path) { return false }
+    put(c, RT_AUTO, 1)
+    true
+}
+
+/// The game stopped the motor; `eject` if it also asked for the lid to open.
+@overflow(wrap)
+fn disc_stopped(c: Cpu, eject: bool) needs { std.Unsafe, Pool } {
+    if get(c, RT_AUTO) == 0 || get64(c, RT_NEXT) == 0 {
+        if eject { disc_eject(c) }
+        return
+    }
+    // The player takes half a second to get to the lid.
+    let at = cycles(c) + (if eject { 1 } else { CPU_HZ / 2 })
+    put64(c, RT_EJECTAT, at)
+    put64(c, RT_SWAPAT, at + CPU_HZ)
+}
+
+/// Whether a game has stopped the motor, which is how one asks for its next disc.
+pub fn disc_wanted(c: Cpu) -> bool needs { std.Unsafe } { get(c, D_STATE) == DS_STOPPED }
+
+/// Opens the lid and closes it on the next disc when it is time; returns the cycles until then, or 0.
+@overflow(wrap)
+fn swap_poll(c: Cpu, now: u64) -> u64 needs { std.Unsafe, Pool } {
+    let out = get64(c, RT_EJECTAT)
+    if out != 0 {
+        if now < out { return out - now }
+        put64(c, RT_EJECTAT, 0)
+        disc_eject(c)
+    }
+    let at = get64(c, RT_SWAPAT)
+    if at == 0 { return 0 }
+    if now < at { return at - now }
+    put64(c, RT_SWAPAT, 0)
+    // A state saved between the two may be loaded in a run that has no next disc.
+    if get64(c, RT_NEXT) == 0 { return 0 }
+    reader_idle(c)
+    if !has_disc(c) { put64(c, B_FILE, get64(c, RT_OUT)) }
+    disc_flip(c)
+    di_lid(c)
+    0
+}
+fn disc_flip(c: Cpu) needs { std.Unsafe } {
+    for k in 0..32u64 {
+        let old = get64(c, DISC + k * 8)
+        put64(c, DISC + k * 8, get64(c, RT_NEXT + k * 8))
+        put64(c, RT_NEXT + k * 8, old)
+    }
+}
