@@ -4,8 +4,8 @@ A port of [Dolphin](https://dolphin-emu.org)'s GameCube emulation to
 [Blood](https://github.com/anomalyco/blood), for macOS and Android on ARM64. An experiment.
 GPL-2.0-or-later, like Dolphin, whose code it is ported from.
 
-**One commercial game has been tried: Metroid Prime.** It boots, and its logos, title, menus and first space
-cutscene look right; the picture breaks soon after, when the space station appears. Gameplay has not been reached.
+**One commercial game has been tried: Metroid Prime.** Its opening and the start of its first level look right;
+it has not been played further.
 Everything below was checked with homebrew and test programs.
 It is not a complete port of Dolphin: Dolphin is about 500,000 lines and this is about 20,000.
 
@@ -21,12 +21,13 @@ It is not a complete port of Dolphin: Dolphin is about 500,000 lines and this is
 | Discs | ISO/GCM, CISO, GCZ, WIA, RVZ | 349 results equal; 301 of 320 timings within 10 ticks |
 | Video, serial, expansion interfaces, memory cards | yes | 879 of 882 results equal; the other three hash the time of day |
 | Save states | yes, own format | - |
+| GPU renderer | OpenGL and OpenGL ES, at 1 to 4 times the resolution. `--renderer gl` is the exact one, `gl-fast` keeps framebuffer copies on the GPU | 2,289 of 2,501 random scenes close to the software renderer, 27 differ for no known excuse; Metroid Prime to its first gameplay, at most 1.4% of pixels visibly off |
 | Mac app | window, sound, four gamepads, keyboard, loading screen (`--no-splash` skips it) | - |
-| Android app | touch controls, gamepads, sound, save states | - |
+| Android app | touch controls, gamepads, sound, save states, GPU drawing, loading screen | on the emulator, with Metroid Prime's opening |
 
 ## What does not
 
-- **GPU rendering**: everything is drawn on the CPU, at the console's own resolution
+- **Metal and Vulkan**: being written; the Mac draws with OpenGL, Android with OpenGL ES, which has not run on a real phone GPU yet
 - **Sound settings in the apps**: they always use high-level sound; only the command line can choose
 - **Wii**: nothing at all; GameCube comes first
 - Cheats, per-game fixes, disc swapping, GCI folders, netplay, debugger, settings UI, x86-64

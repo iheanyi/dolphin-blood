@@ -15,16 +15,42 @@ pub fn load_file(c: Cpu, path: str) needs { std.Unsafe, Host, Pool } fails { Boo
     boot_disc(c)?
 }
 
-/// Puts the memory card image at `path` in slot `k`, making a blank 2043-block card if it is missing.
-/// The file is the card: whatever a game writes is in it at once.
+/// Puts the memory card image at `path` in slot `k`, making a blank one if it is missing. The file is the card:
+/// whatever a game writes is in it at once. Call after `load_file`: Japanese games format cards differently
+/// and a few games can't use large ones, so theirs are kept apart, as in `card-a.jp.raw`.
 pub fn use_card(c: Cpu, k: u32, path: str) -> bool needs { std.Unsafe, Host } {
-    let p = Host.card_map(std.bytes.of_str(path), 0x100_0000)
+    let japan = (r16(c, 0x206E) & 2) != 0
+    let flags = rt_game_flags(c)
+    let size: u64 = if (flags & RT_CARD_59) != 0 { 0x8_0000 } else if (flags & RT_CARD_251) != 0 { 0x20_0000 } else { 0x100_0000 }
+    let kind = "${if japan { ".jp" } else { "" }}${if size == 0x100_0000 { "" } else { ".${size / 0x2000 - 5}" }}"
+    let p = Host.card_map(std.bytes.of_str(rt_card_path(path, kind)), size)
     let n = Host.file_size()
     // 4 to 128 megabits, in powers of two.
     if p == 0 || n < 0x8_0000 || n > 0x100_0000 || (n & (n - 1)) != 0 { return false }
-    if Host.file_new() != 0 { format_card(c, p, n.to_u32(), get(c, X_CLOCK).to_u64()) }
+    if Host.file_new() != 0 { format_card(c, p, n.to_u32(), get(c, X_CLOCK).to_u64() + k.to_u64(), japan) }
     insert_card(c, k, p, n.to_u32())
     true
+}
+/// `path` with `kind` before its extension.
+fn rt_card_path(path: str, kind: str) -> str {
+    let b = std.bytes.of_str(path)
+    let at = b.len()
+    for k in 0..b.len() { if b[k] == 46 { at = k } else if b[k] == 47 { at = b.len() } }
+    let out: Vec<u8> = []
+    for k in 0..at { out.push(b[k]) }
+    for v in std.bytes.of_str(kind) { out.push(v) }
+    for k in at..b.len() { out.push(b[k]) }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Sets the clock to `seconds` since 2000, before a game starts. The time base starts from there too, and
+/// the boot ROM leaves the same at 0x800030D8.
+@overflow(wrap)
+pub fn rt_set_clock(c: Cpu, seconds: u32) needs { std.Unsafe } {
+    put(c, X_CLOCK, seconds)
+    let ticks = seconds.to_u64() * 40_500_000
+    put64(c, O_TBADJ, ticks - cycles(c) / 12)
+    st64(host(c, 0x8000_30D8), ticks.swap_bytes())
 }
 
 /// Calls guest code with r3-r5 set and returns its r3.

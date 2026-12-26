@@ -25,7 +25,7 @@ import android.widget.Toast;
 public class GameActivity extends Activity implements SurfaceHolder.Callback {
     static { System.loadLibrary("gekko"); }
 
-    native void start(String path, String saves, String name, boolean pal);
+    native void start(String path, String saves, String name, boolean pal, int renderer, int scale);
     native void stop();
     native void surface(Surface s);
     native void pad(int port, boolean there, int hi, int lo);
@@ -70,7 +70,8 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             return;
         }
         String name = getIntent().getStringExtra("name");
-        start("fd:" + file.getFd(), getFilesDir() + "/saves", name.replace('/', '_'), false);
+        start("fd:" + file.getFd(), getFilesDir() + "/saves", name.replace('/', '_'), false,
+              GRAPHICS[graphics()][0], GRAPHICS[graphics()][1]);
     }
 
     @Override public void onWindowFocusChanged(boolean has) {
@@ -105,11 +106,22 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         if (on) v.vibrate(VibrationEffect.createOneShot(1000, VibrationEffect.DEFAULT_AMPLITUDE)); else v.cancel();
     }
 
+    /** What the graphics setting offers: how to draw (0 without the GPU, 1 with it, 2 with it and faster) and at how many times the resolution. */
+    private static final int[][] GRAPHICS = {{2, 1}, {2, 2}, {2, 3}, {2, 4}, {1, 2}, {0, 1}};
+    private static final String[] GRAPHICS_NAMES = {"GPU, 1x resolution", "GPU, 2x resolution", "GPU, 3x resolution", "GPU, 4x resolution", "GPU, 2x, slower but more exact", "No GPU"};
+    private int graphics() { return Math.max(0, Math.min(GRAPHICS.length - 1, getPreferences(MODE_PRIVATE).getInt("graphics", 1))); }
+    private void chooseGraphics() {
+        new AlertDialog.Builder(this).setTitle("Graphics, from the next start of a game").setSingleChoiceItems(GRAPHICS_NAMES, graphics(), (d, i) -> {
+            getPreferences(MODE_PRIVATE).edit().putInt("graphics", i).apply();
+            d.dismiss();
+        }).show();
+    }
+
     private void showTouch(boolean on) { touch.setVisibility(on ? View.VISIBLE : View.GONE); }
 
     void menu() {
         boolean shown = touch.getVisibility() == View.VISIBLE;
-        String[] items = {"Save state", "Load state", fast ? "Normal speed" : "Full speed", shown ? "Hide touch controls" : "Show touch controls", "Press reset", "Share log", "Close game"};
+        String[] items = {"Save state", "Load state", fast ? "Normal speed" : "Full speed", shown ? "Hide touch controls" : "Show touch controls", "Graphics", "Press reset", "Share log", "Close game"};
         pause(true);
         new AlertDialog.Builder(this).setItems(items, (d, i) -> {
             if (i == 0) ask(SAVE);
@@ -120,9 +132,10 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
                 getPreferences(MODE_PRIVATE).edit().putBoolean("touch", !shown).apply();
                 if (shown) say("Back opens this menu.");
             }
-            if (i == 4) ask(RESET);
-            if (i == 5) Log.share(this);
-            if (i == 6) finish();
+            if (i == 4) chooseGraphics();
+            if (i == 5) ask(RESET);
+            if (i == 6) Log.share(this);
+            if (i == 7) finish();
         }).setOnDismissListener(d -> pause(false)).show();
     }
 

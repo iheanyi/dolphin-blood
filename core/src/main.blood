@@ -51,27 +51,28 @@ pub fn power_on(pal: bool) -> Cpu needs { std.Unsafe, Host, Pool } fails { BootE
     set_spr(c, 538, 0xC000_1FFF)
     set_spr(c, 539, 0x2A)
     if !mmu_init(c) { fail .NoMemory }
-    set_gpr(c, 1, 0x816F_FFF0)
     set_cr_masked(c, 0, 0xFF)
     // Low memory globals left by the boot ROM.
     wr32(c, 0x8000_0020, 0x0D15_EA5E)
-    wr32(c, 0x8000_0024, 1)
     wr32(c, 0x8000_0028, RAM_SIZE)
     wr32(c, 0x8000_002C, 0x1000_0006)
-    wr32(c, 0x8000_0034, 0x817F_EC60)
     wr32(c, 0x8000_00D0, 0x0100_0000)
-    wr32(c, 0x8000_00F0, RAM_SIZE)
     wr32(c, 0x8000_00F8, 162_000_000)
     wr32(c, 0x8000_00FC, 486_000_000)
     for v in [0x300u32, 0x800, 0xC00] { wr32(c, 0x8000_0000 | v, 0x4C00_0064) }
     wr32(c, 0x8000_00CC, if pal { 1 } else { 0 })
     hw_reset(c, pal)
+    rt_set_clock(c, get(c, X_CLOCK))
     c
 }
 
 /// Copies a DOL's sections into memory and points PC at its entry.
 pub fn load_dol(c: Cpu, b: [u8]) needs { std.Unsafe, Host } fails { BootError } {
     if b.len() < 0x100 { fail .BadDol }
+    // Programs get a handler that returns for every exception until they install their own.
+    for v in [0x100u32, 0x200, 0x300, 0x400, 0x500, 0x600, 0x700, 0x800, 0x900, 0xC00, 0xD00, 0xF00, 0x1300, 0x1400, 0x1700] {
+        st32(host(c, 0x8000_0000 | v), 0x4C00_0064u32.swap_bytes())
+    }
     for s in 0..18u64 {
         let off = be32(b, s * 4).to_u64()
         let addr = be32(b, 0x48 + s * 4)
@@ -142,7 +143,7 @@ fn picture(c: Cpu) -> Vec<u8> needs { std.Unsafe } {
 
 /// Reads a number in base 16, ignoring anything that is not a digit.
 @overflow(wrap)
-fn base16(s: str) -> u32 {
+pub fn base16(s: str) -> u32 {
     let v: u32 = 0
     for b in std.bytes.of_str(s) {
         let d = b.to_u32()
@@ -156,6 +157,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let wav = ""
     let cards = ["", ""]
     let sram = ""
+    let other = ""
     let held = (0x8080u32, 0x8080_0000u32)
     let pal = false
     let mmu = false
@@ -166,6 +168,14 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let lle = false
     let clock: u32 = 0
     let threads: Option<u32> = .None
+    let language: u32 = 0
+    let component = false
+    let imports: Vec<str> = []
+    let exports = ""
+    let cheats = ""
+    let renderer = "software"
+    let scale: u32 = 1
+    let programs = ""
     let fields: u32 = 0
     let shot = ""
     let splash = ""
@@ -246,8 +256,48 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             k += 2
             continue
         }
+        if args[k] == "--renderer" && k + 1 < args.len() {
+            renderer = args[k + 1].clone()
+            k += 2
+            continue
+        }
+        if args[k] == "--programs" && k + 1 < args.len() {
+            programs = args[k + 1].clone()
+            k += 2
+            continue
+        }
+        if args[k] == "--scale" && k + 1 < args.len() {
+            scale = (std.num.parse_u64(args[k + 1]) ?? 1).to_u32()
+            k += 2
+            continue
+        }
         if args[k] == "--hash" {
             hash = true
+            k += 1
+            continue
+        }
+        if args[k] == "--language" && k + 1 < args.len() {
+            language = (std.num.parse_u64(args[k + 1]) ?? 0).to_u32()
+            k += 2
+            continue
+        }
+        if args[k] == "--import-save" && k + 1 < args.len() {
+            imports.push(args[k + 1].clone())
+            k += 2
+            continue
+        }
+        if args[k] == "--export-saves" && k + 1 < args.len() {
+            exports = args[k + 1].clone()
+            k += 2
+            continue
+        }
+        if args[k] == "--cheats" && k + 1 < args.len() {
+            cheats = args[k + 1].clone()
+            k += 2
+            continue
+        }
+        if args[k] == "--component" {
+            component = true
             k += 1
             continue
         }
@@ -263,6 +313,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         }
         if (args[k] == "--card-a" || args[k] == "--card-b") && k + 1 < args.len() {
             cards[if args[k] == "--card-a" { 0u64 } else { 1 }] = args[k + 1].clone()
+            k += 2
+            continue
+        }
+        if args[k] == "--disc2" && k + 1 < args.len() {
+            other = args[k + 1].clone()
             k += 2
             continue
         }
@@ -297,7 +352,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         return 0
     }
     if path == "" {
-        std.sys.Stdio.eprintln("usage: gekko [--interp] [--mmu] [--pal] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--sram FILE] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--hash] [--dsp hle|lle] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
+        std.sys.Stdio.eprintln("usage: gekko [--interp] [--mmu] [--pal] [--component] [--language 0-5] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--sram FILE] [--import-save FILE.gci]... [--export-saves PREFIX] [--disc2 FILE] [--cheats FILE.ini] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--renderer software|gl|gl-fast|both] [--scale N] [--programs DIR] [--hash] [--dsp hle|lle] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
         return 2
     }
     provide { std.Unsafe } {
@@ -316,23 +371,39 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                 }
             }
             // Drawing threads: as many as suit this computer unless told; 0 draws on the machine's own.
-            if (threads ?? 1) != 0 { gpu_threads(c, threads ?? 0) }
+            if renderer != "software" {
+                // "both" draws with each and compares; "gl-fast" leaves filtering textures to the hardware.
+                let mode = (if renderer == "both" || renderer == "both-fast" { 1u32 } else { 0 }) | (if renderer == "gl-fast" { 6 } else if renderer == "both-fast" { 2 } else { 0 })
+                if !gl_start(c, 0, scale, mode, std.bytes.of_str(programs)) {
+                    std.sys.Stdio.eprintln("no usable OpenGL")
+                    return 1
+                }
+            }
+            if (threads ?? 1) != 0 && !gl_alone(c) { gpu_threads(c, threads ?? 0) }
             if sram != "" { load_sram(c, std.sys.Fs.read(sram) catch { _ => std.bytes.of_str("") }) }
-            if clock != 0 { put(c, X_CLOCK, clock) }
+            if clock != 0 { rt_set_clock(c, clock) }
+            rt_set_language(c, language)
+            rt_set_component(c, component)
             set_pad(c, 0, held.0, held.1, 0)
             for n in 0..2u64 {
                 if cards[n] != "" && !use_card(c, n.to_u32(), cards[n]) { std.sys.Stdio.eprintln("could not use the memory card ${cards[n]}") }
             }
+            for f in imports {
+                if !rt_add_save(c, 0, std.sys.Fs.read(f) catch { _ => std.bytes.of_str("") }) { std.sys.Stdio.eprintln("could not add the save $f to the card") }
+            }
+            if other != "" && !rt_disc_other(c, other) { std.sys.Stdio.eprintln("could not use the disc $other") }
             if resume != "" && !load_state(c, std.sys.Fs.read(resume) catch { _ => std.bytes.of_str("") }) {
                 std.sys.Stdio.eprintln("could not load the state $resume")
                 return 1
             }
+            let codes = rt_cheats_read(if cheats == "" { "" } else { std.text.from_utf8_lossy(std.sys.Fs.read(cheats) catch { _ => std.bytes.of_str("") }) })
             if interp {
                 let sound: Vec<u8> = []
                 let heard: u32 = 0
                 let f: u32 = 0
                 while !stopped(c) && (fields == 0 || f < fields) {
                     f += 1
+                    rt_cheats_run(c, mut codes)
                     run_interp(c, f)
                     heard = take_sound(c, A_FRAMES, A_RING, heard, mut sound)
                 }
@@ -369,7 +440,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                     run_jit(mut j, save_at)
                     std.sys.Fs.write(save, save_state(c)) catch { _ => std.sys.Stdio.eprintln("could not write $save") }
                 }
-                if wav == "" && every == 0 && presses.len() == 0 {
+                if wav == "" && every == 0 && presses.len() == 0 && cheats == "" {
                     run_jit(mut j, fields)
                 } else {
                     let sound: Vec<u8> = []
@@ -382,10 +453,15 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                         for q in presses { if f >= q.0 && f < q.0 + q.1 { now = q.2 } }
                         set_pad(c, 0, now, held.1, 0)
                         f += 1
+                        rt_cheats_run(c, mut codes)
                         run_jit(mut j, f)
                         heard = take_sound(c, A_FRAMES, A_RING, heard, mut sound)
                         played = take_sound(c, D_FRAMES, D_RING, played, mut music)
-                        if every != 0 && f % every == 0 { std.sys.Fs.write("$shot$f.ppm", picture(c)) catch { _ => std.sys.Stdio.eprintln("could not write $shot$f.ppm") } }
+                        if every != 0 && f % every == 0 && gl_alone(c) {
+                            if gl_present(c, 640 * scale.to_i32(), 480 * scale.to_i32()) {
+                                std.sys.Fs.write("$shot$f.bmp", gl_shot(c, 640 * scale, 480 * scale)) catch { _ => std.sys.Stdio.eprintln("could not write $shot$f.bmp") }
+                            }
+                        } else if every != 0 && f % every == 0 { std.sys.Fs.write("$shot$f.ppm", picture(c)) catch { _ => std.sys.Stdio.eprintln("could not write $shot$f.ppm") } }
                     }
                     if wav != "" {
                         std.sys.Fs.write("$wav.disc.wav", wav_file(stream_rate(c), music)) catch { _ => () }
@@ -395,6 +471,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                 std.sys.Stdio.eprintln("${j.compiled} blocks, ${(j.p - j.base) / 1024} KiB of code")
             }
             if sram != "" { std.sys.Fs.write(sram, save_sram(c)) catch { _ => std.sys.Stdio.eprintln("could not write $sram") } }
+            if exports != "" { for f in 0..RT_CARD_FILES {
+                let gci = rt_get_save(c, 0, f)
+                if gci.len() != 0 { std.sys.Fs.write("$exports$f.gci", gci) catch { _ => std.sys.Stdio.eprintln("could not write $exports$f.gci") } }
+            } }
             gpu_finish(c)
             if hash { std.sys.Stdio.eprintln("gpu draws ${get(c, G_DRAWS)} pixels ${get(c, G_PERF + 16)}") }
             if hash { std.sys.Stdio.eprintln("state ${state_hash(c)}") }
