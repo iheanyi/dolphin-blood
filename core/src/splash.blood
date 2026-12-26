@@ -1,0 +1,200 @@
+/// The loading screen: a drop falls and fills the word BLOOD. Shown while a game starts.
+///
+/// Letters are strokes; each frame joins their distance field with those of the drop and the drips,
+/// and lights the result as a liquid.
+namespace gekko
+
+pub const SPLASH_W: u32 = 640
+pub const SPLASH_H: u32 = 480
+/// Frames until it is complete, at 60 a second.
+pub const SPLASH_FRAMES: u32 = 170
+const SPLASH_PIXELS: u64 = 640 * 480
+const SPLASH_WORD: u64 = SPLASH_PIXELS * 4 // f32 per pixel, distance to the word
+const SPLASH_TEXT: u64 = SPLASH_PIXELS * 8 // the same for the small text
+const SPLASH_FIELD: u64 = SPLASH_PIXELS * 12 // this frame's liquid
+
+/// A letter's strokes, each x y x y on a grid of 4 by 6.
+fn splash_letter(c: u8) -> str {
+    match c {
+        65 => "06020220204242460444",
+        66 => "0006003030414142423303333344444545363606",
+        67 => "4130301010010105051616363645",
+        68 => "000600202042424444262606",
+        69 => "4000000606460333",
+        71 => "413030101001010505161636364545434323",
+        72 => "000640460343",
+        73 => "0006",
+        76 => "00060646",
+        77 => "0600002323404046",
+        78 => "000600464640",
+        79 => "10303041414545363616160505010110",
+        80 => "000600303041414242333303",
+        82 => "0006003030414142423333032346",
+        84 => "00402026",
+        85 => "00050516163636454540",
+        _ => "",
+    }
+}
+fn splash_wide(c: u8) -> f32 { if c == 73 { 0.0 } else { 4.0 } }
+
+/// Distance from a point to a stroke.
+fn splash_line(x: f32, y: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let dx = bx - ax
+    let dy = by - ay
+    let n = dx * dx + dy * dy
+    let k = if n > 0.0f32 { ((x - ax) * dx + (y - ay) * dy) / n } else { 0.0f32 }
+    k = splash_unit(k)
+    let ex = x - ax - dx * k
+    let ey = y - ay - dy * k
+    std.f32.sqrt(ex * ex + ey * ey)
+}
+@inline(always) fn splash_unit(x: f32) -> f32 { if x < 0.0f32 { 0.0f32 } else if x > 1.0f32 { 1.0f32 } else { x } }
+/// 0 to 1 while x goes from a to b, without corners.
+fn splash_ease(a: f32, b: f32, x: f32) -> f32 {
+    let k = splash_unit((x - a) / (b - a))
+    k * k * (3.0f32 - 2.0f32 * k)
+}
+/// The nearer of two shapes, melted together where they are within `k`.
+@inline(always) fn splash_melt(a: f32, b: f32, k: f32) -> f32 {
+    let h = splash_unit((k - std.f32.abs(a - b)) / k)
+    (if a < b { a } else { b }) - h * h * k * 0.25f32
+}
+
+/// Distance to the falling drop whose round end is at height `y1`.
+fn splash_drop(x: f32, y: f32, y1: f32) -> f32 {
+    splash_line(x, y, 320.0, y1 - 34.0f32, 320.0, y1) - 3.0f32 - 9.0f32 * splash_unit((y - y1 + 34.0f32) / 34.0f32)
+}
+
+/// Adds centred text to the distances at `p`.
+@overflow(wrap)
+fn splash_text(p: u64, text: str, y: f32, unit: f32, gap: f32, r: f32) needs { std.Unsafe } {
+    let b = std.bytes.of_str(text)
+    let total = 0.0f32 - gap
+    for c in b { total += splash_wide(c) * unit + gap }
+    let x = (640.0f32 - total) * 0.5f32
+    for c in b {
+        let s = std.bytes.of_str(splash_letter(c))
+        for k in 0..s.len() / 4 {
+            let ax = x + (s[k * 4] - 48).to_f32() * unit
+            let ay = y + (s[k * 4 + 1] - 48).to_f32() * unit
+            let bx = x + (s[k * 4 + 2] - 48).to_f32() * unit
+            let by = y + (s[k * 4 + 3] - 48).to_f32() * unit
+            for py in 0..SPLASH_H {
+                for px in 0..SPLASH_W {
+                    let at = p + (py * SPLASH_W + px).to_u64() * 4
+                    let d = splash_line(px.to_f32(), py.to_f32(), ax, ay, bx, by) - r
+                    if d < ldf(at) { stf(at, d) }
+                }
+            }
+        }
+        x += splash_wide(c) * unit + gap
+    }
+}
+
+/// Memory for the loading screen: the picture comes first, as R, G, B, 255. 0 if there is none.
+pub fn splash_open() -> u64 needs { std.Unsafe, Host } {
+    let p = Host.zeroed(SPLASH_PIXELS * 16)
+    if p == 0 { return 0 }
+    for k in 0..SPLASH_PIXELS * 2 { stf(p + SPLASH_WORD + k * 4, 1000.0f32) }
+    splash_text(p + SPLASH_WORD, "BLOOD", 165.0, 20.0, 33.0, 14.0)
+    splash_text(p + SPLASH_TEXT, "DOLPHIN", 100.0, 4.0, 14.0, 1.1)
+    splash_text(p + SPLASH_TEXT, "GAMECUBE EMULATOR", 392.0, 2.4, 10.0, 0.6)
+    p
+}
+
+@inline(always) fn splash_byte(v: f32) -> u32 { (splash_unit(v) * 255.0f32).to_u32() }
+
+/// Draws frame `n`; `light` from 0 to 1 fades it. It may go on after SPLASH_FRAMES.
+@overflow(wrap)
+pub fn splash_draw(p: u64, n: u32, light: f32) needs { std.Unsafe } {
+    let t = n.to_f32() / 60.0f32
+    // The drop hits the word after 0.45 seconds; then the level rises, rocking.
+    let fall = t / 0.45f32
+    let drop = 225.0f32 * fall * fall
+    let level = 305.0f32 - 165.0f32 * splash_ease(0.42, 1.7, t)
+    let rock = 9.0f32 * splash_ease(0.42, 0.7, t) * (1.0f32 - 0.8f32 * splash_ease(0.9, 2.4, t))
+    let drips = [(89.0f32, 58.0f32, 1.25f32), (222.0f32, 34.0f32, 1.5f32), (322.0f32, 78.0f32, 1.15f32), (436.0f32, 42.0f32, 1.4f32), (530.0f32, 64.0f32, 1.3f32)]
+    let ends: [f32; 5] = [0.0f32; 5]
+    for k in 0..5u64 { ends[k] = 283.0f32 + drips[k].1 * splash_ease(drips[k].2, drips[k].2 + 1.7f32, t) }
+    let f = p + SPLASH_FIELD
+    for y in 0..SPLASH_H {
+        let py = y.to_f32()
+        for x in 0..SPLASH_W {
+            let px = x.to_f32()
+            let at = (y * SPLASH_W + x).to_u64() * 4
+            let d = ldf(p + SPLASH_WORD + at)
+            if fall < 1.0f32 {
+                let q = splash_drop(px, py, drop)
+                if q < d { d = q }
+            }
+            if py > 270.0f32 {
+                for k in 0..5u64 {
+                    let ax = drips[k].0
+                    if std.f32.abs(px - ax) < 40.0f32 && ends[k] > 283.5f32 {
+                        d = splash_melt(d, splash_line(px, py, ax, 280.0, ax, ends[k]) - 3.4f32, 14.0)
+                        d = splash_melt(d, splash_line(px, py, ax, ends[k], ax, ends[k]) - 6.0f32, 8.0)
+                    }
+                }
+            }
+            stf(f + at, d)
+        }
+    }
+    let small = splash_ease(0.9, 1.6, t)
+    let flash = if t < 0.45f32 { 0.0f32 } else { splash_unit(1.0f32 - (t - 0.45f32) / 0.7f32) }
+    for y in 0..SPLASH_H {
+        let py = y.to_f32()
+        for x in 0..SPLASH_W {
+            let px = x.to_f32()
+            let at = (y * SPLASH_W + x).to_u64() * 4
+            let d = ldf(f + at)
+            let ox = (px - 320.0f32) / 400.0f32
+            let oy = (py - 225.0f32) / 300.0f32
+            let glow = splash_unit(1.0f32 - ox * ox - oy * oy)
+            let red = 0.02f32 + glow * (0.07f32 + 0.16f32 * flash)
+            let green = 0.012f32 + glow * 0.008f32
+            let blue = 0.02f32 + glow * 0.016f32
+            // Light spilling around the liquid.
+            let near = splash_unit(1.0f32 - d / 26.0f32)
+            red += near * near * 0.16f32 * splash_ease(0.42, 1.7, t)
+            if d < 1.0f32 && x > 0 && y > 0 && x < SPLASH_W - 1 && y < SPLASH_H - 1 {
+                let cover = splash_unit(1.0f32 - d)
+                let gx = ldf(f + at + 4) - ldf(f + at - 4)
+                let gy = ldf(f + at + 2560) - ldf(f + at - 2560)
+                let inside = splash_unit((0.0f32 - d) / 13.0f32)
+                let slope = 1.0f32 - inside
+                let top = level + rock * std.f32.sin(px * 0.021f32 + t * 7.0f32) + rock * 0.4f32 * std.f32.sin(px * 0.047f32 - t * 9.0f32)
+                let wet = splash_unit((py - top) * 0.5f32)
+                if fall < 1.0f32 && std.f32.abs(px - 320.0f32) < 14.0f32 { wet = std.num.max(wet, splash_unit(1.0f32 - splash_drop(px, py, drop))) }
+                // Lit from the upper left.
+                let lit = splash_unit(0.0f32 - (gx * 0.45f32 + gy * 0.85f32) * 0.5f32) * slope
+                let shine = lit * lit * lit * lit * lit * lit
+                let body = 0.48f32 + 0.30f32 * inside - 0.22f32 * splash_unit((py - 165.0f32) / 200.0f32)
+                let edge = splash_unit(1.0f32 - std.f32.abs(py - top) / 4.0f32) * 0.35f32
+                let glass = 0.05f32 + 0.16f32 * slope * slope
+                let lr = glass + (body + lit * 0.25f32 + shine * 0.9f32 + edge - glass) * wet
+                let lg = glass * 0.75f32 + (0.015f32 + shine * 0.8f32 + edge * 0.25f32 - glass * 0.75f32) * wet
+                let lb = glass * 0.8f32 + (0.04f32 + shine * 0.8f32 + edge * 0.25f32 - glass * 0.8f32) * wet
+                red += (lr - red) * cover
+                green += (lg - green) * cover
+                blue += (lb - blue) * cover
+            }
+            let ink = splash_unit(0.5f32 - ldf(p + SPLASH_TEXT + at)) * small * 0.85f32
+            red += (0.95f32 - red) * ink
+            green += (0.90f32 - green) * ink
+            blue += (0.90f32 - blue) * ink
+            st32(p + at, splash_byte(red * light) | splash_byte(green * light) << 8 | splash_byte(blue * light) << 16 | 0xFF00_0000)
+        }
+    }
+}
+
+/// Whether the machine shows anything but black yet.
+@overflow(wrap)
+pub fn showing(c: Cpu) -> bool needs { std.Unsafe } {
+    let (at, w, h, stride) = display(c)
+    if w == 0 || h == 0 || at + stride * h > RAM_SIZE { return false }
+    let bright: u32 = 0
+    for y in 0..h / 4 {
+        for x in 0..w / 4 { if ld8(c.mem + (at + y * 4 * stride + x * 8).to_u64()) > 28 { bright += 1 } }
+    }
+    bright > 8
+}
