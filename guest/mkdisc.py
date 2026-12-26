@@ -1,12 +1,13 @@
-"""mkdisc.py APPLOADER.bin PROGRAM.dol OUT.iso [REGION]: builds a GameCube disc image.
+"""mkdisc.py APPLOADER.bin PROGRAM.dol OUT.iso [REGION [NUMBER]]: builds a GameCube disc image.
 
 The image holds pseudo-random data, zeros, padding from the generator real discs use, and ADPCM
 streams at 16 MiB, so every path of a compressed image reader gets used."""
 import random, struct, sys
 app, dol, out = (open(p, "rb").read() for p in sys.argv[1:3]) if False else (open(sys.argv[1], "rb").read(), open(sys.argv[2], "rb").read(), sys.argv[3])
 region = sys.argv[4] if len(sys.argv) > 4 else "E"
+number = int(sys.argv[5]) if len(sys.argv) > 5 else 0
 SIZE = 0x1800000
-rng = random.Random(7)
+rng = random.Random(7 + number)
 img = bytearray(SIZE)
 
 def junk(seed, skip, n):
@@ -42,6 +43,7 @@ for base, blocks in ((0x1000000, 0x1000), (0x1040000, 0x800)):
         img[base + b * 32:base + b * 32 + 32] = h + h + rng.randbytes(28)
 img[0:6] = b"DBL" + region.encode() + b"00"
 struct.pack_into(">I", img, 0x1C, 0xC2339F3D)
+img[6] = number
 img[8] = 1
 img[0x20:0x2E] = b"disc drive test"[:14]
 fst = struct.pack(">III", 0x01000000, 0, 2) + struct.pack(">III", 0, 0x100000, 0x20000) + b"data.bin\0"

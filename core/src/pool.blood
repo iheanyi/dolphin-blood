@@ -38,7 +38,10 @@ pub extern service Pool {
     fn view_map(mem: u64, ea: u32, at: u32, len: u64, writable: i32) -> i32 = "host_arena_map";
     fn zero_again(p: u64, len: u64) -> i32 = "host_zero_again";
 }
-pub extern service PoolSym { @c_symbol("gekko_work") fn work() -> std.ffi.CFn<fn(u64, u64, u32, u32)>; }
+pub extern service PoolSym {
+    @c_symbol("gekko_work") fn work() -> std.ffi.CFn<fn(u64, u64, u32, u32)>;
+    @c_symbol("gekko_read") fn read() -> std.ffi.CFn<fn(u64, u64, u32, u32)>;
+}
 
 pub const G_QUEUE: u64 = G_WORK + 0x4CA8 // host address of the queue, or 0 to draw on the machine's thread
 
@@ -70,6 +73,7 @@ const PIPELINE: [(u64, u64); 11] = [
 /// Starts `n` workers, or a number that suits this computer if `n` is 0.
 @overflow(wrap)
 pub fn gpu_threads(c: Cpu, n: u32) needs { std.Unsafe, Host, Pool, PoolSym } {
+    rt_read_thread(c)
     let count = if n != 0 { std.num.min(n, MOST) } else { limit(Pool.cpus().to_i32() - 3, 0, 7).to_u32() }
     if count == 0 { return }
     let q = Host.zeroed(Q_BLOCKS + BLOCK * count.to_u64())

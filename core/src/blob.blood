@@ -14,11 +14,13 @@ const B_TABLE: u64 = DISC + 40 // CISO block numbers or WIA/RVZ groups
 const B_COUNT: u64 = DISC + 48
 const B_RAW: u64 = DISC + 56 // WIA/RVZ raw data entries
 const B_RAWS: u64 = DISC + 64
-const B_CACHE: u64 = DISC + 72 // the last block decompressed
-const B_HELD: u64 = DISC + 80 // which one, plus one
+const B_CACHE: u64 = DISC + 72 // decoded blocks, see `retail_disc.blood`
+const RT_B_SLOTS: u64 = DISC + 80 // how many
 const B_PACK: u64 = DISC + 88 // WIA/RVZ compression method
 const B_PROPS: u64 = DISC + 96 // and its LZMA properties byte
 const B_EXACT: u64 = DISC + 104 // the image records the disc's true size
+const RT_B_CLOCK: u64 = DISC + 112 // counts uses of the cache
+const RT_B_ASKED: u64 = DISC + 120 // end of what the reader was asked to page in
 
 const K_ISO: u64 = 1
 const K_CISO: u64 = 2
@@ -67,7 +69,7 @@ pub fn blob_open(c: Cpu, p: u64, len: u64) -> bool needs { std.Unsafe, Host } {
     if !is_disc(p, len) { return false }
     put64(c, B_LEN, len)
     put64(c, B_SIZE, len)
-    put64(c, B_HELD, 0)
+    for k in [RT_B_CLOCK, RT_B_ASKED] { put64(c, k, 0) }
     put64(c, B_EXACT, 1)
     let kind = match ld32(p) {
         0x4F53_4943 => K_CISO,
@@ -115,8 +117,7 @@ fn gcz_open(c: Cpu, p: u64, len: u64) -> bool needs { std.Unsafe, Host } {
     put64(c, B_SIZE, ld64(p + 16))
     put64(c, B_BLOCK, size)
     put64(c, B_COUNT, n)
-    put64(c, B_CACHE, Host.zeroed(size))
-    get64(c, B_CACHE) != 0
+    rt_cache_open(c, size)
 }
 
 @overflow(wrap)
@@ -142,11 +143,9 @@ fn wia_open(c: Cpu, p: u64, len: u64) -> bool needs { std.Unsafe, Host } {
     put64(c, B_COUNT, groups)
     let a = Host.zeroed(raws * 24 + 8)
     let b = Host.zeroed(groups * each + 8)
-    let cache = Host.zeroed(chunk)
-    if a == 0 || b == 0 || cache == 0 { return false }
+    if a == 0 || b == 0 || !rt_cache_open(c, chunk) { return false }
     put64(c, B_RAW, a)
     put64(c, B_TABLE, b)
-    put64(c, B_CACHE, cache)
     let r = wia_unpack(c, b64(h + 0xB8), b32(h + 0xC0).to_u64(), raws * 24, pack, 0, 0)
     let g = wia_unpack(c, b64(h + 0xC8), b32(h + 0xD0).to_u64(), groups * each, pack, 0, 0)
     if r.len() != raws * 24 || g.len() != groups * each { return false }
@@ -181,11 +180,17 @@ fn zstd_all(src: [u8], max: u64) -> Vec<u8> fails { BadData } {
     std.compress.zstd.decompress(src, max) catch { _ => fail .Corrupt }
 }
 
-/// Reads disc bytes into host memory. False past the end of the image or if it is damaged.
+/// Reads disc bytes into host memory. False if the image is damaged. Past its end are zeros: many images
+/// were cut off after the last file, and where the disc itself ends is for the drive to know.
 @overflow(wrap)
-pub fn blob_read(c: Cpu, off: u64, n: u64, dst: u64) -> bool needs { std.Unsafe } {
+pub fn blob_read(c: Cpu, off: u64, n: u64, dst: u64) -> bool needs { std.Unsafe, Pool } {
     let size = get64(c, B_SIZE)
-    if off > size || n > size - off { return false }
+    if off > size || n > size - off {
+        note(c, BAD_DISC_READ, (off >> 2).to_u32(), n.to_u32())
+        let part = if off < size { size - off } else { 0 }
+        mem_zero(dst + part, n - part)
+        return part == 0 || blob_read(c, off, part, dst)
+    }
     match get64(c, B_KIND) {
         1 => {
             mem_copy(dst, get64(c, B_FILE) + off, n)
@@ -210,8 +215,9 @@ pub fn blob_read(c: Cpu, off: u64, n: u64, dst: u64) -> bool needs { std.Unsafe 
                         return false
                     }
                 } else {
-                    if !gcz_block(c, k) { return false }
-                    mem_copy(dst + done, get64(c, B_CACHE) + at, part)
+                    let from = rt_block_get(c, k, off + done)
+                    if from == 0 { return false }
+                    mem_copy(dst + done, from + at, part)
                 }
                 done += part
             }
@@ -220,9 +226,9 @@ pub fn blob_read(c: Cpu, off: u64, n: u64, dst: u64) -> bool needs { std.Unsafe 
     }
 }
 
+/// Decodes block `k` of a GCZ to `dst`.
 @overflow(wrap)
-fn gcz_block(c: Cpu, k: u64) -> bool needs { std.Unsafe } {
-    if get64(c, B_HELD) == k + 1 { return true }
+fn gcz_block(c: Cpu, k: u64, dst: u64) -> bool needs { std.Unsafe } {
     let p = get64(c, B_FILE)
     let n = get64(c, B_COUNT)
     let block = get64(c, B_BLOCK)
@@ -233,81 +239,91 @@ fn gcz_block(c: Cpu, k: u64) -> bool needs { std.Unsafe } {
     let to = if k + 1 < n { ld64(p + 32 + (k + 1) * 8) & mask } else { ld64(p + 8) }
     let base = 32 + n * 12
     if to < from || base + to > get64(c, B_LEN) || to - from > block + 64 { return false }
-    put64(c, B_HELD, 0)
     if entry > mask {
         if to - from != block { return false }
-        mem_copy(get64(c, B_CACHE), p + base + from, block)
+        mem_copy(dst, p + base + from, block)
     } else {
         let opt = std.compress.deflate.Options { max_out: block, ..std.compress.deflate.Options.default() }
         let v = std.compress.deflate.inflate_zlib(bytes_at(p + base + from, to - from), opt) catch { _ => return false }
         if v.len() != block { return false }
-        bytes_to(get64(c, B_CACHE), v)
+        bytes_to(dst, v)
     }
-    put64(c, B_HELD, k + 1)
     true
 }
 
 @overflow(wrap)
-fn wia_read(c: Cpu, off: u64, n: u64, dst: u64) -> bool needs { std.Unsafe } {
+fn wia_read(c: Cpu, off: u64, n: u64, dst: u64) -> bool needs { std.Unsafe, Pool } {
     let at = off
     let end = off + n
     while at < end {
+        let to = dst + at - off
         // The first 0x80 bytes are kept in the header.
         if at < 0x80 {
             let part = std.num.min(0x80 - at, end - at)
-            mem_copy(dst + at - off, get64(c, B_FILE) + 0x48 + 0x10 + at, part)
+            mem_copy(to, get64(c, B_FILE) + 0x48 + 0x10 + at, part)
             at += part
             continue
         }
-        let hit = false
-        for k in 0..get64(c, B_RAWS) {
-            let e = get64(c, B_RAW) + k * 24
-            let start = b64(e)
-            let size = b64(e + 8)
-            if at < start || at >= start + size { continue }
-            hit = true
-            let got = wia_group(c, e, start & ~0x7FFFu64, size + (start & 0x7FFF), at, end, dst + at - off)
-            if got == 0 { return false }
-            at += got
-            break
+        let g = rt_wia_find(c, at)
+        if g.end <= at { return false }
+        let part = std.num.min(g.end, end) - at
+        let inside = at - g.start
+        if g.len == 0 {
+            mem_zero(to, part)
+        } else if g.plain {
+            if g.len < g.end - g.start || g.from + g.len > get64(c, B_LEN) { return false }
+            mem_copy(to, get64(c, B_FILE) + g.from + inside, part)
+        } else {
+            let p = rt_block_get(c, g.id, at)
+            if p == 0 { return false }
+            mem_copy(to, p + inside, part)
         }
-        if !hit { return false }
+        at += part
     }
     true
 }
 
-/// Copies what one group holds of `at..end`; returns the bytes copied, 0 if damaged.
+/// Where a WIA/RVZ keeps a stretch of the disc. `plain` data needs no decoding, `len` 0 stands for zeros.
+@derive(Copy) struct Group { id: u64, start: u64, end: u64, base: u64, from: u64, len: u64, pack: u32, packed: u64, plain: bool }
+
+/// The group that holds disc offset `at`; `end` is 0 if there is none.
 @overflow(wrap)
-fn wia_group(c: Cpu, e: u64, start: u64, size: u64, at: u64, end: u64, dst: u64) -> u64 needs { std.Unsafe } {
+fn rt_wia_find(c: Cpu, at: u64) -> Group needs { std.Unsafe } {
+    let none = Group { id: 0, start: 0, end: 0, base: 0, from: 0, len: 0, pack: 0, packed: 0, plain: true }
     let rvz = get64(c, B_KIND) == K_RVZ
     let chunk = get64(c, B_BLOCK)
-    let k = (at - start) / chunk
-    let id = b32(e + 16).to_u64() + k
-    if k >= b32(e + 20).to_u64() || id >= get64(c, B_COUNT) { return 0 }
-    let base = k * chunk
-    let full = std.num.min(chunk, size - base)
-    let inside = at - start - base
-    let part = std.num.min(full - inside, end - at)
-    let g = get64(c, B_TABLE) + id * (if rvz { 12 } else { 8 })
-    let len = b32(g + 4)
-    let pack = get64(c, B_PACK).to_u32()
-    let packed: u64 = 0
-    if rvz {
-        if (len >> 31) == 0 { pack = 0 }
-        len = len & 0x7FFF_FFFF
-        packed = b32(g + 8).to_u64()
+    for r in 0..get64(c, B_RAWS) {
+        let e = get64(c, B_RAW) + r * 24
+        let first = b64(e)
+        let end = first + b64(e + 8)
+        if at < first || at >= end { continue }
+        // Groups are counted from the start of a disc sector.
+        let start = first & ~0x7FFFu64
+        let k = (at - start) / chunk
+        let id = b32(e + 16).to_u64() + k
+        if k >= b32(e + 20).to_u64() || id >= get64(c, B_COUNT) { return none }
+        let g = get64(c, B_TABLE) + id * (if rvz { 12 } else { 8 })
+        let base = k * chunk
+        let len = b32(g + 4)
+        let pack = get64(c, B_PACK).to_u32()
+        let packed: u64 = 0
+        if rvz {
+            if (len >> 31) == 0 { pack = 0 }
+            len = len & 0x7FFF_FFFF
+            packed = b32(g + 8).to_u64()
+        }
+        return Group { id, start: start + base, end: std.num.min(start + base + chunk, end), base, from: b32(g).to_u64() << 2, len: len.to_u64(), pack, packed, plain: len == 0 || pack == 0 && packed == 0 }
     }
-    if len == 0 {
-        mem_zero(dst, part)
-        return part
-    }
-    if get64(c, B_HELD) != id + 1 {
-        put64(c, B_HELD, 0)
-        let v = wia_unpack(c, b32(g).to_u64() << 2, len.to_u64(), full, pack, packed, base)
-        if v.len() != full { return 0 }
-        bytes_to(get64(c, B_CACHE), v)
-        put64(c, B_HELD, id + 1)
-    }
-    mem_copy(dst, get64(c, B_CACHE) + inside, part)
-    part
+    none
+}
+
+/// Decodes the group that holds disc offset `at` to `dst`.
+@overflow(wrap)
+fn rt_wia_block(c: Cpu, at: u64, dst: u64) -> bool needs { std.Unsafe } {
+    let g = rt_wia_find(c, at)
+    let full = g.end - g.start
+    let v = wia_unpack(c, g.from, g.len, full, g.pack, g.packed, g.base)
+    if v.len() != full { return false }
+    bytes_to(dst, v)
+    true
 }
