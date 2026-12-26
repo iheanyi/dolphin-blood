@@ -255,7 +255,7 @@ fn gl_shows(c: Cpu, e: u64, at: u32, high: u32, stride: u32) -> bool needs { std
 /// Shows what `gl_present` drew, on Android and with Metal.
 pub fn gl_shown(c: Cpu) needs { std.Unsafe, Pool } { mtl_via_show_end(get64(c, GL_AT)) }
 /// Draws to `window`, an ANativeWindow, from now on; 0 for none.
-pub fn gl_to_window(window: u64) needs { Pool } { Pool.gl_window(window) }
+pub fn gl_to_window(c: Cpu, window: u64) needs { std.Unsafe, Pool } { glx_window(get64(c, GL_AT), window) }
 /// Draws `at`, an RGBA picture of `wide` by `high`, instead of the console's.
 pub fn gl_present_rgba(c: Cpu, at: u64, wide: u32, high: u32, w: i32, h: i32) -> bool needs { std.Unsafe, Pool } {
     let g = get64(c, GL_AT)

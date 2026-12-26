@@ -133,7 +133,7 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
     while cover != 0 && left > 0 && !gekko.stopped(c) {
         early = early | Front.poll(pads)
         if (early & ASK_QUIT) != 0 { break }
-        gekko.gl_to_window(Front.window())
+        gekko.gl_to_window(c, Front.window())
         if !ready {
             let _ = gekko.app_cheats_run(c, mut cheats)
             gekko.run_jit(mut j, gekko.get(c, gekko.H_FRAMES) + 1)
@@ -182,7 +182,7 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
         }
         skipped = 0
         if gekko.gl_alone(c) {
-            gekko.gl_to_window(Front.window())
+            gekko.gl_to_window(c, Front.window())
             if gekko.gl_present(c, 0, 0) { gekko.gl_shown(c) }
             Front.window_done()
             continue

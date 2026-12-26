@@ -9,4 +9,3 @@
 - A disc read in progress when the lid opens fails; Dolphin completes it.
 - Encrypted Action Replay codes. Gecko writes through a pointer into code already compiled may not take effect.
 - F-Zero GX and PSO saves are tied to a card's serial number and not patched on import. Cards as `fd:N` don't work.
-- Move what is left of `gl.c` to Blood.

@@ -1,0 +1,337 @@
+/// OpenGL as `gldraw.blood` uses it. Everything is found at run time, so nothing has to be linked: OpenGL 4.1
+/// on macOS, OpenGL ES 3 through EGL on Android. With GEKKO_GLES=DIR, a directory holding ANGLE's libEGL and
+/// libGLESv2, macOS uses OpenGL ES too, which is how that path is tested.
+///
+/// All calls come from the machine's thread. `d` is the block below, which `glx_open` makes.
+namespace gekko
+
+pub const GL_GLX: u64 = 104 // in the hardware renderer's block: host address of OpenGL's, or 0
+
+// Functions, by their place in the block.
+const GLX_ACTIVE_TEXTURE: u64 = 0
+const GLX_ATTACH_SHADER: u64 = 8
+const GLX_BEGIN_QUERY: u64 = 16
+const GLX_BIND_BUFFER: u64 = 24
+const GLX_BIND_BUFFER_RANGE: u64 = 32
+const GLX_BIND_FRAMEBUFFER: u64 = 40
+const GLX_BIND_SAMPLER: u64 = 48
+const GLX_BIND_TEXTURE: u64 = 56
+const GLX_BIND_VERTEX_ARRAY: u64 = 64
+const GLX_BLEND_EQUATION: u64 = 72
+const GLX_BLEND_FUNC: u64 = 80
+const GLX_BUFFER_DATA: u64 = 88
+const GLX_CHECK_FRAMEBUFFER: u64 = 96
+const GLX_CLEAR_BUFFER: u64 = 104
+const GLX_COLOR_MASK: u64 = 112
+const GLX_COMPILE_SHADER: u64 = 120
+const GLX_CREATE_PROGRAM: u64 = 128
+const GLX_CREATE_SHADER: u64 = 136
+const GLX_DELETE_PROGRAM: u64 = 144
+const GLX_DELETE_SHADER: u64 = 152
+const GLX_DELETE_TEXTURES: u64 = 160
+const GLX_DEPTH_FUNC: u64 = 168
+const GLX_DEPTH_MASK: u64 = 176
+const GLX_DISABLE: u64 = 184
+const GLX_DRAW_ARRAYS: u64 = 192
+const GLX_ENABLE: u64 = 200
+const GLX_ENABLE_ATTRIBUTE: u64 = 208
+const GLX_END_QUERY: u64 = 216
+const GLX_ATTACH_TEXTURE: u64 = 224
+const GLX_GEN_BUFFERS: u64 = 232
+const GLX_GEN_FRAMEBUFFERS: u64 = 240
+const GLX_GEN_QUERIES: u64 = 248
+const GLX_GEN_SAMPLERS: u64 = 256
+const GLX_GEN_TEXTURES: u64 = 264
+const GLX_GEN_VERTEX_ARRAYS: u64 = 272
+const GLX_GET_ERROR: u64 = 280
+const GLX_GET_INTEGER: u64 = 288
+const GLX_GET_PROGRAM_LOG: u64 = 296
+const GLX_GET_PROGRAM: u64 = 304
+const GLX_GET_QUERY: u64 = 312
+const GLX_GET_SHADER_LOG: u64 = 320
+const GLX_GET_SHADER: u64 = 328
+const GLX_GET_STRING: u64 = 336
+const GLX_GET_STRING_I: u64 = 344
+const GLX_GET_BLOCK: u64 = 352
+const GLX_GET_UNIFORM: u64 = 360
+const GLX_LINK_PROGRAM: u64 = 368
+const GLX_MAP_BUFFER: u64 = 376
+const GLX_PIXEL_STORE: u64 = 384
+const GLX_READ_PIXELS: u64 = 392
+const GLX_SAMPLER_I: u64 = 400
+const GLX_SAMPLER_F: u64 = 408
+const GLX_SCISSOR: u64 = 416
+const GLX_SHADER_SOURCE: u64 = 424
+const GLX_TEX_IMAGE: u64 = 432
+const GLX_TEX_PARAMETER: u64 = 440
+const GLX_TEX_SUB_IMAGE: u64 = 448
+const GLX_UNIFORM_1I: u64 = 456
+const GLX_UNIFORM_4F: u64 = 464
+const GLX_UNIFORM_4I: u64 = 472
+const GLX_BLOCK_BINDING: u64 = 480
+const GLX_UNMAP_BUFFER: u64 = 488
+const GLX_USE_PROGRAM: u64 = 496
+const GLX_ATTRIBUTE: u64 = 504
+const GLX_VIEWPORT: u64 = 512
+const GLX_NEEDED: u64 = 65 // the ones after these may be missing
+const GLX_LOGIC_OP: u64 = 520
+const GLX_TEXTURE_BARRIER: u64 = 528
+const GLX_GET_BINARY: u64 = 536
+const GLX_BINARY: u64 = 544
+const GLX_PROGRAM_PARAMETER: u64 = 552
+const GLX_NAMES: [(u64, str); 70] = [
+    (GLX_ACTIVE_TEXTURE, "ActiveTexture"), (GLX_ATTACH_SHADER, "AttachShader"), (GLX_BEGIN_QUERY, "BeginQuery"),
+    (GLX_BIND_BUFFER, "BindBuffer"), (GLX_BIND_BUFFER_RANGE, "BindBufferRange"), (GLX_BIND_FRAMEBUFFER, "BindFramebuffer"),
+    (GLX_BIND_SAMPLER, "BindSampler"), (GLX_BIND_TEXTURE, "BindTexture"), (GLX_BIND_VERTEX_ARRAY, "BindVertexArray"),
+    (GLX_BLEND_EQUATION, "BlendEquationSeparate"), (GLX_BLEND_FUNC, "BlendFuncSeparate"), (GLX_BUFFER_DATA, "BufferData"),
+    (GLX_CHECK_FRAMEBUFFER, "CheckFramebufferStatus"), (GLX_CLEAR_BUFFER, "ClearBufferfv"), (GLX_COLOR_MASK, "ColorMask"),
+    (GLX_COMPILE_SHADER, "CompileShader"), (GLX_CREATE_PROGRAM, "CreateProgram"), (GLX_CREATE_SHADER, "CreateShader"),
+    (GLX_DELETE_PROGRAM, "DeleteProgram"), (GLX_DELETE_SHADER, "DeleteShader"), (GLX_DELETE_TEXTURES, "DeleteTextures"),
+    (GLX_DEPTH_FUNC, "DepthFunc"), (GLX_DEPTH_MASK, "DepthMask"), (GLX_DISABLE, "Disable"), (GLX_DRAW_ARRAYS, "DrawArrays"),
+    (GLX_ENABLE, "Enable"), (GLX_ENABLE_ATTRIBUTE, "EnableVertexAttribArray"), (GLX_END_QUERY, "EndQuery"),
+    (GLX_ATTACH_TEXTURE, "FramebufferTexture2D"), (GLX_GEN_BUFFERS, "GenBuffers"), (GLX_GEN_FRAMEBUFFERS, "GenFramebuffers"),
+    (GLX_GEN_QUERIES, "GenQueries"), (GLX_GEN_SAMPLERS, "GenSamplers"), (GLX_GEN_TEXTURES, "GenTextures"),
+    (GLX_GEN_VERTEX_ARRAYS, "GenVertexArrays"), (GLX_GET_ERROR, "GetError"), (GLX_GET_INTEGER, "GetIntegerv"),
+    (GLX_GET_PROGRAM_LOG, "GetProgramInfoLog"), (GLX_GET_PROGRAM, "GetProgramiv"), (GLX_GET_QUERY, "GetQueryObjectuiv"),
+    (GLX_GET_SHADER_LOG, "GetShaderInfoLog"), (GLX_GET_SHADER, "GetShaderiv"), (GLX_GET_STRING, "GetString"),
+    (GLX_GET_STRING_I, "GetStringi"), (GLX_GET_BLOCK, "GetUniformBlockIndex"), (GLX_GET_UNIFORM, "GetUniformLocation"),
+    (GLX_LINK_PROGRAM, "LinkProgram"), (GLX_MAP_BUFFER, "MapBufferRange"), (GLX_PIXEL_STORE, "PixelStorei"),
+    (GLX_READ_PIXELS, "ReadPixels"), (GLX_SAMPLER_I, "SamplerParameteri"), (GLX_SAMPLER_F, "SamplerParameterf"),
+    (GLX_SCISSOR, "Scissor"), (GLX_SHADER_SOURCE, "ShaderSource"), (GLX_TEX_IMAGE, "TexImage2D"),
+    (GLX_TEX_PARAMETER, "TexParameteri"), (GLX_TEX_SUB_IMAGE, "TexSubImage2D"), (GLX_UNIFORM_1I, "Uniform1i"),
+    (GLX_UNIFORM_4F, "Uniform4f"), (GLX_UNIFORM_4I, "Uniform4i"), (GLX_BLOCK_BINDING, "UniformBlockBinding"),
+    (GLX_UNMAP_BUFFER, "UnmapBuffer"), (GLX_USE_PROGRAM, "UseProgram"), (GLX_ATTRIBUTE, "VertexAttribPointer"),
+    (GLX_VIEWPORT, "Viewport"), (GLX_LOGIC_OP, "LogicOp"), (GLX_TEXTURE_BARRIER, "TextureBarrierNV"),
+    (GLX_GET_BINARY, "GetProgramBinary"), (GLX_BINARY, "ProgramBinary"), (GLX_PROGRAM_PARAMETER, "ProgramParameteri"),
+]
+// EGL: the same, found by `glx_open_egl`.
+const GLX_EGL: u64 = 0x240
+const GLX_EGL_PROC: u64 = GLX_EGL
+const GLX_EGL_DISPLAY: u64 = GLX_EGL + 8
+const GLX_EGL_INIT: u64 = GLX_EGL + 16
+const GLX_EGL_CHOOSE: u64 = GLX_EGL + 24
+const GLX_EGL_CONTEXT: u64 = GLX_EGL + 32
+const GLX_EGL_PBUFFER: u64 = GLX_EGL + 40
+const GLX_EGL_WINDOW: u64 = GLX_EGL + 48
+const GLX_EGL_CURRENT: u64 = GLX_EGL + 56
+const GLX_EGL_SWAP: u64 = GLX_EGL + 64
+const GLX_EGL_DESTROY: u64 = GLX_EGL + 72
+const GLX_EGL_SURFACE_ASK: u64 = GLX_EGL + 80
+const GLX_EGL_INTERVAL: u64 = GLX_EGL + 88
+const GLX_EGL_CONFIG_ASK: u64 = GLX_EGL + 96
+const GLX_EGL_NAMES: [(u64, str); 13] = [
+    (GLX_EGL_PROC, "GetProcAddress"), (GLX_EGL_DISPLAY, "GetDisplay"), (GLX_EGL_INIT, "Initialize"), (GLX_EGL_CHOOSE, "ChooseConfig"),
+    (GLX_EGL_CONTEXT, "CreateContext"), (GLX_EGL_PBUFFER, "CreatePbufferSurface"), (GLX_EGL_WINDOW, "CreateWindowSurface"),
+    (GLX_EGL_CURRENT, "MakeCurrent"), (GLX_EGL_SWAP, "SwapBuffers"), (GLX_EGL_DESTROY, "DestroySurface"),
+    (GLX_EGL_SURFACE_ASK, "QuerySurface"), (GLX_EGL_INTERVAL, "SwapInterval"), (GLX_EGL_CONFIG_ASK, "GetConfigAttrib"),
+]
+
+// The rest of the block. Numbers are u32 unless they say otherwise.
+const GLD_LIBRARY: u64 = 0x300 // u64
+const GLD_DISPLAY: u64 = 0x308 // u64, EGL's display, configuration, context, surface, first surface and window
+const GLD_CONFIG: u64 = 0x310
+const GLD_CONTEXT: u64 = 0x318
+const GLD_SURFACE: u64 = 0x320
+const GLD_NOWHERE: u64 = 0x328
+const GLD_WINDOW: u64 = 0x330
+const GLD_LOG: u64 = 0x338 // u64, Android's __android_log_write
+const GLD_CAPS: u64 = 0x340
+const GLD_HIDDEN: u64 = 0x344 // the context is one made here
+const GLD_OUT: u64 = 0x380 // up to 16 numbers for or from OpenGL
+const GLD_WORDS: u64 = 0x400 // options for EGL and CGL
+const GLD_NAME: u64 = 0x1000 // a name, ending in 0
+const GLD_NAME_ROOM: u64 = 0x1000
+
+// Capabilities, after those `gl.blood` cares about. GLC_FETCH is that a shader can read the pixel it is about to
+// write, GLC_DUAL that it can give the blender a second colour and GLC_CLAMP that depth is clamped, not clipped.
+const GLC_BINARY: u32 = 32 // compiled programs can be saved
+const GLC_COUNT: u32 = 64 // queries count pixels instead of only noticing them
+const GLC_BARRIER: u32 = 128 // GLC_FETCH by way of a texture, one triangle at a time
+
+// ---- Calls ----------------------------------------------------------------------------------------
+
+@inline(always) fn glx0(d: u64, f: u64) needs { std.Unsafe, Pool } { Pool.glx_0(ld64(d + f)) }
+@inline(always) fn glx1(d: u64, f: u64, a: u32) needs { std.Unsafe, Pool } { Pool.glx_1(ld64(d + f), a) }
+@inline(always) fn glx2(d: u64, f: u64, a: u32, b: u32) needs { std.Unsafe, Pool } { Pool.glx_2(ld64(d + f), a, b) }
+@inline(always) fn glx3(d: u64, f: u64, a: u32, b: u32, c: u32) needs { std.Unsafe, Pool } { Pool.glx_3(ld64(d + f), a, b, c) }
+@inline(always) fn glx4(d: u64, f: u64, a: u32, b: u32, c: u32, e: u32) needs { std.Unsafe, Pool } { Pool.glx_4(ld64(d + f), a, b, c, e) }
+/// Scissor and Viewport.
+@inline(always) fn glx_area(d: u64, f: u64, x: i32, y: i32, w: i32, h: i32) needs { std.Unsafe, Pool } { Pool.glx_4(ld64(d + f), x.to_u32(), y.to_u32(), w.to_u32(), h.to_u32()) }
+@inline(always) fn glx_4i(d: u64, at: u32, x: i32, y: i32, z: i32, w: i32) needs { std.Unsafe, Pool } { Pool.glx_5(ld64(d + GLX_UNIFORM_4I), at, x.to_u32(), y.to_u32(), z.to_u32(), w.to_u32()) }
+@inline(always) fn glx_4f(d: u64, at: u32, x: f32, y: f32, z: f32, w: f32) needs { std.Unsafe, Pool } { Pool.glx_4f(ld64(d + GLX_UNIFORM_4F), at, x, y, z, w) }
+/// Makes one object with one of the Gen functions.
+fn glx_make(d: u64, f: u64) -> u32 needs { std.Unsafe, Pool } {
+    Pool.glx_1p(ld64(d + f), 1, d + GLD_OUT)
+    ld32(d + GLD_OUT)
+}
+fn glx_integer(d: u64, what: u32) -> u32 needs { std.Unsafe, Pool } {
+    st32(d + GLD_OUT, 0)
+    Pool.glx_1p(ld64(d + GLX_GET_INTEGER), what, d + GLD_OUT)
+    ld32(d + GLD_OUT)
+}
+/// Asks one of the functions about a shader, program or query.
+fn glx_ask(d: u64, f: u64, of: u32, what: u32) -> u32 needs { std.Unsafe, Pool } {
+    st32(d + GLD_OUT, 0)
+    Pool.glx_2p(ld64(d + f), of, what, d + GLD_OUT)
+    ld32(d + GLD_OUT)
+}
+fn glx_clear_to(d: u64, what: u32, r: f32, g: f32, b: f32, a: f32) needs { std.Unsafe, Pool } {
+    stf(d + GLD_OUT, r)
+    stf(d + GLD_OUT + 4, g)
+    stf(d + GLD_OUT + 8, b)
+    stf(d + GLD_OUT + 12, a)
+    Pool.glx_2p(ld64(d + GLX_CLEAR_BUFFER), what, 0, d + GLD_OUT)
+}
+@inline(always) fn glx_error(d: u64) -> u32 needs { std.Unsafe, Pool } { Pool.glx_0u(ld64(d + GLX_GET_ERROR)) }
+
+// ---- Text -----------------------------------------------------------------------------------------
+
+/// `s` with a 0 after it, until the next call.
+@overflow(wrap)
+fn glx_name(d: u64, s: str) -> u64 needs { std.Unsafe, Pool } {
+    let b = std.bytes.of_str(s)
+    let n = std.num.min(b.len(), GLD_NAME_ROOM - 1)
+    Pool.glx_put(d + GLD_NAME, b[0..n])
+    st8(d + GLD_NAME + n, 0)
+    d + GLD_NAME
+}
+@overflow(wrap)
+fn glx_text(p: u64) -> str needs { std.Unsafe } {
+    let b: Vec<u8> = []
+    if p == 0 { return "" }
+    while ld8(p + b.len()) != 0 { b.push(ld8(p + b.len())) }
+    std.text.from_utf8_lossy(b)
+}
+/// Lower case, without zeros in front.
+@overflow(wrap)
+fn glx_hex(v: u32) -> str {
+    let n: u64 = 7
+    while n > 0 && v >> ((7 - n) * 4).to_u32() >> 4 != 0 { n -= 1 }
+    let s = hex8(v)
+    s[n..].clone()
+}
+fn glx_env(name: std.ffi.CStr) -> Option<str> needs { std.Unsafe, Pool } {
+    let p = Pool.glx_env(name)
+    if p == 0 { .None } else { .Some(glx_text(p)) }
+}
+/// Writes a line to the game's log and the terminal, or Android's log.
+fn glx_tell(d: u64, s: str) needs { std.Unsafe, Pool } {
+    Pool.glx_log(std.bytes.of_str(s))
+    if std.os.target() is .MacOs {
+        let _ = Pool.glx_print(2, std.bytes.of_str("$s\n"))
+        return
+    }
+    if ld64(d + GLD_LOG) == 0 {
+        let library = Pool.glx_library(glx_name(d, "liblog.so"), 2)
+        st64(d + GLD_LOG, Pool.glx_symbol(library, glx_name(d, "__android_log_write")))
+    }
+    if ld64(d + GLD_LOG) != 0 {
+        Pool.glx_put(d + GLD_WORDS, std.bytes.of_str("dolphin-blood\0"))
+        let _ = Pool.glx_android_log(ld64(d + GLD_LOG), 4, d + GLD_WORDS, glx_name(d, s))
+    }
+}
+
+// ---- Context --------------------------------------------------------------------------------------
+
+fn glx_find(d: u64, name: str) -> u64 needs { std.Unsafe, Pool } {
+    let p = if ld64(d + GLD_LIBRARY) != 0 { Pool.glx_symbol(ld64(d + GLD_LIBRARY), glx_name(d, name)) } else { 0 }
+    if p != 0 || ld64(d + GLX_EGL_PROC) == 0 { p } else { Pool.egl_1(ld64(d + GLX_EGL_PROC), glx_name(d, name)) }
+}
+/// Finds all functions, or says which one is missing.
+@overflow(wrap)
+fn glx_find_all(d: u64) -> bool needs { std.Unsafe, Pool } {
+    for n in GLX_NAMES {
+        let p = glx_find(d, "gl${n.1}")
+        if p == 0 && n.0 < GLX_NEEDED * 8 {
+            glx_tell(d, "gl: no gl${n.1}")
+            return false
+        }
+        st64(d + n.0, p)
+    }
+    true
+}
+@overflow(wrap)
+fn glx_words(d: u64, at: u64, words: [i32]) -> u64 needs { std.Unsafe } {
+    let p = d + GLD_WORDS + at
+    for k in 0..words.len() { st32(p + k * 4, words[k].to_u32()) }
+    p
+}
+
+/// Makes an OpenGL ES 3 context that draws nowhere yet.
+@overflow(wrap)
+fn glx_open_egl(d: u64, dir: str) -> bool needs { std.Unsafe, Pool } {
+    let mac = std.os.target() is .MacOs
+    let library = Pool.glx_library(glx_name(d, if mac { "$dir/libEGL.dylib" } else { "libEGL.so" }), 2)
+    st64(d + GLD_LIBRARY, Pool.glx_library(glx_name(d, if mac { "$dir/libGLESv2.dylib" } else { "libGLESv3.so" }), 2))
+    if library == 0 || ld64(d + GLD_LIBRARY) == 0 { return false }
+    for n in GLX_EGL_NAMES { st64(d + n.0, Pool.glx_symbol(library, glx_name(d, "egl${n.1}"))) }
+    let platform = if mac { Pool.egl_1(ld64(d + GLX_EGL_PROC), glx_name(d, "eglGetPlatformDisplayEXT")) } else { 0 }
+    // ANGLE on top of Metal.
+    let display = if platform != 0 { Pool.egl_platform(platform, 0x3202, 0, glx_words(d, 0, [0x3203, 0x3489, 0x3038])) } else { Pool.egl_1(ld64(d + GLX_EGL_DISPLAY), 0) }
+    st64(d + GLD_DISPLAY, display)
+    if display == 0 || Pool.egl_3u(ld64(d + GLX_EGL_INIT), display, d + GLD_OUT, d + GLD_OUT + 4) == 0 { return false }
+    // Window and off-screen surfaces, OpenGL ES 3, 8 bits per colour.
+    let want = glx_words(d, 0, [0x3033, 5, 0x3040, 0x40, 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3038])
+    let version = glx_words(d, 0x40, [0x3098, 3, 0x3038])
+    let small = glx_words(d, 0x60, [0x3057, 16, 0x3056, 16, 0x3038])
+    let all = d + GLD_WORDS + 0x100
+    st32(d + GLD_OUT, 0)
+    if Pool.egl_choose(ld64(d + GLX_EGL_CHOOSE), display, want, all, 64, d + GLD_OUT) == 0 || ld32(d + GLD_OUT).to_i32() < 1 { return false }
+    // The deepest come first, but the picture has 8 bits per colour.
+    let config = ld64(all)
+    for i in 0..ld32(d + GLD_OUT).to_u64() {
+        let this = ld64(all + i * 8)
+        st64(d + GLD_OUT + 8, 0)
+        let _ = Pool.egl_ask(ld64(d + GLX_EGL_CONFIG_ASK), display, this, 0x3024, d + GLD_OUT + 8)
+        let _ = Pool.egl_ask(ld64(d + GLX_EGL_CONFIG_ASK), display, this, 0x3031, d + GLD_OUT + 12)
+        if ld32(d + GLD_OUT + 8) == 8 && ld32(d + GLD_OUT + 12) == 0 {
+            config = this
+            break
+        }
+    }
+    st64(d + GLD_CONFIG, config)
+    st64(d + GLD_CONTEXT, Pool.egl_4(ld64(d + GLX_EGL_CONTEXT), display, config, 0, version))
+    st64(d + GLD_SURFACE, Pool.egl_3(ld64(d + GLX_EGL_PBUFFER), display, config, small))
+    st64(d + GLD_NOWHERE, ld64(d + GLD_SURFACE))
+    ld64(d + GLD_CONTEXT) != 0 && glx_current(d)
+}
+fn glx_current(d: u64) -> bool needs { std.Unsafe, Pool } {
+    let s = ld64(d + GLD_SURFACE)
+    Pool.egl_4u(ld64(d + GLX_EGL_CURRENT), ld64(d + GLD_DISPLAY), s, s, ld64(d + GLD_CONTEXT)) != 0
+}
+/// Makes a hidden OpenGL 4.1 context on macOS.
+@overflow(wrap)
+fn glx_open_cgl(d: u64) -> bool needs { std.Unsafe, Pool } {
+    // The core profile of version 4.1, accelerated.
+    let want = glx_words(d, 0, [99, 0x4100, 73, 0])
+    let out = d + GLD_WORDS + 0x40
+    let wrong = Pool.egl_3u(glx_find(d, "CGLChoosePixelFormat"), want, out, d + GLD_OUT)
+    if wrong != 0 || ld64(out) == 0 { return false }
+    if Pool.egl_3u(glx_find(d, "CGLCreateContext"), ld64(out), 0, out + 8) != 0 { return false }
+    Pool.egl_1u(glx_find(d, "CGLSetCurrentContext"), ld64(out + 8)) == 0
+}
+/// Finds OpenGL and all its functions: `how` is 0 to make a hidden context and 1 to use the thread's.
+fn glx_connect(d: u64, how: u32) -> bool needs { std.Unsafe, Pool } {
+    st32(d + GLD_HIDDEN, if how == 0 { 1 } else { 0 })
+    if !(std.os.target() is .MacOs) { return (how != 0 || glx_open_egl(d, "")) && glx_find_all(d) }
+    if how == 0 {
+        if glx_env(c"GEKKO_GLES") is .Some(dir) { return glx_open_egl(d, dir) && glx_find_all(d) }
+    }
+    st64(d + GLD_LIBRARY, Pool.glx_library(glx_name(d, "/System/Library/Frameworks/OpenGL.framework/OpenGL"), 2))
+    ld64(d + GLD_LIBRARY) != 0 && (how != 0 || glx_open_cgl(d)) && glx_find_all(d)
+}
+
+/// Draws the next pictures to an ANativeWindow, or nowhere if it is 0.
+fn glx_window(g: u64, window: u64) needs { std.Unsafe, Pool } {
+    let d = ld64(g + GL_GLX)
+    let display = ld64(d + GLD_DISPLAY)
+    if display == 0 || ld64(d + GLD_WINDOW) == window { return }
+    let next = if window != 0 { Pool.egl_4(ld64(d + GLX_EGL_WINDOW), display, ld64(d + GLD_CONFIG), window, 0) } else { 0 }
+    let was = if ld64(d + GLD_WINDOW) != 0 { ld64(d + GLD_SURFACE) } else { 0 }
+    st64(d + GLD_SURFACE, if next != 0 { next } else { ld64(d + GLD_NOWHERE) })
+    st64(d + GLD_WINDOW, if next != 0 { window } else { 0 })
+    let _ = glx_current(d)
+    if was != 0 { let _ = Pool.egl_2u(ld64(d + GLX_EGL_DESTROY), display, was) }
+    // The machine keeps time itself.
+    if next != 0 { let _ = Pool.egl_interval(ld64(d + GLX_EGL_INTERVAL), display, 0) }
+}
