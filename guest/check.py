@@ -69,6 +69,8 @@ for region in 'ntsc', 'pal':
               '--sram', os.path.join(tmp, f'sram_{region}'), dol('iotest.dol'))
     # Three results depend on the time of day, and one timing on when the machine started.
     compare(f'devices, {region}', ref(f'io_{region}.txt.gz'), got, known=('d0164', 'd0165', 'd0166'), slack=1)
+# Dolphin's interpreter: its translator gives one other sum (d005f).
+compare('gather pipe aimed at memory', ref('gather.txt.gz'), run('--fields', 60, dol('gathertest.dol')))
 # Seek times depend on where the last read ended to the nearest sector, hence the slack.
 # The discs aren't in the repository, only the programs on them.
 for args in [('disctest.dol', 'disctest.iso'), ('swaptest.dol', 'swap0.iso', 'E', '0'), ('swaptest.dol', 'swap1.iso', 'E', '1'), ('cheattest.dol', 'cheattest.iso', 'E')] + [('boottest.dol', f'boot{r}.iso', r) for r in 'EJP']:
@@ -107,7 +109,8 @@ report('blank cards', got == [(128, 128, 0), (128, 128, 1), (16, 16, 0), (4, 4, 
 r = random.Random(3)
 gci = bytearray(b'GZZE01\xff\0' + b'a save'.ljust(32, b'\0') + r.randbytes(24)) + r.randbytes(5 * 0x2000)
 gci[0x38:0x3A] = b'\0\5'
-save = os.path.join(tmp, 'a.gci'); open(save, 'wb').write(gci)
+save = os.path.join(tmp, 'a.gci')
+save = os.path.join(tmp, 'hle.sav'); open(save, 'wb').write(gci)
 first = blank('bootE.iso', 'GZZE01', '--import-save', save, '--export-saves', os.path.join(tmp, 'out'))
 again = blank('bootE.iso', 'GZZE01', '--import-save', save)
 back = bytearray(open(os.path.join(tmp, 'out0.gci'), 'rb').read()); back[0x36:0x38] = gci[0x36:0x38]
@@ -130,7 +133,12 @@ for name, args in ('off', []), ('on', ['--mmu']):
     t = run(*args, '--lockstep', 15000000, dol('mmutest.dol'))
     report(f'MMU {name}, translator against interpreter', runs[0] == runs[1] and 'lockstep ok' in t, t.strip().splitlines()[-1][:120])
 a, b = lines(ref('gx.txt.gz')), lines(run(dol('gxtest.dol')))
+a, b = bench(ref('hle.txt.gz')), bench(run('--fields', 60000, '--load-state', save, dol('hletest.dol')))
 bad = sorted(k for k in a if a[k] != b.get(k))
+bad = [k for k in sw if ours.get(k) not in (sw[k], metal[k])]
+bad = [k for k in sw if ours[k] != gl.get(k) and k not in ('d001c', 'd0092')]
+bad = [k for k in sw if not near(gl.get(k, 0), fast.get(k, 99)) and k not in ('d00d7', 'd00d8')]
+bad = [k for k in far if s[k][2] == 0]
 report('graphics', len(a) == 12500 and len(bad) <= 2, f'{len(a)} hashes, {len(bad)} differ {bad[:6]} (2 known)')
 
 # What a renderer hands back to the processor. Dolphin's software renderer ignores pixels written by the
@@ -139,14 +147,11 @@ report('graphics', len(a) == 12500 and len(bad) <= 2, f'{len(a)} hashes, {len(ba
 # texture, its software renderer has red and blue the other way round from Metal, and ours is as Metal but for
 # the rounding.
 sw, metal, ours, gl, fast = (bench(t) for t in (ref('gl_sw.txt.gz'), ref('gl_metal.txt.gz'), *(run('--fields', 900, '--renderer', r, dol('gltest.dol')) for r in ('software', 'gl', 'gl-fast'))))
-bad = [k for k in sw if ours.get(k) not in (sw[k], metal[k])]
 report('framebuffer access', len(sw) == 236 and len(bad) == len(set(bad) & {'d006a', 'd006c', 'd00a4', 'd00ae', 'd00e0', 'd00e2', 'd0060', 'd0061', 'd0062', 'd00d6', 'd00d7', 'd00d8'}), f'{len(sw)} results, {len(bad)} differ')
 # A GPU doesn't count what arrives at the early depth test, only what passes.
-bad = [k for k in sw if ours[k] != gl.get(k) and k not in ('d001c', 'd0092')]
 report('framebuffer access, OpenGL', not bad, f'{len(bad)} differ from the software renderer {bad[:6]}')
 def near(a, b): return abs(a - b) <= 1 or all(abs((a >> s & 255) - (b >> s & 255)) <= 1 for s in (0, 8, 16, 24))
 # In fast mode depths round differently: two pixels show 0x400000, dithered to 6 bits, instead of 0x3fffff.
-bad = [k for k in sw if not near(gl.get(k, 0), fast.get(k, 99)) and k not in ('d00d7', 'd00d8')]
 report('framebuffer access, fast OpenGL', not bad, f'{len(bad)} differ by more than one step {bad[:6]}')
 
 # Every scene of the graphics test drawn by both renderers and compared at each copy, five to a scene. A scene
@@ -162,7 +167,6 @@ def scenes(text):
     return out
 s = scenes(run('--renderer', 'both', dol('gxtest.dol')))
 far = [k for k, o in sorted(s.items()) if max(o[:2]) >= .01]
-bad = [k for k in far if s[k][2] == 0]
 report('graphics, OpenGL', len(s) >= 2500 and len(bad) <= 27 and len(far) <= 220, f'{len(s) - len(far)} of {len(s)} scenes close; {len(bad)} others can\'t be excused (27 known) {bad[:6]}')
 
 for n in 'mp3player', 'oggplayer', 'modplay':
@@ -172,11 +176,12 @@ for n in 'mp3player', 'oggplayer', 'modplay':
 
 # High-level audio against Dolphin's: every sound program it knows, driven with random voices and commands.
 compare('high-level sound programs', ref('hle.txt.gz'), run('--fields', 60000, dol('hletest.dol'), dsp='hle'))
-save = os.path.join(tmp, 'hle.sav')
 run('--fields', 35, '--save-state', save, 35, dol('hletest.dol'), dsp='hle')
-a, b = bench(ref('hle.txt.gz')), bench(run('--fields', 60000, '--load-state', save, dol('hletest.dol')))
 report('high-level sound after loading a state', 100 < len(b) < len(a) and all(a[k] == v for k, v in b.items()), f'{len(b)} results')
 t = run('--fields', 3000, dol('hleback.dol'), dsp='hle')
+t = run('--lockstep', 100000, dol('bench.dol'))
+t = run('--fuzz', 1000, 7, dol('bench.dol'))
+t = run('--mmu', '--fuzz', 10000, 5, dol('bench.dol'))
 report('unknown sound program', t.count('BENCH ok') == 16 and 'WRONG' not in t and 'BENCH end' in t, 'interpreted; known ones are not')
 for n in 'mp3player', 'oggplayer', 'modplay':
     # The reference is Dolphin's own speaker dump (high-level, PAL) from its first sound on.
@@ -188,10 +193,7 @@ for n in 'acube', 'lesson06', 'texturetest', 'triangle', 'gxSprites':
     for how in [], ['--threads', 0]:
         h = hashlib.sha256('\n'.join(l for l in run('--hash', '--clock', 1000, '--fields', 200, *how, dol(n + '.dol')).splitlines() if l.startswith(('gpu', 'state'))).encode()).hexdigest()
         report('state ' + n, stored('state.txt', n, h, update and not how), 'same as before' + (', one thread' if how else ''))
-t = run('--lockstep', 100000, dol('bench.dol'))
 report('translator against interpreter', 'ok' in t.lower() and 'mismatch' not in t.lower(), t.strip().splitlines()[-1][:120])
-t = run('--fuzz', 1000, 7, dol('bench.dol'))
 report('random instructions', 'fuzz ok' in t, t.strip().splitlines()[-1][:120])
-t = run('--mmu', '--fuzz', 10000, 5, dol('bench.dol'))
 report('random instructions in pages', 'fuzz ok' in t, t.strip().splitlines()[-1][:120])
 sys.exit(failed)
