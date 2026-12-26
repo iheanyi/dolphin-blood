@@ -61,7 +61,7 @@ fn color_size(f: u32) -> u32 {
 
 // What the vertices of a format look like, worked out when the registers that say so change. One plan per
 // format: the registers, the size of a vertex, the number of attributes, then the attributes.
-const SP_PLANS: u64 = O_HW + 0x1E000
+const SP_PLANS: u64 = O_HW + 0x1A000
 const SP_PLAN: u64 = 512
 const SP_KEY: u64 = 0 // u32 x 5
 const SP_SIZE: u64 = 20
