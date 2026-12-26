@@ -379,6 +379,22 @@ pub fn mmu_read64(c: Cpu, ea: u32) -> u64 needs { std.Unsafe, Pool } {
     if (e & MMU_RAM) != 0 && o + 8 <= 0x2_0000 { return ld64(c.mem + ((e & 0xFFFE_0000) | o).to_u64()).swap_bytes() }
     mmu_read64_slow(c, ea)
 }
+/// `mmu_read` for translated code, which mostly comes here for devices.
+@inline(always) @overflow(wrap)
+fn mmu_load(c: Cpu, ea: u32, n: u32) -> u32 needs { std.Unsafe, Pool } {
+    let e = ld32(get64(c, O_DMAP) + (ea >> 17).to_u64() * 4)
+    if (e & 0xF800_0001) == 0x0800_0001 && (ea & n - 1) == 0 { return mmio_read(c, (e & 0xFFFE_0000) | (ea & 0x1_FFFF) | 0xC000_0000, n) }
+    mmu_read(c, ea, n)
+}
+@inline(always) @overflow(wrap)
+fn mmu_store(c: Cpu, ea: u32, v: u32, n: u32) needs { std.Unsafe, Pool } {
+    let e = ld32(get64(c, O_DMAP) + (ea >> 17).to_u64() * 4)
+    if (e & 0xF800_0001) == 0x0800_0001 && (ea & n - 1) == 0 {
+        mmu_device(c, (e & 0xFFFE_0000) | (ea & 0x1_FFFF) | 0xC000_0000, v, n)
+    } else {
+        mmu_write(c, ea, v, n)
+    }
+}
 @overflow(wrap)
 fn mmu_read64_slow(c: Cpu, ea: u32) -> u64 needs { std.Unsafe, Pool } {
     let hi = mmu_read_part(c, ea, 4)

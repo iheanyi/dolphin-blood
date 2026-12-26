@@ -68,9 +68,9 @@ fn on_interp(st: u64, mem: u64, pc: u32, inst: u32) {
     }
 }
 @c_fn("gekko_load")
-fn on_load(st: u64, mem: u64, ea: u32, n: u32) -> u32 { provide { std.Unsafe, Pool } { mmu_read(Cpu { st, mem }, ea, n) } }
+fn on_load(st: u64, mem: u64, ea: u32, n: u32) -> u32 { provide { std.Unsafe, Pool } { mmu_load(Cpu { st, mem }, ea, n) } }
 @c_fn("gekko_store")
-fn on_store(st: u64, mem: u64, ea: u32, n: u32, v: u32) { provide { std.Unsafe, Pool } { mmu_write(Cpu { st, mem }, ea, v, n) } }
+fn on_store(st: u64, mem: u64, ea: u32, n: u32, v: u32) { provide { std.Unsafe, Pool } { mmu_store(Cpu { st, mem }, ea, v, n) } }
 
 /// Work emitted after the block body, off the hot path.
 enum Far {
@@ -1047,6 +1047,13 @@ fn op31(mut j: Jit, pc: u32, i: u32) -> bool needs { std.Unsafe } {
                 return true
             }
             if op == 371 { return false }
+            if op == 339 && plain_spr(n) {
+                supervisor(mut j, pc, i)
+                let d = dst(rd, 0)
+                e(mut j, a64.ldr(d, ST, O_SPR + n.to_u64() * 4))
+                done(mut j, rd, d)
+                return true
+            }
             if n != 8 && n != 9 { return false }
             if op == 339 {
                 let d = dst(rd, 0)
@@ -1056,6 +1063,12 @@ fn op31(mut j: Jit, pc: u32, i: u32) -> bool needs { std.Unsafe } {
                 let s = src(mut j, rd, 0)
                 e(mut j, if n == 8 { a64.str(s, ST, O_LR) } else { a64.mov(CTR, s) })
             }
+        }
+        83 => {
+            supervisor(mut j, pc, i)
+            let d = dst(rd, 0)
+            e(mut j, a64.ldr(d, ST, O_MSR))
+            done(mut j, rd, d)
         }
         54 | 246 | 278 | 758 | 598 | 854 => ()
         86 => {
@@ -1301,6 +1314,13 @@ fn emit(mut j: Jit, pc: u32, i: u32, n: u32) -> bool needs { std.Unsafe } {
                     }
                     cond_branch(mut j, pc, i, n, .None)
                 }
+                16 if (rd & 20) == 20 => {
+                    e(mut j, a64.ldr(0, ST, O_LR))
+                    imm(mut j, 1, pc + 4)
+                    e(mut j, a64.str(1, ST, O_LR))
+                    exit_indirect(mut j, n)
+                    return true
+                }
                 528 if (rd & 20) == 20 => {
                     if (i & 1) != 0 {
                         imm(mut j, 1, pc + 4)
@@ -1316,7 +1336,21 @@ fn emit(mut j: Jit, pc: u32, i: u32, n: u32) -> bool needs { std.Unsafe } {
                     let site = hole(mut j, a64.cbnz(0))
                     j.far.push(.Flush { site, pc, n, forms: j.forms })
                 }
-                16 | 528 | 50 => return end_with_interp(mut j, pc, i, n),
+                50 => {
+                    // MSR = (MSR & ~mask) | (SRR1 & mask), without POW
+                    e(mut j, a64.ldr(0, ST, O_MSR))
+                    e(mut j, a64.ldr(2, ST, O_SPR + 27 * 4))
+                    imm(mut j, 30, 0x87C0_FFFF)
+                    e(mut j, a64.r3(a64.EOR, 2, 2, 0))
+                    e(mut j, a64.r3(a64.AND, 2, 2, 30))
+                    e(mut j, a64.r3(a64.EOR, 2, 2, 0))
+                    logic_imm(mut j, a64.ANDI, a64.AND, 2, 2, 0xFFFB_FFFF)
+                    switch_msr(mut j, pc, i, n)
+                    e(mut j, a64.ldr(0, ST, O_SPR + 26 * 4))
+                    exit_indirect(mut j, n)
+                    return true
+                }
+                16 | 528 => return end_with_interp(mut j, pc, i, n),
                 _ => fallback(mut j, pc, i, FP),
             }
         }
@@ -1372,7 +1406,21 @@ fn emit(mut j: Jit, pc: u32, i: u32, n: u32) -> bool needs { std.Unsafe } {
                 access(mut j, pc, i, true, a)
             } else if x == 535 || x == 567 || x == 599 || x == 631 || x == 663 || x == 695 || x == 727 || x == 759 {
                 float_access(mut j, pc, i, (x - 535) / 64, true, (x & 32) != 0)
-            } else if x == 4 || x == 146 {
+            } else if x == 146 {
+                let s = src(mut j, rd, 2)
+                if s != 2 { e(mut j, a64.mov(2, s)) }
+                switch_msr(mut j, pc, i, n)
+                exit_to(mut j, pc + 4, n)
+                return true
+            } else if x == 467 && plain_spr(ra | (i >> 11 & 31) << 5) {
+                e(mut j, a64.ldr(0, ST, O_MSR))
+                let site = hole(mut j, a64.tbnz(0, 14))
+                j.far.push(.Raise { site, pc, inst: i, n, forms: j.forms })
+                let s = src(mut j, rd, 0)
+                e(mut j, a64.str(s, ST, O_SPR + (ra | (i >> 11 & 31) << 5).to_u64() * 4))
+                exit_to(mut j, pc + 4, n) // a guess about a GQR may be wrong from here on
+                return true
+            } else if x == 4 {
                 return end_with_interp(mut j, pc, i, n)
             } else if !op31(mut j, pc, i) {
                 if x == 467 {
@@ -1423,6 +1471,45 @@ fn end_with_interp(mut j: Jit, pc: u32, i: u32, n: u32) -> bool needs { std.Unsa
     e(mut j, a64.ldr(0, ST, O_NPC))
     exit_indirect(mut j, n)
     true
+}
+
+/// Special registers that only hold a value and that systems save and restore all the time: DSISR, DAR,
+/// SRR0, SRR1, SPRG0-3 and the GQRs.
+fn plain_spr(n: u32) -> bool { n == 18 || n == 19 || n == 26 || n == 27 || n >= 272 && n < 276 || n >= 912 && n < 920 }
+/// The interpreter raises the exception if a program in user mode tries this.
+fn supervisor(mut j: Jit, pc: u32, i: u32) needs { std.Unsafe } {
+    e(mut j, a64.ldr(0, ST, O_MSR))
+    let site = hole(mut j, a64.tbnz(0, 14))
+    j.far.push(.Interp { site, back: j.p, pc, inst: i, forms: j.forms, after: FP })
+}
+/// w30 = the state's word at `off`, which may be far away.
+fn ldr_far(mut j: Jit, off: u64) needs { std.Unsafe } {
+    e(mut j, a64.sh12(a64.ADDI, 30, ST, (off >> 12).to_u32()) | a64.X)
+    e(mut j, a64.ldr(30, 30, off & 0xFFF))
+}
+/// Sets MSR to w2 at the end of a block. The interpreter does it instead if that changes how addresses
+/// are translated, if an interrupt is due or in user mode.
+fn switch_msr(mut j: Jit, pc: u32, i: u32, n: u32) needs { std.Unsafe } {
+    ldr_far(mut j, H_CAUSE)
+    e(mut j, a64.mov(0, 30))
+    ldr_far(mut j, O_HW + 0x3004)
+    e(mut j, a64.r2(a64.REV, 30, 30))
+    e(mut j, a64.r3(a64.AND, 0, 0, 30))
+    ldr_far(mut j, O_PMI)
+    e(mut j, a64.r3(a64.ORR, 0, 0, 30))
+    e(mut j, a64.ldr(30, ST, O_DECPEND))
+    e(mut j, a64.r3(a64.ORR, 0, 0, 30))
+    e(mut j, 0x130F_3C5E) // sbfx w30, w2, #15, #1: only if they are enabled
+    e(mut j, a64.r3(a64.AND, 0, 0, 30))
+    e(mut j, a64.ldr(30, ST, O_MSR))
+    e(mut j, a64.r3(a64.EOR, 1, 30, 2))
+    e(mut j, a64.ubfm(1, 1, 4, 5))
+    e(mut j, a64.r3(a64.ORR, 0, 0, 1))
+    e(mut j, a64.ubfm(30, 30, 14, 14))
+    e(mut j, a64.r3(a64.ORR, 0, 0, 30))
+    let site = hole(mut j, a64.cbnz(0))
+    j.far.push(.Raise { site, pc, inst: i, n, forms: j.forms })
+    e(mut j, a64.str(2, ST, O_MSR))
 }
 
 /// Leaves the guest PC where a failed access will be noted from.
@@ -1476,7 +1563,7 @@ fn emit_far(mut j: Jit, f: Far) needs { std.Unsafe } {
         .Raise { site, pc, inst, n, forms } => {
             patch(site, j.p)
             j.forms = forms
-            // The interpreter's own FP check raises the exception.
+            // The interpreter's own checks raise the exception.
             imm(mut j, 0, pc)
             imm(mut j, 1, inst)
             go(mut j, a64.BL, j.s_interp)
