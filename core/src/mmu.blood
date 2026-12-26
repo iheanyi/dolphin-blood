@@ -397,11 +397,16 @@ fn mmu_store(c: Cpu, ea: u32, v: u32, n: u32) needs { std.Unsafe, Pool } {
 }
 @overflow(wrap)
 fn mmu_read64_slow(c: Cpu, ea: u32) -> u64 needs { std.Unsafe, Pool } {
-    let hi = mmu_read_part(c, ea, 4)
-    // Within a page this is one access, which fails once.
-    let lo = if get(c, O_EXC) == 2 && (ea & 0xFFF) <= 0xFF8 { 0 } else { mmu_read_part(c, ea + 4, 4) }
+    let v: u64 = 0
+    if (ea & 0xFFF) > 0xFF8 {
+        for k in 0..8u32 { v = v << 8 | mmu_read_part(c, ea + k, 1).to_u64() }
+    } else {
+        // This is one access, which fails once.
+        v = mmu_read_part(c, ea, 4).to_u64() << 32
+        if get(c, O_EXC) != 2 { v |= mmu_read_part(c, ea + 4, 4).to_u64() }
+    }
     mmu_deliver(c)
-    hi.to_u64() << 32 | lo.to_u64()
+    v
 }
 /// Two writes, even within a page.
 @overflow(wrap)

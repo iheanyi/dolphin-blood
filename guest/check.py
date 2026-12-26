@@ -70,6 +70,18 @@ for region in 'ntsc', 'pal':
 # Seek times depend on where the last read ended to the nearest sector, hence the slack.
 compare('disc', ref('disc.txt.gz'), run(dol('disctest.iso')), slack=20)
 
+# Address translation and exceptions, without and with Dolphin's MMU option. Dolphin's interpreter and its
+# translator disagree here and there; every result has to be what one of them gives. Its translator stops
+# early, when an interrupt it should take doesn't come. Where both raise an exception some instructions late
+# (alignment, illegal and privileged instructions), ours is on time as on hardware: those are `late`.
+late = {f'd{k:04x}' for k in [*range(0x122E, 0x1232), *range(0x1234, 0x1238), *range(0x1242, 0x1246), *range(0x1247, 0x124A), 0x1306, 0x2001, 0x2002, 0x2004, 0x2005, 0x200D, 0x200E, *range(0x2011, 0x2027, 3)]}
+for name, args in ('off', []), ('on', ['--mmu']):
+    jit, interp = bench(ref(f'mmu_{name}_jit.txt.gz')), bench(ref(f'mmu_{name}_int.txt.gz'))
+    for how in [], ['--interp']:
+        got = bench(run('--fields', 100, *args, *how, dol('mmutest.dol')))
+        bad = sorted(k for k in interp if got.get(k) not in (interp[k], jit.get(k)))
+        report(f'MMU {name}' + (', interpreter' if how else ''), len(interp) == 1121 and set(bad) <= late,
+               f"{len(interp)} results, {sum(got.get(k) == v for k, v in interp.items())} as Dolphin's interpreter, {len(bad)} as neither {[k for k in bad if k not in late][:6]}")
 a, b = lines(ref('gx.txt.gz')), lines(run(dol('gxtest.dol')))
 bad = sorted(k for k in a if a[k] != b.get(k))
 report('graphics', len(a) == 12500 and len(bad) <= 2, f'{len(a)} hashes, {len(bad)} differ {bad[:6]} (2 known)')
@@ -101,4 +113,6 @@ t = run('--lockstep', 100000, dol('bench.dol'))
 report('translator against interpreter', 'ok' in t.lower() and 'mismatch' not in t.lower(), t.strip().splitlines()[-1][:120])
 t = run('--fuzz', 1000, 7, dol('bench.dol'))
 report('random instructions', 'mismatch' not in t.lower(), t.strip().splitlines()[-1][:120])
+t = run('--mmu', '--fuzz', 10000, 5, dol('bench.dol'))
+report('random instructions in pages', 'fuzz ok' in t, t.strip().splitlines()[-1][:120])
 sys.exit(failed)

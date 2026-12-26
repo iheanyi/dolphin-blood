@@ -240,8 +240,9 @@ fn quant_out(ty: u32, s: u32, v: u64) -> u32 {
     if w {
         a = mmu_read(c, ea, n)
     } else if n == 4 {
-        a = mmu_read(c, ea, 4)
-        b = mmu_read(c, ea + 4, 4)
+        let v = mmu_read64(c, ea)
+        a = (v >> 32).to_u32()
+        b = v.to_u32()
     } else {
         b = mmu_read(c, ea, n * 2)
         a = b >> (n * 8)
@@ -260,9 +261,7 @@ fn quant_out(ty: u32, s: u32, v: u64) -> u32 {
     if w {
         mmu_write(c, ea, a, n)
     } else if n == 4 {
-        let b = quant_out(ty, s, ps1b(c, d))
-        mmu_write(c, ea, a, 4)
-        mmu_write(c, ea + 4, b, 4)
+        mmu_write64(c, ea, a.to_u64() << 32 | quant_out(ty, s, ps1b(c, d)).to_u64())
     } else {
         mmu_write(c, ea, a << (n * 8) | quant_out(ty, s, ps1b(c, d)), n * 2)
     }

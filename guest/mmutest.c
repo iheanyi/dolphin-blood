@@ -73,7 +73,7 @@ static void vectors(void) {
   }
 }
 static void clear(void) { count = vec = dar = dsisr = srr0 = srr1 = 0; history = 0x811C9DC5; mtspr(19, 0); mtspr(18, 0); }
-static void show(void) { d(count); if (count) { d(vec); d(srr0); d(srr1); d(dar); d(dsisr); } clear(); }
+static void show(void) { d(count << 16 | vec); d(srr0); d(srr1); d(dar); d(dsisr); clear(); }
 // The pending error that some accesses leave in the processor interface.
 static void bus_error(void) { d(PI[0] & 1); PI[0] = 1; }
 
@@ -81,9 +81,11 @@ static void bus_error(void) { d(PI[0] & 1); PI[0] = 1; }
 static double fkeep = 0;
 static u32 rv, rb;
 #define INT(name, ins, off) static void name(u32 ea) { u32 v = 0x11223344, b = ea - (off); asm volatile(ins : "+r"(v), "+b"(b) : : "memory", "cr0", "xer"); rv = v; rb = b - ea; }
+// Emulators differ in what loading a denormal or a signalling NaN as a single gives, which isn't the point here.
+static u32 bits(u32 hi) { u32 e = hi >> 20 & 0x7FF; return e < 0x381 || e == 0x7FF ? 0 : hi; }
 #define FLT(name, ins, off) static void name(u32 ea) { u32 b = ea - (off); static double in = 1.75, out[2] __attribute__((aligned(16))); \
   asm volatile("lfd 1,0(%1)\n ps_merge00 1,1,1\n" ins "\n stfd 1,0(%2)\n ps_merge11 1,1,1\n stfd 1,8(%2)" : "+b"(b) : "b"(&in), "b"(out) : "memory", "fr1"); \
-  rv = 0; for (int k = 0; k < 4; k++) rv = rv * 31 + ((u32 *)out)[k]; rb = b - ea; }
+  rv = 0; for (int k = 0; k < 4; k += 2) rv = (rv * 31 + bits(((u32 *)out)[k])) * 31 + (bits(((u32 *)out)[k]) ? ((u32 *)out)[k + 1] : 0); rb = b - ea; }
 INT(o_lwz, "lwz %0,0(%1)", 0) INT(o_lhz, "lhz %0,0(%1)", 0) INT(o_lha, "lha %0,0(%1)", 0) INT(o_lbz, "lbz %0,0(%1)", 0)
 INT(o_lwzu, "lwzu %0,8(%1)", 8) INT(o_lhau, "lhau %0,8(%1)", 8) INT(o_lbzu, "lbzu %0,8(%1)", 8) INT(o_lwzx, "lwzx %0,0,%1", 0)
 INT(o_lwbrx, "lwbrx %0,0,%1", 0) INT(o_lhbrx, "lhbrx %0,0,%1", 0) INT(o_lwarx, "lwarx %0,0,%1", 0)
@@ -164,7 +166,10 @@ static void stress(u32 base, u32 sid, u32 rounds, int faults) {
   for (u32 k = 0; k < rounds; k++) {
     u32 r = rnd(), at = base + r % (VPAGES * 0x1000 - 64);
     if (!(r >> 28)) at = (at & ~0xFFF) + 0xFF8 + (r >> 20 & 7);
-    ops[rnd() % (OPS - 1)](at);
+    u32 op = rnd() % (OPS - 1);
+    // Dolphin's interpreter, but not its translator, raises alignment exceptions for these.
+    if ((op >= 10 && op < 20) || (op >= 30 && op < 41)) at &= ~3;
+    ops[op](at);
     h = (h ^ rv ^ rb) * 16777619;
     if (k % 64 == 0) h = h * 31 + walk(base + (r % VPAGES) * 0x1000, 16, 0x7C);
     if (k % (rounds / 4) == rounds / 4 - 1) d(h);
