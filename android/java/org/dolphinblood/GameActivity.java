@@ -60,6 +60,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         box.addView(picture, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
         touch = new PadView(this);
         box.addView(touch, new FrameLayout.LayoutParams(-1, -1));
+        showTouch(getPreferences(MODE_PRIVATE).getBoolean("touch", true));
         setContentView(box);
         try {
             file = getContentResolver().openFileDescriptor(getIntent().getData(), "r");
@@ -104,16 +105,24 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         if (on) v.vibrate(VibrationEffect.createOneShot(1000, VibrationEffect.DEFAULT_AMPLITUDE)); else v.cancel();
     }
 
+    private void showTouch(boolean on) { touch.setVisibility(on ? View.VISIBLE : View.GONE); }
+
     void menu() {
-        String[] items = {"Save state", "Load state", fast ? "Normal speed" : "Full speed", "Press reset", "Share log", "Close game"};
+        boolean shown = touch.getVisibility() == View.VISIBLE;
+        String[] items = {"Save state", "Load state", fast ? "Normal speed" : "Full speed", shown ? "Hide touch controls" : "Show touch controls", "Press reset", "Share log", "Close game"};
         pause(true);
         new AlertDialog.Builder(this).setItems(items, (d, i) -> {
             if (i == 0) ask(SAVE);
             if (i == 1) ask(LOAD);
             if (i == 2) fast(fast = !fast);
-            if (i == 3) ask(RESET);
-            if (i == 4) Log.share(this);
-            if (i == 5) finish();
+            if (i == 3) {
+                showTouch(!shown);
+                getPreferences(MODE_PRIVATE).edit().putBoolean("touch", !shown).apply();
+                if (shown) say("Back opens this menu.");
+            }
+            if (i == 4) ask(RESET);
+            if (i == 5) Log.share(this);
+            if (i == 6) finish();
         }).setOnDismissListener(d -> pause(false)).show();
     }
 
@@ -124,7 +133,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         for (int k = 0; k < 4; k++) {
             if (devices[k] < 0 || InputDevice.getDevice(devices[k]) == null) {
                 devices[k] = device;
-                if (k == 0) touch.setVisibility(View.GONE);
+                if (k == 0) showTouch(false);
                 return k;
             }
         }

@@ -12,7 +12,7 @@
             </intent-filter>
         </activity>
         <!-- Its own process, so that closing a game gives back all of the machine's memory. -->
-        <activity android:name=".GameActivity" android:theme="@style/Game" android:exported="false" android:process=":game" android:screenOrientation="sensorLandscape"
+        <activity android:name=".GameActivity" android:enableOnBackInvokedCallback="false" android:theme="@style/Game" android:exported="false" android:process=":game" android:screenOrientation="sensorLandscape"
             android:launchMode="singleTask" android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density" />
     </application>
 </manifest>
