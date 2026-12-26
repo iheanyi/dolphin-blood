@@ -944,6 +944,11 @@ fn dsp_dma(c: Cpu, d: u64, n: u32) needs { std.Unsafe } {
     let at = g16(d, D_IFX + 0xCD * 2)
     let area = if (ctl & 2) != 0 { D_IRAM } else { D_DRAM }
     if (ctl & 3) == 3 { return }
+    if (ctl & 2) != 0 && hle_takes_back(c, from, n) {
+        for k in 0..0x1000u64 { p16(d, D_IRAM + k * 2, 0x21) }
+        analyze(d)
+        return
+    }
     for k in 0..n / 2 {
         let p = phys(c, from + k * 2)
         let q = area + (at + k & 0xFFF).to_u64() * 2

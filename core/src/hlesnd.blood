@@ -1,0 +1,290 @@
+/// The two sound programs of homebrew, both from devkitPro's libogc: ASnd mixes voices from main memory,
+/// AESnd from auxiliary memory. Ported from Dolphin's UCodes/ASnd.cpp and AESnd.cpp.
+namespace gekko
+
+const HLE_SND_ASKED: u64 = HLE_HP_OWN // the next mail is the address of the voice
+const HLE_SND_VOICE: u64 = HLE_HP_OWN + 4 // that address
+const HLE_SND_OUT: u64 = HLE_HP_OWN + 8 // where the voice wants its output
+const HLE_SND_FLAGS: u64 = HLE_HP_OWN + 12
+const HLE_SND_IN: u64 = 0x80 // ASnd's window of 16 input words; 16 more stay zero
+const HLE_SND_MIX: u64 = 0x100 // mixed output, right then left
+const HLE_ASND_FRAMES: u32 = 1024
+const HLE_AESND_FRAMES: u32 = 96
+
+@overflow(wrap)
+fn hle_snd_clear(p: u64, frames: u32) needs { std.Unsafe } { for k in 0..frames.to_u64() { st32(p + HLE_SND_MIX + k * 4, 0) } }
+/// Adds a sample to one side of the output.
+@inline(always) @overflow(wrap)
+fn hle_snd_add(q: u64, v: i32) needs { std.Unsafe } { st16(q, hle_clamp(hle_s16(ld16(q).to_u32()) + v).to_u16()) }
+
+/// Mail that both programs treat alike. Returns whether it was one.
+fn hle_snd_mail(c: Cpu, p: u64, mail: u32) -> bool needs { std.Unsafe } {
+    if ld32(p + HLE_SND_ASKED) != 0 {
+        st32(p + HLE_SND_VOICE, mail)
+        st32(p + HLE_SND_ASKED, 0)
+        return true
+    }
+    if mail >> 16 != 0xCDD1 { return false }
+    hle_task(c, p, mail)
+    true
+}
+
+// ---- ASnd ---------------------------------------------------------------------------------------------
+
+const HLE_ASND_2008: u32 = 0x8D69_A19B
+
+struct HleAsndVoice {
+    delay: u32, flags: u32, at: u32, end: u32, freq: u32, left: i32, right: i32, count: u32, vol_l: u32, vol_r: u32,
+    at2: u32, end2: u32, vol2_l: u32, vol2_r: u32, was: u32,
+}
+
+fn hle_asnd_mail(c: Cpu, p: u64, mail: u32) needs { std.Unsafe } {
+    if hle_snd_mail(c, p, mail) { return }
+    match mail & 0xFFFF {
+        0x111 => {
+            hle_snd_clear(p, HLE_ASND_FRAMES)
+            hle_asnd_mix(c, p)
+        }
+        0x112 => {
+            st32(p + HLE_SND_OUT, hle_mem32(c, ld32(p + HLE_SND_VOICE)))
+            hle_in16(c, p + HLE_SND_MIX, ld32(p + HLE_SND_OUT), HLE_ASND_FRAMES * 2)
+            hle_asnd_mix(c, p)
+        }
+        0x123 => st32(p + HLE_SND_ASKED, 1),
+        0x222 => hle_asnd_mix(c, p),
+        0x666 => {
+            hle_out16(c, ld32(p + HLE_SND_OUT), p + HLE_SND_MIX, HLE_ASND_FRAMES * 2)
+            hle_send(c, HLE_TASK_SYNC, true)
+        }
+        0x777 => hle_send(c, 0, false),
+        0x888 => hle_send(c, 0x2264_0000, false),
+        0x999 => hle_send(c, if ld32(p + HLE_HP_HASH) == HLE_ASND_2008 { HLE_TASK_SYNC } else { HLE_TASK_DONE }, true),
+        _ => {
+            note(c, BAD_SOUND, 4, mail)
+            hle_send(c, HLE_TASK_SYNC, true)
+        }
+    }
+}
+
+/// Goes on to the voice's second buffer, which also becomes the third if it loops.
+fn hle_asnd_next_buffer(mut v: HleAsndVoice, looping: bool) {
+    v.vol_l = v.vol2_l
+    v.vol_r = v.vol2_r
+    v.end = v.end2
+    v.at = v.at2
+    v.was = v.at2
+    if !looping {
+        v.at2 = 0
+        v.end2 = 0
+    }
+}
+
+/// The sample at the voice's position: first and second channel.
+@inline(always) @overflow(wrap)
+fn hle_asnd_sample(p: u64, at: u32, format: u32) -> (i32, i32) needs { std.Unsafe } {
+    let q = p + HLE_SND_IN + (at >> 1 & 15).to_u64() * 2
+    let w = ld16(q).to_u32()
+    match format {
+        0 | 4 => {
+            let v = if (at & 1) == 0 { w & 0xFF00 } else { w << 8 & 0xFF00 }
+            if format == 4 { v = v ^ 0x8000 }
+            (hle_s16(v), hle_s16(v))
+        }
+        1 => (hle_s16(w), hle_s16(w)),
+        2 => (hle_s16(w & 0xFF00), hle_s16(w << 8)),
+        3 => (hle_s16(w), hle_s16(ld16(q + 2).to_u32())),
+        5 => {
+            let v = hle_s16(ld16(q).swap_bytes().to_u32())
+            (v, v)
+        }
+        6 => (hle_s16((w ^ 0x8080) & 0xFF00), hle_s16((w ^ 0x8080) << 8)),
+        _ => (hle_s16(ld16(q).swap_bytes().to_u32()), hle_s16(ld16(q + 2).swap_bytes().to_u32())),
+    }
+}
+
+@overflow(wrap)
+fn hle_asnd_mix(c: Cpu, p: u64) needs { std.Unsafe } {
+    let hash = ld32(p + HLE_HP_HASH)
+    let old = hash == HLE_ASND_2008 || hash == 0xCC2F_D441
+    // The versions of 2011 (Desert Bus) and 2024 put the left channel first.
+    let swap = old || hash == 0xA815_82E2 || hash == 0xDBBE_EB61 || hash == 0xBAD8_76EF
+    let a = ld32(p + HLE_SND_VOICE)
+    st32(p + HLE_SND_OUT, hle_mem32(c, a))
+    let v = HleAsndVoice {
+        delay: hle_mem32(c, a + 4), flags: hle_mem32(c, a + 8), at: hle_mem32(c, a + 12), end: hle_mem32(c, a + 16), freq: hle_mem32(c, a + 20),
+        left: hle_s16(hle_mem16(c, a + 24)), right: hle_s16(hle_mem16(c, a + 26)), count: hle_mem32(c, a + 28),
+        vol_l: hle_mem16(c, a + 32), vol_r: hle_mem16(c, a + 34), at2: hle_mem32(c, a + 36), end2: hle_mem32(c, a + 40),
+        vol2_l: hle_mem16(c, a + 44), vol2_r: hle_mem16(c, a + 46), was: hle_mem32(c, a + 48),
+    }
+    if (v.flags & (if old { 0x20 } else { 0x200u32 })) == 0 { hle_asnd_render(c, p, mut v, old, swap) }
+    hle_put32(c, a, ld32(p + HLE_SND_OUT))
+    hle_put32(c, a + 4, v.delay)
+    hle_put32(c, a + 8, v.flags)
+    hle_put32(c, a + 12, v.at)
+    hle_put32(c, a + 16, v.end)
+    hle_put32(c, a + 20, v.freq)
+    hle_put16(c, a + 24, v.left.to_u32())
+    hle_put16(c, a + 26, v.right.to_u32())
+    hle_put32(c, a + 28, v.count)
+    hle_put16(c, a + 32, v.vol_l)
+    hle_put16(c, a + 34, v.vol_r)
+    hle_put32(c, a + 36, v.at2)
+    hle_put32(c, a + 40, v.end2)
+    hle_put16(c, a + 44, v.vol2_l)
+    hle_put16(c, a + 46, v.vol2_r)
+    hle_put32(c, a + 48, v.was)
+    hle_send(c, HLE_TASK_SYNC, true)
+}
+
+@overflow(wrap)
+fn hle_asnd_render(c: Cpu, p: u64, mut v: HleAsndVoice, old: bool, swap: bool) needs { std.Unsafe } {
+    let looping = (v.flags & (if old { 4 } else { 0x100u32 })) != 0
+    let format = v.flags & (if old { 3 } else { 7u32 })
+    let step = v.flags >> 16
+    if v.at == 0 {
+        hle_asnd_next_buffer(mut v, looping)
+        if v.at == 0 { return }
+    }
+    let left = HLE_ASND_FRAMES
+    if v.delay != 0 {
+        // A delayed voice stays silent for the whole block, even if its delay ends within it.
+        v.right = 0
+        v.left = 0
+        v.delay -= std.num.min(v.delay, HLE_ASND_FRAMES - 1)
+        left = 0
+    }
+    hle_in16(c, p + HLE_SND_IN, v.at & ~31u32, 16)
+    let q = p + HLE_SND_MIX
+    for _ in 0..left {
+        hle_snd_add(q, v.right)
+        hle_snd_add(q + 2, v.left)
+        q += 4
+        v.count += v.freq
+        if v.count < 48000 { continue }
+        if v.freq <= 48000 {
+            v.count -= 48000
+            v.at += step
+        } else {
+            while v.count >= 48000 {
+                v.count -= 48000
+                v.at += step
+                if (v.at & 31) == 0 { hle_in16(c, p + HLE_SND_IN, v.at & ~31u32, 16) }
+            }
+        }
+        if v.at >= v.end {
+            hle_asnd_next_buffer(mut v, looping)
+            if v.at == 0 {
+                v.right = 0
+                v.left = 0
+                continue
+            }
+            hle_in16(c, p + HLE_SND_IN, v.at & ~31u32, 16)
+        }
+        if (v.at >> 1 & 15) == 0 { hle_in16(c, p + HLE_SND_IN, v.at, 16) }
+        let s = hle_asnd_sample(p, v.at, format)
+        let l = if swap { s.1 } else { s.0 }
+        let r = if swap { s.0 } else { s.1 }
+        v.left = hle_s16((l * v.vol_l.to_i32() >> 8).to_u32())
+        v.right = hle_s16((r * v.vol_r.to_i32() >> 8).to_u32())
+    }
+    if v.at == 0 { hle_asnd_next_buffer(mut v, looping) }
+}
+
+// ---- AESnd --------------------------------------------------------------------------------------------
+
+fn hle_aesnd_mail(c: Cpu, p: u64, mail: u32) needs { std.Unsafe } {
+    if hle_snd_mail(c, p, mail) { return }
+    match mail {
+        0xFACE_0010 => {
+            hle_snd_clear(p, HLE_AESND_FRAMES)
+            hle_aesnd_mix(c, p)
+        }
+        0xFACE_0020 => hle_aesnd_mix(c, p),
+        0xFACE_0080 => st32(p + HLE_SND_ASKED, 1),
+        0xFACE_0100 => {
+            hle_out16(c, ld32(p + HLE_SND_OUT), p + HLE_SND_MIX, HLE_AESND_FRAMES * 2)
+            hle_send(c, HLE_TASK_SYNC, true)
+        }
+        // Versions before 2022 never answer this, so programs hang; Dolphin answers for all of them.
+        0xFACE_DEAD => hle_send(c, HLE_TASK_DONE, true),
+        _ => note(c, BAD_SOUND, 5, mail),
+    }
+}
+
+@overflow(wrap)
+fn hle_aesnd_mix(c: Cpu, p: u64) needs { std.Unsafe } {
+    let hash = ld32(p + HLE_HP_HASH)
+    let swap = hash != 0x0083_66AF
+    let old = !swap || hash == 0x0780_66AB
+    let a = ld32(p + HLE_SND_VOICE)
+    st32(p + HLE_SND_OUT, hle_mem32(c, a))
+    let flags = hle_mem32(c, a + 40)
+    let start = hle_mem32(c, a + 4)
+    if (flags & (if old { 4 } else { 8u32 })) == 0 && (flags & 0x4000_0000) != 0 && start != 0 {
+        let format = flags & (if old { 3 } else { 7u32 })
+        let wide = (format & 2) != 0
+        let v = HleDecoder {
+            start: start & 0x3FFF_FFFF, end: hle_mem32(c, a + 8) & 0x3FFF_FFFF, at: hle_mem32(c, a + 12) & 0xBFFF_FFFF,
+            fmt: if wide { 0x0A } else { 0x19 }, gain: if wide { 0x800 } else { 0x100 },
+            y1: hle_s16(hle_mem16(c, a + 16)), y2: hle_s16(hle_mem16(c, a + 18)), scale: hle_mem16(c, a + 20) & 0x7F,
+        }
+        hle_aesnd_render(c, p, a, mut v, format, swap)
+        hle_put32(c, a + 12, v.at)
+        hle_put16(c, a + 16, v.y1.to_u32())
+        hle_put16(c, a + 18, v.y2.to_u32())
+        hle_put16(c, a + 20, v.scale)
+    }
+    hle_put32(c, a + 40, flags | 0x10_0000)
+    hle_send(c, HLE_TASK_SYNC, true)
+}
+
+@inline(always)
+fn hle_aesnd_next(c: Cpu, mut v: HleDecoder, zeros: u64) -> i32 needs { std.Unsafe } {
+    let s = hle_decoder_next(c.st, mut v, zeros)
+    v.stopped = false
+    s
+}
+
+@overflow(wrap)
+fn hle_aesnd_render(c: Cpu, p: u64, a: u32, mut v: HleDecoder, format: u32, swap: bool) needs { std.Unsafe } {
+    let zeros = p + HLE_SND_IN // nothing is ever written there
+    let freq = hle_mem16(c, a + 22) << 16 | hle_mem16(c, a + 24)
+    let count = hle_mem16(c, a + 26)
+    let left = hle_s16(hle_mem16(c, a + 28))
+    let right = hle_s16(hle_mem16(c, a + 30))
+    let vol_l = hle_mem16(c, a + 32).to_i32()
+    let vol_r = hle_mem16(c, a + 34).to_i32()
+    let delay = hle_mem32(c, a + 36)
+    let q = p + HLE_SND_MIX
+    let todo = HLE_AESND_FRAMES
+    if delay != 0 {
+        let gone = std.num.min(delay, HLE_AESND_FRAMES)
+        todo -= gone
+        q += (gone - 1).to_u64() * 4
+        hle_put32(c, a + 36, delay - gone)
+    }
+    let flip: i32 = if format >= 4 { -32768 } else { 0 }
+    for _ in 0..todo {
+        hle_snd_add(q, right)
+        hle_snd_add(q + 2, left)
+        q += 4
+        count += freq
+        let n = count >> 16
+        count &= 0xFFFF
+        if n == 0 { continue }
+        let first: i32 = 0
+        let second: i32 = 0
+        for _ in 0..n {
+            first = hle_aesnd_next(c, mut v, zeros)
+            second = if (format & 1) != 0 { hle_aesnd_next(c, mut v, zeros) } else { first }
+        }
+        first = first ^ flip
+        second = second ^ flip
+        // The version of 2010 has the right channel first.
+        left = hle_clamp((if swap { first } else { second }) * vol_l >> 8)
+        right = hle_clamp((if swap { second } else { first }) * vol_r >> 8)
+    }
+    hle_put16(c, a + 26, count)
+    hle_put16(c, a + 28, left.to_u32())
+    hle_put16(c, a + 30, right.to_u32())
+}
