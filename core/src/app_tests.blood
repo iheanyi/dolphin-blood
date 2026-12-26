@@ -1,0 +1,30 @@
+namespace gekko
+
+fn on_list(text: str) -> str {
+    let out = ""
+    for x in rt_cheats_read(text).list { out = "$out${if x.on { "+" } else { "-" }}${x.name}|" }
+    out
+}
+
+test "cheats go on and off in their file" {
+    let text = "# notes stay\n[Core]\nMMU = True\n[Gecko]\n$$One [me]\n04000000 00000001\n*a note\n+$$Two\n04000004 00000002\n[Gecko_Enabled]\n$$One\n[ActionReplay]\n$$One\n00000000 00000000\n$$Coded\nABCD-1234-EFGH5\n"
+    assert on_list(text) == "+One|+Two|-One|-Coded|"
+    let a = app_cheats_switch(text, 1, false)
+    assert on_list(a) == "+One|-Two|-One|-Coded|"
+    let b = app_cheats_switch(app_cheats_switch(a, 0, false), 2, true)
+    assert on_list(b) == "-One|-Two|+One|-Coded|"
+    assert app_cheats_switch(b, 9, true) == b
+    assert on_list(app_cheats_switch(b, 1, true)) == "-One|+Two|+One|-Coded|"
+    // The rest of the file is kept, and switching twice changes nothing more.
+    for part in ["# notes stay\n", "[Core]\nMMU = True\n", "*a note\n", "ABCD-1234-EFGH5\n", "$$One [me]\n"] { assert std.text.contains(b, part) }
+    assert app_cheats_switch(app_cheats_switch(b, 1, true), 1, false) == b
+}
+
+test "one list of games that need the MMU" {
+    // Every GameCube game of the list that mmu.blood used to have, in any region and from any maker.
+    for g in "D85 D86 DLS G3F G3X G99 GFH GH9 GIS GK2 GK5 GLR GLZ GOS GQC GS2 GSW GSX GUM GUT GWJ GWX GWY GXU GXX PM4".split(" ") {
+        for rest in ["E01", "P64", "J8P"] { assert (rt_game_flags_of("$g$rest") & RT_MMU) != 0 }
+    }
+    assert (rt_game_flags_of("GJXP51") & RT_MMU) != 0
+    for id in ["GM8E01", "GJXE51", "GLME01", ""] { assert (rt_game_flags_of(id) & RT_MMU) == 0 }
+}

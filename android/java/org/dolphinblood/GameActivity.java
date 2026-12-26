@@ -2,7 +2,9 @@ package org.dolphinblood;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Intent;
 import android.graphics.Color;
+import android.net.Uri;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.os.VibrationEffect;
@@ -20,11 +22,18 @@ import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.Toast;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.function.IntConsumer;
 
 /** One running game. */
 public class GameActivity extends Activity implements SurfaceHolder.Callback {
     static { System.loadLibrary("gekko"); }
 
+    /** Settings for `start`, which comes after. `language` is 0 to 5. */
+    native void options(int language, boolean component, boolean interpretedSound);
     native void start(String path, String saves, String name, boolean pal, int renderer, int scale);
     native void stop();
     native void surface(Surface s);
@@ -32,10 +41,20 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     native void ask(int what);
     native void pause(boolean on);
     native void fast(boolean on);
+    /** Changes to the disc image open as `fd`. */
+    native void disc(int fd);
 
-    static final int SAVE = 2, LOAD = 4, RESET = 8;
+    static final int SAVE = 2, LOAD = 4, RESET = 8, CHEATS = 32;
+    private static final int PICK_DISC = 1, PICK_CHEATS = 2;
     private PadView touch;
-    private ParcelFileDescriptor file;
+    /** Open files, kept because one that is garbage closes. */
+    private final ArrayList<ParcelFileDescriptor> files = new ArrayList<>();
+    /** The game's six-character code, "" for a program, and its discs: a digit, 0 for the first, then the address. */
+    private String game;
+    private final ArrayList<String> discs = new ArrayList<>();
+    /** The game runs while the app is in front and no dialog is open. */
+    private boolean front;
+    private int dialogs;
     private boolean fast;
     /** Device ids of the gamepads on ports 1 to 4, and what each holds. */
     private final int[] devices = {-1, -1, -1, -1};
@@ -62,15 +81,22 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         box.addView(touch, new FrameLayout.LayoutParams(-1, -1));
         showTouch(getPreferences(MODE_PRIVATE).getBoolean("touch", true));
         setContentView(box);
-        try {
-            file = getContentResolver().openFileDescriptor(getIntent().getData(), "r");
-        } catch (Exception e) {
+        int file = open(getIntent().getData());
+        if (file < 0) {
             say("This file can't be opened any more. Open it again from the list.");
             finish();
             return;
         }
         String name = getIntent().getStringExtra("name");
-        start("fd:" + file.getFd(), getFilesDir() + "/saves", name.replace('/', '_'), false,
+        game = getIntent().getStringExtra("game");
+        if (getIntent().getStringArrayListExtra("discs") != null) discs.addAll(getIntent().getStringArrayListExtra("discs"));
+        for (int n = 0; n < 2; n++) {
+            // One that was picked while playing, some other time.
+            String uri = getPreferences(MODE_PRIVATE).getString("disc" + n + game, null);
+            if (uri != null && !game.isEmpty() && !discs.contains(n + uri)) discs.add(n + uri);
+        }
+        options(language(), option("component"), option("interpretedSound"));
+        start("fd:" + file, getFilesDir() + "/saves", name.replace('/', '_'), false,
               GRAPHICS[graphics()][0], GRAPHICS[graphics()][1]);
     }
 
@@ -86,8 +112,8 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         }
     }
 
-    @Override protected void onResume() { super.onResume(); pause(false); }
-    @Override protected void onPause() { pause(true); super.onPause(); }
+    @Override protected void onResume() { super.onResume(); front = true; hold(); }
+    @Override protected void onPause() { front = false; hold(); super.onPause(); }
     @Override protected void onDestroy() {
         super.onDestroy();
         stop();
@@ -111,32 +137,194 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     private static final String[] GRAPHICS_NAMES = {"GPU, 1x resolution", "GPU, 2x resolution", "GPU, 3x resolution", "GPU, 4x resolution", "GPU, 2x, slower but more exact", "No GPU"};
     private int graphics() { return Math.max(0, Math.min(GRAPHICS.length - 1, getPreferences(MODE_PRIVATE).getInt("graphics", 1))); }
     private void chooseGraphics() {
-        new AlertDialog.Builder(this).setTitle("Graphics, from the next start of a game").setSingleChoiceItems(GRAPHICS_NAMES, graphics(), (d, i) -> {
+        show(new AlertDialog.Builder(this).setTitle("Graphics, from the next start of a game").setSingleChoiceItems(GRAPHICS_NAMES, graphics(), (d, i) -> {
             getPreferences(MODE_PRIVATE).edit().putInt("graphics", i).apply();
             d.dismiss();
-        }).show();
+        }));
     }
 
     private void showTouch(boolean on) { touch.setVisibility(on ? View.VISIBLE : View.GONE); }
 
+    // ---- Menus ----
+
+    private void hold() { pause(!front || dialogs > 0); }
+    private void show(AlertDialog.Builder b) {
+        dialogs++;
+        hold();
+        // Whatever is held now is let go of where the game doesn't see it.
+        for (int k = 0; k < 4; k++) {
+            buttons[k] = 0;
+            java.util.Arrays.fill(axes[k], 0);
+            if (devices[k] >= 0) send(k);
+        }
+        // A choice that opens another dialog has done so by the time this one reports its end.
+        Ui.show(b.setOnDismissListener(d -> { dialogs--; hold(); }));
+    }
+    private void choose(String title, String[] items, IntConsumer pick) {
+        show(new AlertDialog.Builder(this).setTitle(title).setItems(items, (d, i) -> pick.accept(i)));
+    }
+
     void menu() {
-        boolean shown = touch.getVisibility() == View.VISIBLE;
-        String[] items = {"Save state", "Load state", fast ? "Normal speed" : "Full speed", shown ? "Hide touch controls" : "Show touch controls", "Graphics", "Press reset", "Share log", "Close game"};
-        pause(true);
-        new AlertDialog.Builder(this).setItems(items, (d, i) -> {
+        if (dialogs > 0) return;
+        choose(null, new String[] {"Save state", "Load state", fast ? "Normal speed" : "Full speed", "Disc, cheats and reset", "Settings", "Close game"}, i -> {
             if (i == 0) ask(SAVE);
             if (i == 1) ask(LOAD);
             if (i == 2) fast(fast = !fast);
-            if (i == 3) {
+            if (i == 3) console();
+            if (i == 4) settings();
+            if (i == 5) finish();
+        });
+    }
+
+    private void console() {
+        choose("Disc, cheats and reset", new String[] {"Change the disc", "Cheats", "Open a file of cheats", "Press reset"}, i -> {
+            if (i == 0) chooseDisc();
+            if (i == 1) cheats();
+            if (i == 2) if (game.isEmpty()) say("Cheats are for discs only."); else pick(PICK_CHEATS);
+            if (i == 3) ask(RESET);
+        });
+    }
+
+    private static final String[] LANGUAGES = {"English", "German", "French", "Spanish", "Italian", "Dutch"};
+    private int language() { return Math.max(0, Math.min(5, getPreferences(MODE_PRIVATE).getInt("language", 0))); }
+    private boolean option(String name) { return getPreferences(MODE_PRIVATE).getBoolean(name, false); }
+    private void flip(String name) { getPreferences(MODE_PRIVATE).edit().putBoolean(name, !option(name)).apply(); }
+
+    private void settings() {
+        boolean shown = touch.getVisibility() == View.VISIBLE;
+        String[] items = {"Touch controls: " + (shown ? "shown" : "hidden"), "Graphics*: " + GRAPHICS_NAMES[graphics()],
+            "Sound*: " + (option("interpretedSound") ? "interpreted, exact but slow" : "high level, fast"),
+            "Language of European games*: " + LANGUAGES[language()], "Component cable, for progressive scan*: " + (option("component") ? "in" : "out"), "Share the log"};
+        choose("Settings (* from the next start of a game)", items, i -> {
+            if (i == 0) {
                 showTouch(!shown);
                 getPreferences(MODE_PRIVATE).edit().putBoolean("touch", !shown).apply();
-                if (shown) say("Back opens this menu.");
+                if (shown) say("Back or Select opens the menu.");
             }
-            if (i == 4) chooseGraphics();
-            if (i == 5) ask(RESET);
-            if (i == 6) Log.share(this);
-            if (i == 7) finish();
-        }).setOnDismissListener(d -> pause(false)).show();
+            if (i == 1) chooseGraphics();
+            if (i == 2) flip("interpretedSound");
+            if (i == 3) show(new AlertDialog.Builder(this).setTitle("Language of European games").setSingleChoiceItems(LANGUAGES, language(), (d, k) -> {
+                getPreferences(MODE_PRIVATE).edit().putInt("language", k).apply();
+                d.dismiss();
+            }));
+            if (i == 4) flip("component");
+            // With what changed.
+            if (i == 2 || i == 4) settings();
+            if (i == 5) Log.share(this);
+        });
+    }
+
+    private void pick(int what) {
+        startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), what);
+    }
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        if (result != RESULT_OK || data == null || data.getData() == null) return;
+        if (request == PICK_DISC) pickedDisc(data.getData());
+        if (request == PICK_CHEATS) pickedCheats(data.getData());
+    }
+
+    // ---- Discs ----
+
+    /** Opens a file for the machine; -1 if that isn't possible. */
+    private int open(Uri uri) {
+        try {
+            ParcelFileDescriptor f = getContentResolver().openFileDescriptor(uri, "r");
+            files.add(f);
+            return f.getFd();
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+    private boolean insert(String disc) {
+        int f = open(Uri.parse(disc.substring(1)));
+        if (f >= 0) disc(f);
+        return f >= 0;
+    }
+
+    /** Called from the machine's thread when the game asks for another disc than number `now`. */
+    void wantDisc(int now) {
+        runOnUiThread(() -> {
+            if (isFinishing()) return;
+            for (String d : discs) {
+                if (d.charAt(0) == '0' + now || !insert(d)) continue;
+                say("Changing to disc " + (char) (d.charAt(0) + 1));
+                return;
+            }
+            show(new AlertDialog.Builder(this).setMessage("The game asks for another disc.")
+                .setPositiveButton("Open a disc image", (d, w) -> pick(PICK_DISC)).setNegativeButton("Not now", null));
+        });
+    }
+
+    private void chooseDisc() {
+        String[] items = new String[discs.size() + 1];
+        for (int i = 0; i < discs.size(); i++) items[i] = "Disc " + (char) (discs.get(i).charAt(0) + 1) + ": " + Ui.name(this, Uri.parse(discs.get(i).substring(1)));
+        items[discs.size()] = "Open a disc image";
+        choose("Change the disc", items, i -> {
+            if (i == discs.size()) pick(PICK_DISC); else if (!insert(discs.get(i))) say("This file can't be opened any more.");
+        });
+    }
+
+    private void pickedDisc(Uri uri) {
+        int f = open(uri);
+        Core.Disc d = f < 0 ? null : Core.disc(f);
+        if (d == null) {
+            say("This is not a disc image.");
+            return;
+        }
+        disc(f);
+        if (!d.game.equals(game) || d.number > 1) return;
+        try {
+            getContentResolver().takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        } catch (SecurityException e) {
+            // It is only lent for now, and will be asked for again.
+        }
+        if (!discs.contains(d.number + uri.toString())) discs.add(0, d.number + uri.toString());
+        getPreferences(MODE_PRIVATE).edit().putString("disc" + d.number + game, uri.toString()).apply();
+    }
+
+    // ---- Cheats ----
+
+    private File cheatFile() { return new File(Core.folder(this), game + ".ini"); }
+
+    private void cheats() {
+        if (game.isEmpty()) {
+            say("Cheats are for discs only.");
+            return;
+        }
+        String[] all = Core.cheats(cheatFile());
+        if (all.length == 0) {
+            show(new AlertDialog.Builder(this).setMessage("There are no cheats for this game yet. They come from a text file of Action Replay or Gecko codes, as in Dolphin's game settings.")
+                .setPositiveButton("Open a file of cheats", (d, w) -> pick(PICK_CHEATS)).setNegativeButton("Back", null));
+            return;
+        }
+        boolean[] on = new boolean[all.length];
+        for (int i = 0; i < all.length; i++) {
+            on[i] = all[i].charAt(0) == '+';
+            all[i] = all[i].substring(1) + (all[i].charAt(0) == '?' ? " (encrypted or empty)" : "");
+        }
+        show(new AlertDialog.Builder(this).setTitle("Cheats").setMultiChoiceItems(all, on, (d, i, now) -> {
+            if (Core.switchCheat(cheatFile(), i, now)) ask(CHEATS); else say("The file of cheats could not be written.");
+        }));
+    }
+
+    private void pickedCheats(Uri uri) {
+        File to = cheatFile(), fresh = new File(to.getPath() + ".new");
+        try {
+            byte[] b = Ui.read(this, uri);
+            fresh.getParentFile().mkdirs();
+            try (FileOutputStream out = new FileOutputStream(fresh)) { out.write(b); }
+            if (Core.cheats(fresh).length == 0) {
+                fresh.delete();
+                say("There are no Action Replay or Gecko codes in this file.");
+                return;
+            }
+            if (!fresh.renameTo(to)) throw new IOException("rename");
+        } catch (IOException | RuntimeException e) {
+            say("This file can't be read.");
+            return;
+        }
+        ask(CHEATS);
+        cheats();
     }
 
     // ---- Gamepads ----
@@ -181,7 +369,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         }
     }
     @Override public boolean dispatchKeyEvent(KeyEvent e) {
-        if (e.getKeyCode() == KeyEvent.KEYCODE_BACK || e.getKeyCode() == KeyEvent.KEYCODE_BUTTON_MODE) {
+        if (e.getKeyCode() == KeyEvent.KEYCODE_BACK || e.getKeyCode() == KeyEvent.KEYCODE_BUTTON_MODE || e.getKeyCode() == KeyEvent.KEYCODE_BUTTON_SELECT) {
             if (e.getAction() == KeyEvent.ACTION_UP) menu();
             return true;
         }

@@ -26,3 +26,4 @@ State lives in one block at `c.st`; offsets are constants such as `G_WORK + ...`
 states: raise `SAVE_VERSION` when it changes, and list host addresses in `HOST_PARTS`.
 
 Sound is high level unless `--dsp lle` is given. References made with the DSP interpreter need that option; `check.py` passes it by default. `guest/hlebuild.sh` builds the high-level sound tests.
+- Start `out/desktop` in tests with `SDL_AUDIO_DRIVER=dummy`, or the owner hears every run.

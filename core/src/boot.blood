@@ -19,18 +19,23 @@ pub fn load_file(c: Cpu, path: str) needs { std.Unsafe, Host, Pool } fails { Boo
 /// whatever a game writes is in it at once. Call after `load_file`: Japanese games format cards differently
 /// and a few games can't use large ones, so theirs are kept apart, as in `card-a.jp.raw`.
 pub fn use_card(c: Cpu, k: u32, path: str) -> bool needs { std.Unsafe, Host } {
-    let japan = (r16(c, 0x206E) & 2) != 0
-    let flags = rt_game_flags(c)
+    let (p, n) = app_card_open(c, k, path, rt_game_flags(c), (r16(c, 0x206E) & 2) != 0)
+    if p == 0 { return false }
+    insert_card(c, k, p, n.to_u32())
+    true
+}
+/// Maps the card at `path` that a game with these RT_ flags uses, and gives its size; (0, 0) if it can't be used.
+fn app_card_open(c: Cpu, k: u32, path: str, flags: u32, japan: bool) -> (u64, u64) needs { std.Unsafe, Host } {
     let size: u64 = if (flags & RT_CARD_59) != 0 { 0x8_0000 } else if (flags & RT_CARD_251) != 0 { 0x20_0000 } else { 0x100_0000 }
     let kind = "${if japan { ".jp" } else { "" }}${if size == 0x100_0000 { "" } else { ".${size / 0x2000 - 5}" }}"
     let p = Host.card_map(std.bytes.of_str(rt_card_path(path, kind)), size)
     let n = Host.file_size()
-    // 4 to 128 megabits, in powers of two.
-    if p == 0 || n < 0x8_0000 || n > 0x100_0000 || (n & (n - 1)) != 0 { return false }
+    if p == 0 || !app_card_size(n) { return (0, 0) }
     if Host.file_new() != 0 { format_card(c, p, n.to_u32(), get(c, X_CLOCK).to_u64() + k.to_u64(), japan) }
-    insert_card(c, k, p, n.to_u32())
-    true
+    (p, n)
 }
+/// 4 to 128 megabits, in powers of two.
+fn app_card_size(n: u64) -> bool { n >= 0x8_0000 && n <= 0x100_0000 && (n & (n - 1)) == 0 }
 /// `path` with `kind` before its extension.
 fn rt_card_path(path: str, kind: str) -> str {
     let b = std.bytes.of_str(path)
@@ -121,5 +126,7 @@ fn boot_disc(c: Cpu) needs { std.Unsafe, Host, Pool } fails { BootError } {
 pub fn read_file(path: str) -> Vec<u8> needs { std.Unsafe, Host } {
     let p = Host.file_map(std.bytes.of_str(path))
     if p == 0 { return [] }
-    bytes_at(p, Host.file_size())
+    let b = bytes_at(p, Host.file_size())
+    Host.unmap(p, Host.file_size())
+    b
 }

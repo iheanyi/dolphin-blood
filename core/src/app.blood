@@ -1,0 +1,203 @@
+/// What the Mac and Android apps share: which game an image holds, changing to the other disc, the file of
+/// cheats, and saves in and out of the cards while no game runs.
+namespace gekko
+
+// ---- Discs --------------------------------------------------------------------------------------------
+
+/// Puts the mapped file at `p` in the drive, whose description must be blank. If it is no good, gives back the
+/// file and what was made for it.
+fn app_blob_open(c: Cpu, p: u64, n: u64) -> bool needs { std.Unsafe, Host } {
+    if blob_open(c, p, n) { return true }
+    put64(c, B_FILE, p)
+    put64(c, B_LEN, n)
+    app_blob_close(c, DISC)
+    false
+}
+/// Gives back the memory of a disc nothing uses any more. `d` is where it is described: DISC or RT_NEXT.
+@overflow(wrap)
+fn app_blob_close(c: Cpu, d: u64) needs { std.Unsafe, Host } {
+    let o = d - DISC
+    let count = get64(c, o + B_COUNT)
+    let table = match get64(c, o + B_KIND) {
+        2 => 0x8000 * 4,
+        5 => count * 12 + 8,
+        _ => count * 8 + 8,
+    }
+    Host.unmap(get64(c, o + B_FILE), get64(c, o + B_LEN))
+    Host.unmap(get64(c, o + B_TABLE), table)
+    Host.unmap(get64(c, o + B_RAW), get64(c, o + B_RAWS) * 24 + 8)
+    Host.unmap(get64(c, o + B_CACHE), RT_MOST_SLOTS * 32 + get64(c, o + B_BLOCK) * get64(c, o + RT_B_SLOTS))
+    for k in 0..32u64 { put64(c, d + k * 8, 0) }
+}
+
+/// What the disc image at `path` holds: six bytes of game code, one of disc number (0 is the first) and the
+/// title, in Windows-1252 or, for Japanese games, Shift JIS. Empty if it is no disc image.
+pub fn app_disc(path: str) -> Vec<u8> needs { std.Unsafe, Host, Pool } {
+    let p = Host.file_map(std.bytes.of_str(path))
+    if p == 0 { return [] }
+    let n = Host.file_size()
+    // A drive of its own, with the rest of a machine around it that is never touched.
+    let c = Cpu { st: Host.zeroed(STATE_SIZE), mem: 0 }
+    let out: Vec<u8> = []
+    if c.st == 0 {
+        Host.unmap(p, n)
+        return out
+    }
+    if app_blob_open(c, p, n) {
+        if blob_read(c, 0, 0x80, c.st) {
+            out = bytes_at(c.st, 7)
+            for v in bytes_at(c.st + 0x20, 0x60) {
+                if v == 0 { break }
+                out.push(v)
+            }
+        }
+        app_blob_close(c, DISC)
+    }
+    Host.unmap(c.st, STATE_SIZE)
+    out
+}
+
+/// Whether `disc`, from `app_disc`, is another disc of the game being played than the one in the drive or last in it.
+@overflow(wrap)
+pub fn app_disc_other(c: Cpu, disc: [u8]) -> bool needs { std.Unsafe, Pool } {
+    if disc.len() < 7 { return false }
+    let now = disc_name(c)
+    for k in 0..6u64 { if (now >> k * 8 & 255) != disc[k].to_u64() { return false } }
+    app_disc_number(c) != disc[6].to_u32()
+}
+/// The number of the disc in the drive, or last in it; 0 is the first.
+pub fn app_disc_number(c: Cpu) -> u32 needs { std.Unsafe, Pool } { (disc_name(c) >> 48 & 255).to_u32() }
+
+pub struct AppAsk { fields: u32 }
+/// Call after each field. True once each time the game asks for another disc, half a second later: about what
+/// a player takes to get to the lid.
+pub fn app_disc_due(c: Cpu, mut ask: AppAsk) -> bool needs { std.Unsafe } {
+    if get(c, RT_AUTO) == 0 { put(c, RT_AUTO, 2) }
+    // A drive that hasn't been reset since its last disc doesn't show that it was stopped, and some games have the
+    // lid opened for them, too.
+    let state = get(c, D_STATE)
+    let waits = state == DS_STOPPED || state == DS_CHANGED && get(c, RT_AUTO) == 3 || !has_disc(c) && get64(c, RT_OUT) != 0
+    if !waits || get64(c, RT_SWAPAT) != 0 || get64(c, RT_EJECTAT) != 0 {
+        ask.fields = 0
+        if get(c, RT_AUTO) == 3 { put(c, RT_AUTO, 2) }
+        return false
+    }
+    ask.fields = std.num.min(ask.fields + 1, 31)
+    ask.fields == 30
+}
+
+// ---- Cheats -------------------------------------------------------------------------------------------
+
+/// Runs the cheats before a field. Returns the name of one that was given up because it isn't supported, or "".
+pub fn app_cheats_run(c: Cpu, mut ch: RtCheats) -> str needs { std.Unsafe, Host, Pool } {
+    let on: Vec<u64> = []
+    for k in 0..ch.list.len() { if ch.list[k].on { on.push(k) } }
+    if on.len() == 0 { return "" }
+    rt_cheats_run(c, mut ch)
+    for k in on { if !ch.list[k].on { return ch.list[k].name.clone() } }
+    ""
+}
+
+/// The file of cheats `text` with code `n` on or off. Codes are switched by name, so any others of the same name
+/// follow it.
+pub fn app_cheats_switch(text: str, n: u64, on: bool) -> str {
+    let ch = rt_cheats_read(text)
+    if n >= ch.list.len() { return text.clone() }
+    let name = ch.list[n].name.clone()
+    let gecko = ch.list[n].gecko
+    for k in 0..ch.list.len() { if ch.list[k].name == name && ch.list[k].gecko == gecko { ch.list[k].on = on } }
+    let out: Vec<u8> = []
+    let section = ""
+    for raw in text.trim().split("\n") {
+        let l = raw.trim()
+        if l.starts_with("[") { section = l.clone() }
+        // Which are on is written anew below; a plus sign is the other way to say it.
+        if section == "[Gecko_Enabled]" || section == "[ActionReplay_Enabled]" { continue }
+        let codes = section == "[Gecko]" || section == "[ActionReplay]"
+        app_line(mut out, if codes && l.starts_with("+$") { l[1..] } else { raw })
+    }
+    for g in [true, false] {
+        app_line(mut out, if g { "[Gecko_Enabled]" } else { "[ActionReplay_Enabled]" })
+        for x in ch.list { if x.on && x.gecko == g { app_line(mut out, "$$${x.name}") } }
+    }
+    std.text.from_utf8_lossy(out)
+}
+fn app_line(mut out: Vec<u8>, l: str) {
+    for b in std.bytes.of_str(l) { out.push(b) }
+    out.push(10)
+}
+
+// ---- Saves --------------------------------------------------------------------------------------------
+
+pub struct AppSave { card: str, at: u64, game: str, name: str, blocks: u32 }
+
+/// A copy of the first `most` bytes of the card at `path`, and the card's size; (0, 0) if there is none. A copy,
+/// because checking a card's sums writes to it.
+fn app_card_copy(path: str, most: u64) -> (u64, u64) needs { std.Unsafe, Host } {
+    let p = Host.file_map(std.bytes.of_str(path))
+    if p == 0 { return (0, 0) }
+    let n = Host.file_size()
+    let to = if app_card_size(n) { Host.zeroed(most) } else { 0 }
+    if to != 0 { mem_copy(to, p, std.num.min(n, most)) }
+    Host.unmap(p, n)
+    if to == 0 { (0, 0) } else { (to, n) }
+}
+
+/// Every save on the cards that `use_card` makes of `dir`/card-a.raw and `dir`/card-b.raw.
+@overflow(wrap)
+pub fn app_saves(dir: str) -> Vec<AppSave> needs { std.Unsafe, Host } {
+    let out: Vec<AppSave> = []
+    for slot in ["a", "b"] { for kind in ["", ".251", ".59", ".jp", ".jp.251", ".jp.59"] {
+        let card = "$dir/card-$slot$kind.raw"
+        let (p, n) = app_card_copy(card, 0xA000)
+        if p == 0 { continue }
+        let d = rt_card_table(p, 1)
+        for k in 0..RT_CARD_FILES {
+            let e = d + k * 64
+            if d == 0 || ld32(e) == 0xFFFF_FFFF { continue }
+            let name: Vec<u8> = []
+            for v in bytes_at(e + 8, 32) {
+                if v == 0 { break }
+                name.push(v)
+            }
+            out.push(AppSave { card: card.clone(), at: k, game: std.text.from_utf8_lossy(bytes_at(e, 6)), name: std.text.from_utf8_lossy(name), blocks: rt_be16_at(e + 0x38) })
+        }
+        Host.unmap(p, 0xA000)
+    } }
+    out
+}
+/// A save as a GCI file; empty if the card is damaged there.
+pub fn app_save_get(s: AppSave) -> Vec<u8> needs { std.Unsafe, Host } {
+    let (p, n) = app_card_copy(s.card, 0x100_0000)
+    if p == 0 { return [] }
+    let out = rt_save_export(p, n, s.at)
+    Host.unmap(p, 0x100_0000)
+    out
+}
+/// Adds a GCI file to the card in slot A that its game uses, making the card if need be. Returns what went
+/// wrong, or "". No game may be running: games remember what is on a card.
+@overflow(wrap)
+pub fn app_save_add(dir: str, gci: [u8]) -> str needs { std.Unsafe, Host } {
+    if gci.len() < 64 || gci.len() != 64 + (gci[0x38].to_u64() << 8 | gci[0x39].to_u64()) * 0x2000 || gci.len() == 64 { return "This is not a .gci save" }
+    let _ = Host.make_dir(std.bytes.of_str(dir))
+    let c = Cpu { st: Host.zeroed(STATE_SIZE), mem: 0 }
+    if c.st == 0 { return "Out of memory" }
+    load_sram(c, read_file("$dir/sram.raw"))
+    put(c, X_CLOCK, (Host.local_seconds() - 0x386D_4380).to_u32())
+    let (p, n) = app_card_open(c, 0, "$dir/card-a.raw", rt_game_flags_of(std.text.from_utf8_lossy(gci[0..6])), gci[3] == 74)
+    Host.unmap(c.st, STATE_SIZE)
+    if p == 0 { return "The memory card can't be used" }
+    let ok = rt_save_import(p, n, gci)
+    let there = false
+    if !ok {
+        let d = rt_card_table(p, 1)
+        for k in 0..RT_CARD_FILES {
+            let same = d != 0
+            // The same bytes as `rt_save_import` tells saves apart by.
+            for i in 0..40u64 { if same && i != 6 && i != 7 && ld8(d + k * 64 + i) != gci[i] { same = false } }
+            if same { there = true }
+        }
+    }
+    Host.unmap(p, n)
+    if ok { "" } else if there { "This save is on the memory card already" } else { "There is no room for this save on the memory card" }
+}

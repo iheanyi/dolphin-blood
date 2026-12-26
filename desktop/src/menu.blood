@@ -1,0 +1,230 @@
+/// The menu that F1 opens over a stopped game: changing the disc, and which cheats are on. Text is SDL's own
+/// debugging font, drawn to a picture that is shown the way the loading screen is.
+namespace desktop
+
+const APP_W: i32 = 480
+const APP_H: i32 = 360
+const APP_ROWS: u64 = 24
+
+extern service AppSym { @c_symbol("app_on_file") fn on_file() -> std.ffi.CFn<fn(u64, u64, i32)>; }
+
+/// `picks` has room for the file that a dialog answers with: u32 done, then the path from byte 8 on.
+struct Menu { pixels: u64, ren: u64, tex: u64, picks: u64 }
+
+fn open_menu(s: Screen) -> Menu needs { std.Unsafe, gekko.Host, Sdl } {
+    let pixels = gekko.Host.zeroed((APP_W * APP_H * 4).to_u64())
+    let ren = Sdl.SDL_CreateSoftwareRenderer(Sdl.SDL_CreateSurfaceFrom(APP_W, APP_H, RGBA, pixels, APP_W * 4))
+    let tex = if s.ren != 0 { Sdl.SDL_CreateTexture(s.ren, RGBA, STREAMING, APP_W, APP_H) } else { 0 }
+    Menu { pixels, ren, tex, picks: gekko.Host.zeroed(0x4000) }
+}
+
+fn menu_text(m: Menu, x: i32, y: i32, text: str) needs { std.Unsafe, Sdl } {
+    provide { std.mem.Arena } {
+        let _ = try { Sdl.SDL_RenderDebugText(m.ren, x.to_f32(), y.to_f32(), std.ffi.CStr.from_str(text)?) } catch { _ => false }
+    }
+}
+
+/// Shows what was drawn in `m`, whichever renderer has the window.
+fn menu_show(c: gekko.Cpu, s: Screen, m: Menu, o: Options) needs { std.Unsafe, gekko.Host, gekko.Pool, Sdl, std.sys.Stdio, std.sys.Fs } {
+    let _ = Sdl.SDL_RenderPresent(m.ren)
+    if s.ren != 0 {
+        let _ = Sdl.SDL_UpdateTexture(m.tex, 0, m.pixels, APP_W * 4)
+        let _ = Sdl.SDL_RenderClear(s.ren)
+        let _ = Sdl.SDL_RenderTexture(s.ren, m.tex, 0, 0)
+        let _ = Sdl.SDL_RenderPresent(s.ren)
+    } else {
+        let (w, h) = screen_size(s)
+        let _ = gekko.gl_present_rgba(c, m.pixels, APP_W.to_u32(), APP_H.to_u32(), w, h)
+        show_screen(c, s)
+    }
+    if o.film != "" {
+        let out: Vec<u8> = []
+        for b in std.bytes.of_str("P6 $APP_W $APP_H 255\n") { out.push(b) }
+        for k in 0..(APP_W * APP_H * 4).to_u64() { if k % 4 != 3 { out.push(gekko.ld8(m.pixels + k)) } }
+        std.sys.Fs.write("${o.film}menu${gekko.Host.millis()}.ppm", out) catch { _ => std.sys.Stdio.eprintln("could not write the film") }
+    }
+}
+
+/// Lets the player choose one of `items`, starting at number `at`. None if they went back or closed the window,
+/// which is then left for the caller's own events.
+fn menu_pick(c: gekko.Cpu, s: Screen, m: Menu, o: Options, event: u64, title: str, items: [str], at: u64) -> Option<u64> needs { std.Unsafe, gekko.Host, gekko.Pool, Sdl, std.sys.Stdio, std.sys.Fs } {
+    let k = std.num.min(at, items.len() - 1)
+    let stale = true
+    while true {
+        if stale {
+            let _ = Sdl.SDL_SetRenderDrawColor(m.ren, 16, 16, 20, 255)
+            let _ = Sdl.SDL_RenderClear(m.ren)
+            let _ = Sdl.SDL_SetRenderDrawColor(m.ren, 255, 255, 255, 255)
+            menu_text(m, 16, 12, title)
+            // The page that `k` is on.
+            let from = k / APP_ROWS * APP_ROWS
+            for i in from..std.num.min(from + APP_ROWS, items.len()) {
+                let y = 34 + (i - from).to_i32() * 12
+                let red = i == k
+                let _ = Sdl.SDL_SetRenderDrawColor(m.ren, if red { 255 } else { 190 }, if red { 90 } else { 190 }, if red { 90 } else { 190 }, 255)
+                menu_text(m, 16, y, "${if red { "> " } else { "  " }}${items[i]}")
+            }
+            let _ = Sdl.SDL_SetRenderDrawColor(m.ren, 120, 120, 120, 255)
+            menu_text(m, 16, APP_H - 18, "Up and Down, Return to choose, Esc to go back")
+            stale = false
+            menu_show(c, s, m, o)
+        }
+        Sdl.SDL_DelayPrecise(10_000_000)
+        while Sdl.SDL_PollEvent(event) {
+            let kind = gekko.ld32(event)
+            if kind == QUIT {
+                let _ = Sdl.SDL_PushEvent(event)
+                return .None
+            }
+            // Keys by position, and a gamepad's by the same: 0 is south, 1 east, 4 and 5 back and guide.
+            let key = if kind == KEY_DOWN { gekko.ld32(event + 24) } else if kind == PAD_DOWN { 1000 + gekko.ld8(event + 20).to_u32() } else { 0 }
+            stale = true
+            match key {
+                82 | 1011 => k = if k == 0 { items.len() - 1 } else { k - 1 },
+                81 | 1012 => k = if k + 1 == items.len() { 0 } else { k + 1 },
+                40 | 1000 => return .Some(k),
+                41 | 58 | 1001 | 1004 | 1005 => return .None,
+                _ => (),
+            }
+        }
+    }
+    .None
+}
+
+@c_fn("app_on_file") @overflow(wrap)
+fn on_file(to: u64, files: u64, filter: i32) {
+    provide { std.Unsafe } {
+        let p = if files == 0 { 0 } else { gekko.ld64(files) }
+        let k: u64 = 0
+        while p != 0 && k < 0x3FF0 && gekko.ld8(p + k) != 0 {
+            gekko.st8(to + 8 + k, gekko.ld8(p + k))
+            k += 1
+        }
+        gekko.st8(to + 8 + k, 0)
+        gekko.st32(to, 1)
+    }
+}
+/// Asks for a file; "" if none was chosen.
+fn menu_file(s: Screen, m: Menu, event: u64) -> str needs { std.Unsafe, Sdl, AppSym } {
+    gekko.st32(m.picks, 0)
+    Sdl.SDL_ShowOpenFileDialog(std.ffi.CFn.raw(AppSym.on_file()), m.picks, s.window, 0, 0, 0, false)
+    while gekko.ld32(m.picks) == 0 {
+        while Sdl.SDL_PollEvent(event) {
+            if gekko.ld32(event) == QUIT {
+                let _ = Sdl.SDL_PushEvent(event)
+                return ""
+            }
+        }
+        Sdl.SDL_DelayPrecise(10_000_000)
+    }
+    let out: Vec<u8> = []
+    let k: u64 = 8
+    while gekko.ld8(m.picks + k) != 0 {
+        out.push(gekko.ld8(m.picks + k))
+        k += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The file of cheats for the game being played, or "" for a program that isn't a disc's.
+fn cheat_file(c: gekko.Cpu, o: Options) -> str needs { std.Unsafe } {
+    let id = gekko.rt_game_id(c)
+    if id == "" { "" } else { "${o.saves}/$id.ini" }
+}
+fn read_cheats(c: gekko.Cpu, o: Options) -> str needs { std.Unsafe, std.sys.Fs } {
+    let file = cheat_file(c, o)
+    if file == "" { return "" }
+    std.text.from_utf8_lossy(std.sys.Fs.read(file) catch { _ => std.bytes.of_str("") })
+}
+
+/// The menu. `asked` if it opens because the game wants another disc.
+fn menu(c: gekko.Cpu, s: Screen, m: Menu, o: Options, event: u64, mut cheats: gekko.RtCheats, asked: bool) needs { std.Unsafe, gekko.Host, gekko.Pool, Sdl, AppSym, std.sys.Stdio, std.sys.Fs } {
+    if asked {
+        if menu_pick(c, s, m, o, event, "The game asks for another disc", ["Open a disc image", "Not now"], 0) is .Some(0) { menu_disc(c, s, m, o, event) }
+        return
+    }
+    match menu_pick(c, s, m, o, event, "dolphin-blood", ["Back to the game", "Change the disc", "Cheats"], 0) {
+        .Some(1) => menu_disc(c, s, m, o, event),
+        .Some(2) => menu_cheats(c, s, m, o, event, mut cheats),
+        _ => (),
+    }
+}
+fn menu_disc(c: gekko.Cpu, s: Screen, m: Menu, o: Options, event: u64) needs { std.Unsafe, gekko.Host, gekko.Pool, Sdl, AppSym, std.sys.Stdio, std.sys.Fs } {
+    let file = menu_file(s, m, event)
+    if file != "" && !gekko.rt_disc_change(c, file) { let _ = menu_pick(c, s, m, o, event, "This is not a disc image", ["Back to the game"], 0) }
+}
+fn menu_cheats(c: gekko.Cpu, s: Screen, m: Menu, o: Options, event: u64, mut cheats: gekko.RtCheats) needs { std.Unsafe, gekko.Host, gekko.Pool, Sdl, AppSym, std.sys.Stdio, std.sys.Fs } {
+    let file = cheat_file(c, o)
+    if file == "" {
+        let _ = menu_pick(c, s, m, o, event, "Cheats are for discs only", ["Back to the game"], 0)
+        return
+    }
+    let at: u64 = 0
+    while true {
+        let text = read_cheats(c, o)
+        let list = gekko.rt_cheats_read(text)
+        let items: Vec<str> = ["Open a file of cheats"]
+        for x in list.list { items.push("${if x.on { "[x]" } else { "[ ]" }} ${x.name}${if x.lines.len() == 0 { " (encrypted or empty)" } else { "" }}") }
+        let title = if list.list.len() == 0 { "No cheats for ${gekko.rt_game_id(c)} yet" } else { "Cheats for ${gekko.rt_game_id(c)}" }
+        let Some(k) = menu_pick(c, s, m, o, event, title, items, at) else { return }
+        if k == 0 {
+            let from = menu_file(s, m, event)
+            if from == "" { continue }
+            text = std.text.from_utf8_lossy(std.sys.Fs.read(from) catch { _ => std.bytes.of_str("") })
+            if gekko.rt_cheats_read(text).list.len() == 0 {
+                let _ = menu_pick(c, s, m, o, event, "There are no Action Replay or Gecko codes in it", ["Back"], 0)
+                continue
+            }
+        } else {
+            text = gekko.app_cheats_switch(text, k - 1, !list.list[k - 1].on)
+        }
+        at = k
+        std.sys.Fs.write(file, std.bytes.of_str(text)) catch { _ => std.sys.Stdio.eprintln("could not write $file") }
+        cheats = gekko.rt_cheats_read(text)
+    }
+}
+
+/// Puts in the game's other disc if its image is beside the first one.
+fn disc_beside(c: gekko.Cpu, o: Options) -> bool needs { std.Unsafe, gekko.Host, gekko.Pool, std.sys.Fs } {
+    let dir = "."
+    let b = std.bytes.of_str(o.path)
+    for k in 0..b.len() { if b[k] == 47 { dir = if k == 0 { "/" } else { o.path[..k].clone() } } }
+    for e in std.sys.Fs.list(dir) catch { _ => [] } {
+        let name = std.bytes.of_str(e.name)
+        let image = false
+        for kind in ["iso", "gcm", "ciso", "gcz", "wia", "rvz"] {
+            let x = std.bytes.of_str(kind)
+            let same = name.len() > x.len() && name[name.len() - x.len() - 1] == 46
+            for k in 0..x.len() { if same && (name[name.len() - x.len() + k] | 32) != x[k] { same = false } }
+            if same { image = true }
+        }
+        if image && gekko.app_disc_other(c, gekko.app_disc("$dir/${e.name}")) && gekko.rt_disc_change(c, "$dir/${e.name}") { return true }
+    }
+    false
+}
+
+/// Takes the saves in the files of `o.imports` into the memory card, then writes every save there is to `o.exports`.
+fn move_saves(o: Options) -> bool needs { std.Unsafe, gekko.Host, std.sys.Stdio, std.sys.Fs } {
+    let good = true
+    for f in o.imports {
+        let wrong = gekko.app_save_add(o.saves, std.sys.Fs.read(f) catch { _ => std.bytes.of_str("") })
+        if wrong != "" { good = false }
+        std.sys.Stdio.eprintln(if wrong == "" { "added $f" } else { "$f: $wrong" })
+    }
+    if o.exports == "" { return good }
+    let _ = gekko.Host.make_dir(std.bytes.of_str(o.exports))
+    let n: u32 = 0
+    for s in gekko.app_saves(o.saves) {
+        n += 1
+        // A game's own names for its saves may have anything in them; the number keeps two cards' apart.
+        let name: Vec<u8> = []
+        for b in std.bytes.of_str("${s.game}-${s.name}") { name.push(if b < 32 || b == 47 || b == 58 { 95 } else { b }) }
+        let file = "${o.exports}/${std.text.from_utf8_lossy(name)}-$n.gci"
+        let gci = gekko.app_save_get(s)
+        let ok = gci.len() != 0
+        if ok { std.sys.Fs.write(file, gci) catch { _ => ok = false } }
+        if !ok { good = false }
+        std.sys.Stdio.eprintln(if ok { "wrote $file" } else { "could not write $file" })
+    }
+    good
+}

@@ -1,0 +1,192 @@
+/// Skips idle loops without changing anything the game can see.
+///
+/// A game that waits often has a thread that only yields, thousands of times per field. Within a slice
+/// nothing outside the processor changes, so if one lap leaves every register and every memory word it
+/// touched as they were, all laps until the slice ends are the same: only the cycles they take remain.
+/// `sp_skip` proves that by interpreting one lap and undoing it, then remembers what the lap depended on.
+namespace gekko
+
+const SP_LONGEST: u32 = 1500 // instructions in a lap
+const SP_SHORTEST: u32 = 2000 // cycles left in a slice that are worth a look
+const SP_LOOPS: u64 = 1024
+const SP_UNBROKEN: u32 = 90 // instructions without a jump; from 100 on the JIT would split the block
+
+/// What starting at `pc` with stack pointer `sp` led to: a lap of `length` cycles that depends on `cells`,
+/// pairs of a host address and the 8 bytes there, or no lap (`length` 0) `fails` times. It isn't worth
+/// trying for `rest` more visits.
+struct SpLoop { pc: u32, sp: u32, length: u32, fails: u32, rest: u32, cells: Vec<u64> }
+pub struct SpIdle { loops: Vec<SpLoop>, log: Vec<u64> }
+
+fn SpIdle.new() -> SpIdle {
+    let loops: Vec<SpLoop> = []
+    for _ in 0..SP_LOOPS { loops.push(SpLoop { pc: 0, sp: 0, length: 0, fails: 0, rest: 0, cells: [] }) }
+    SpIdle { loops, log: [] }
+}
+
+/// At the start of a slice: takes off the cycles of all whole laps that fit, if the machine is idling.
+@overflow(wrap)
+fn sp_skip(mut s: SpIdle, c: Cpu) needs { std.Unsafe, Pool } {
+    let left = get(c, O_DOWN)
+    if left.to_i32() < SP_SHORTEST.to_i32() || get(c, O_DECPEND) != 0 || get(c, O_FLUSH) != 0 || get(c, O_STOP) != 0 || get(c, O_PMI) != 0 || get(c, RT_H_IRQ) != 0 { return }
+    let pc = get(c, O_PC)
+    let sp = gpr(c, 1)
+    let k = ((pc >> 2 ^ pc >> 11 ^ sp >> 3 ^ sp >> 12).to_u64() * 0x9E37_79B9 >> 12) % SP_LOOPS
+    sp_visit(mut s.loops[k], mut s.log, c, pc, sp, left)
+}
+@overflow(wrap)
+fn sp_visit(mut l: SpLoop, mut log: Vec<u64>, c: Cpu, pc: u32, sp: u32, left: u32) needs { std.Unsafe, Pool } {
+    if l.pc != pc || l.sp != sp {
+        // Busy code comes by most places once, so the first visit is only noted.
+        l.pc = pc
+        l.sp = sp
+        l.length = 0
+        l.fails = 0
+        l.rest = 0
+        return
+    }
+    if l.length == 0 || !sp_same(l.cells) {
+        if l.rest != 0 {
+            l.rest -= 1
+            return
+        }
+        l.length = sp_lap(mut log, c)
+        if l.length == 0 {
+            l.fails = std.num.min(l.fails + 1, 8)
+            l.rest = 1 << l.fails
+            return
+        }
+        l.fails = 0
+        std.mem.swap(mut l.cells, mut log)
+    }
+    put(c, O_DOWN, left - (left - 1) / l.length * l.length)
+}
+
+@overflow(wrap)
+fn sp_same(cells: [u64]) -> bool needs { std.Unsafe } {
+    let i: u64 = 0
+    while i < cells.len() {
+        if ld64(cells[i]) != cells[i + 1] { return false }
+        i += 2
+    }
+    true
+}
+@inline(always) fn sp_note(mut log: Vec<u64>, at: u64) needs { std.Unsafe } {
+    log.push(at & ~7u64)
+    log.push(ld64(at & ~7u64))
+}
+
+/// Interprets one lap from PC and undoes it. Returns its length, with what it depends on in `log`, or 0
+/// if the machine did not come back to the same state.
+@overflow(wrap)
+fn sp_lap(mut log: Vec<u64>, c: Cpu) -> u32 needs { std.Unsafe, Pool } {
+    log.clear()
+    let start = get(c, O_PC)
+    let down = get(c, O_DOWN)
+    for k in 0..16u64 { sp_note(mut log, c.st + O_GPR + k * 8) }
+    for k in 0..12u64 { sp_note(mut log, c.st + O_CR + k * 8) } // CR to FPSCR
+    sp_note(mut log, c.st + O_RES)
+    let regs = log.len()
+    let n: u32 = 0
+    let unbroken: u32 = 0
+    let back = false
+    let text: u64 = 0 // host address of the code - guest address, in the 128 KiB around `last`
+    let last: u32 = 0
+    while !back && n < SP_LONGEST {
+        let pc = get(c, O_PC)
+        // Other ways to reach memory have tables that a lap could change.
+        if (get(c, O_MSR) & 0x30) != 0x30 { break }
+        if text == 0 || (pc ^ last) >> 17 != 0 {
+            text = sp_at(mut log, c, O_IMAP, pc) - pc.to_u64()
+            if text + pc.to_u64() == 0 { break }
+        }
+        last = pc
+        let i = ld32(text + pc.to_u64()).swap_bytes()
+        if !sp_plain(mut log, c, i) { break }
+        step(c)
+        n += 1
+        let to = get(c, O_PC)
+        unbroken = if to == pc + 4 { unbroken + 1 } else { 0 }
+        if unbroken > SP_UNBROKEN { break }
+        // The JIT gives up the rest of the slice in the smallest waiting loops.
+        if to <= pc && (i >> 26 == 16 || i >> 26 == 18) && (to == pc || busy_wait(text, to, pc)) { break }
+        back = to == start && sp_same(log[0..regs])
+    }
+    put(c, O_DOWN, down)
+    let moved = (get(c, O_MSR) & 0x30) != 0x30
+    // Undo from the last access to the first, then see whether that changed anything.
+    let ends: Vec<u64> = []
+    let k: u64 = 0
+    while k < log.len() {
+        ends.push(ld64(log[k]))
+        k += 2
+    }
+    while k > 0 {
+        k -= 2
+        st64(log[k], log[k + 1])
+    }
+    if moved { mmu_mode(c) }
+    if !back { return 0 }
+    while k < log.len() {
+        log[k + 1] = ld64(log[k])
+        if log[k + 1] != ends[k / 2] { return 0 }
+        k += 2
+    }
+    n
+}
+
+/// Host address of `ea` if a BAT maps it to memory, or 0. `map` is O_DMAP or O_IMAP.
+@overflow(wrap)
+fn sp_at(mut log: Vec<u64>, c: Cpu, map: u64, ea: u32) -> u64 needs { std.Unsafe } {
+    let at = get64(c, map) + (ea >> 17).to_u64() * 4
+    let e = ld32(at)
+    if (e & MMU_RAM) == 0 { return 0 }
+    sp_note(mut log, at)
+    c.mem + (e & 0xFFFE_0000 | ea & 0x1_FFFF).to_u64()
+}
+
+/// Whether instruction `i` depends on and changes nothing but registers and main memory. Logs the memory
+/// and special registers it is about to touch.
+@overflow(wrap)
+fn sp_plain(mut log: Vec<u64>, c: Cpu, i: u32) -> bool needs { std.Unsafe } {
+    let op = i >> 26
+    match op {
+        7 | 8 | 10 | 11 | 12 | 13 | 14 | 15 | 16 | 18 | 20 | 21 | 23 | 24 | 25 | 26 | 27 | 28 | 29 => return true,
+        19 => {
+            sp_note(mut log, c.st + O_SPR + 26 * 4) // SRR0 and SRR1, for rfi
+            return true
+        }
+        46 | 47 => {
+            let ea = ea_d(c, i)
+            if (ea & 3) != 0 { return false }
+            for k in 0..32 - rd(i) {
+                let p = sp_at(mut log, c, O_DMAP, ea + k * 4)
+                if p == 0 { return false }
+                sp_note(mut log, p)
+            }
+            return true
+        }
+        31 => {
+            match i >> 1 & 0x3FF {
+                0 | 32 | 266 | 10 | 138 | 234 | 202 | 40 | 8 | 136 | 232 | 200 | 104 | 491 | 459 | 75 | 11 | 235 | 28 | 60 | 444 | 124
+                    | 316 | 412 | 476 | 284 | 26 | 922 | 954 | 24 | 536 | 792 | 824 | 598 | 854 | 19 | 144 | 83 | 146 => return true,
+                339 | 467 => {
+                    let n = ra(i) | rb(i) << 5
+                    if n == 1 || n == 8 || n == 9 { return true }
+                    if n != 26 && n != 27 && (n < 272 || n > 275) && (n < 912 || n > 919) { return false }
+                    sp_note(mut log, c.st + O_SPR + n.to_u64() * 4)
+                    return true
+                }
+                _ => ()
+            }
+        }
+        _ => ()
+    }
+    if int_access(i) is .Some(a) {
+        let ea = if op == 31 { if a.3 { ea_xu(c, i) } else { ea_x(c, i) } } else if a.3 { ea_du(c, i) } else { ea_d(c, i) }
+        let p = sp_at(mut log, c, O_DMAP, ea)
+        if p == 0 || (ea & (a.0 - 1)) != 0 { return false }
+        sp_note(mut log, p)
+        return true
+    }
+    false
+}

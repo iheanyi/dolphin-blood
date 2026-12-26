@@ -65,6 +65,102 @@ pub extern service Pool {
     @indirect fn egl_ask(f: u64, display: u64, of: u64, what: i32, to: u64) -> u32;
     @indirect fn egl_choose(f: u64, display: u64, want: u64, to: u64, room: i32, n: u64) -> u32;
     @indirect fn glx_android_log(f: u64, level: i32, tag: u64, text: u64) -> i32;
+    // Metal, for `mtl.blood`. The first ones are functions and the rest are methods, called on their first
+    // argument; everything else that is an object is a plain number.
+    @target(os: "macos") fn mtl_device() -> u64 = "MTLCreateSystemDefaultDevice";
+    @target(os: "macos") fn mtl_pool() -> u64 = "objc_autoreleasePoolPush";
+    @target(os: "macos") fn mtl_unpool(p: u64) = "objc_autoreleasePoolPop";
+    @target(os: "macos") fn mtl_retain(o: u64) -> u64 = "objc_retain";
+    @target(os: "macos") fn mtl_release(o: u64) = "objc_release";
+    @target(os: "macos") fn mtl_class(name: std.ffi.CStr) -> MtlId = "objc_getClass";
+    @target(os: "macos") fn mtl_print(file: i32, s: [u8]) -> i64 = "write";
+    @target(os: "macos") fn mtl_log(s: [u8]) = "host_log_line";
+    @target(os: "macos") fn mtl_cfstring(allocator: u64, s: [u8], encoding: u32, external: u8) -> u64 = "CFStringCreateWithBytes";
+    @target(os: "macos") fn mtl_malloc(n: u64) -> u64 = "malloc";
+    @target(os: "macos") fn mtl_free(p: u64) = "free";
+    @target(os: "macos") fn mtl_file(path: u64, how: std.ffi.CStr) -> u64 = "fopen";
+    @target(os: "macos") fn mtl_read(to: u64, size: u64, n: u64, file: u64) -> u64 = "fread";
+    @target(os: "macos") fn mtl_write(from: u64, size: u64, n: u64, file: u64) -> u64 = "fwrite";
+    @target(os: "macos") fn mtl_flush(file: u64) -> i32 = "fflush";
+    @target(os: "macos") fn mtl_rewind(file: u64) = "rewind";
+    @target(os: "macos") fn mtl_close(file: u64) -> i32 = "fclose";
+    @target(os: "macos") @objc("supportsFamily:") fn mtl_supports(o: MtlId, family: i64) -> bool
+    @target(os: "macos") @objc("newCommandQueue") fn mtl_new_queue(o: MtlId) -> u64
+    @target(os: "macos") @objc("newBufferWithLength:options:") fn mtl_new_buffer(o: MtlId, n: u64, how: u64) -> u64
+    @target(os: "macos") @objc("contents") fn mtl_contents(o: MtlId) -> u64
+    @target(os: "macos") @objc("new") fn mtl_new(o: MtlId) -> u64
+    @target(os: "macos") @objc("UTF8String") fn mtl_utf8(o: MtlId) -> u64
+    @target(os: "macos") @objc("localizedDescription") fn mtl_describe(o: MtlId) -> u64
+    @target(os: "macos") @objc("colorAttachments") fn mtl_colors(o: MtlId) -> u64
+    @target(os: "macos") @objc("objectAtIndexedSubscript:") fn mtl_nth(o: MtlId, n: u64) -> u64
+    @target(os: "macos") @objc("depthAttachment") fn mtl_pass_depth(o: MtlId) -> u64
+    @target(os: "macos") @objc("setTexture:") fn mtl_set_texture(o: MtlId, t: u64)
+    @target(os: "macos") @objc("setStoreAction:") fn mtl_set_store(o: MtlId, v: u64)
+    @target(os: "macos") @objc("setLoadAction:") fn mtl_set_load(o: MtlId, v: u64)
+    @target(os: "macos") @objc("setClearColor:") fn mtl_set_clear_color(o: MtlId, move v: MtlColor)
+    @target(os: "macos") @objc("setClearDepth:") fn mtl_set_clear_depth(o: MtlId, v: f64)
+    @target(os: "macos") @objc("setVisibilityResultBuffer:") fn mtl_set_visibility(o: MtlId, b: u64)
+    @target(os: "macos") @objc("texture2DDescriptorWithPixelFormat:width:height:mipmapped:") fn mtl_describe_2d(o: MtlId, format: u64, w: u64, h: u64, mips: bool) -> u64
+    @target(os: "macos") @objc("setMipmapLevelCount:") fn mtl_set_levels(o: MtlId, n: u64)
+    @target(os: "macos") @objc("setUsage:") fn mtl_set_usage(o: MtlId, v: u64)
+    @target(os: "macos") @objc("setStorageMode:") fn mtl_set_storage(o: MtlId, v: u64)
+    @target(os: "macos") @objc("newTextureWithDescriptor:") fn mtl_new_texture(o: MtlId, d: u64) -> u64
+    @target(os: "macos") @objc("replaceRegion:mipmapLevel:withBytes:bytesPerRow:") fn mtl_replace(o: MtlId, move area: MtlArea, level: u64, from: u64, row: u64)
+    @target(os: "macos") @objc("setSAddressMode:") fn mtl_set_wrap_s(o: MtlId, v: u64)
+    @target(os: "macos") @objc("setTAddressMode:") fn mtl_set_wrap_t(o: MtlId, v: u64)
+    @target(os: "macos") @objc("setMagFilter:") fn mtl_set_near(o: MtlId, v: u64)
+    @target(os: "macos") @objc("setMinFilter:") fn mtl_set_far(o: MtlId, v: u64)
+    @target(os: "macos") @objc("setMipFilter:") fn mtl_set_mip(o: MtlId, v: u64)
+    @target(os: "macos") @objc("setLodMinClamp:") fn mtl_set_least(o: MtlId, v: f32)
+    @target(os: "macos") @objc("setLodMaxClamp:") fn mtl_set_most(o: MtlId, v: f32)
+    @target(os: "macos") @objc("newSamplerStateWithDescriptor:") fn mtl_new_sampler(o: MtlId, d: u64) -> u64
+    @target(os: "macos") @objc("setDepthCompareFunction:") fn mtl_set_compare(o: MtlId, v: u64)
+    @target(os: "macos") @objc("setDepthWriteEnabled:") fn mtl_set_depth_write(o: MtlId, on: bool)
+    @target(os: "macos") @objc("newDepthStencilStateWithDescriptor:") fn mtl_new_test(o: MtlId, d: u64) -> u64
+    @target(os: "macos") @objc("setFastMathEnabled:") fn mtl_set_fast(o: MtlId, on: bool)
+    @target(os: "macos") @objc("newLibraryWithSource:options:error:") fn mtl_new_library(o: MtlId, source: u64, options: u64, @ptr mut error: [u64]) -> u64
+    @target(os: "macos") @objc("newFunctionWithName:") fn mtl_new_function(o: MtlId, name: u64) -> u64
+    @target(os: "macos") @objc("setVertexFunction:") fn mtl_set_vertex(o: MtlId, f: u64)
+    @target(os: "macos") @objc("setFragmentFunction:") fn mtl_set_fragment(o: MtlId, f: u64)
+    @target(os: "macos") @objc("setPixelFormat:") fn mtl_set_format(o: MtlId, v: u64)
+    @target(os: "macos") @objc("setWriteMask:") fn mtl_set_mask(o: MtlId, v: u64)
+    @target(os: "macos") @objc("setDepthAttachmentPixelFormat:") fn mtl_set_depth_format(o: MtlId, v: u64)
+    @target(os: "macos") @objc("newRenderPipelineStateWithDescriptor:error:") fn mtl_new_pipeline(o: MtlId, d: u64, @ptr mut error: [u64]) -> u64
+    @target(os: "macos") @objc("newComputePipelineStateWithFunction:error:") fn mtl_new_kernel(o: MtlId, f: u64, @ptr mut error: [u64]) -> u64
+    @target(os: "macos") @objc("commandBufferWithUnretainedReferences") fn mtl_command_buffer(o: MtlId) -> u64
+    @target(os: "macos") @objc("presentDrawable:") fn mtl_present(o: MtlId, d: u64)
+    @target(os: "macos") @objc("commit") fn mtl_commit(o: MtlId)
+    @target(os: "macos") @objc("status") fn mtl_status(o: MtlId) -> u64
+    @target(os: "macos") @objc("waitUntilCompleted") fn mtl_wait_done(o: MtlId)
+    @target(os: "macos") @objc("error") fn mtl_error(o: MtlId) -> u64
+    @target(os: "macos") @objc("renderCommandEncoderWithDescriptor:") fn mtl_render(o: MtlId, d: u64) -> u64
+    @target(os: "macos") @objc("computeCommandEncoder") fn mtl_compute(o: MtlId) -> u64
+    @target(os: "macos") @objc("blitCommandEncoder") fn mtl_blit(o: MtlId) -> u64
+    @target(os: "macos") @objc("endEncoding") fn mtl_end_encoding(o: MtlId)
+    @target(os: "macos") @objc("setDepthClipMode:") fn mtl_clip(o: MtlId, v: u64)
+    @target(os: "macos") @objc("setVertexBuffer:offset:atIndex:") fn mtl_vertex_buffer(o: MtlId, b: u64, at: u64, n: u64)
+    @target(os: "macos") @objc("setVertexBytes:length:atIndex:") fn mtl_vertex_bytes(o: MtlId, from: u64, size: u64, n: u64)
+    @target(os: "macos") @objc("setFragmentBuffer:offset:atIndex:") fn mtl_fragment_buffer(o: MtlId, b: u64, at: u64, n: u64)
+    @target(os: "macos") @objc("setFragmentBufferOffset:atIndex:") fn mtl_fragment_offset(o: MtlId, at: u64, n: u64)
+    @target(os: "macos") @objc("setFragmentBytes:length:atIndex:") fn mtl_fragment_bytes(o: MtlId, @ptr from: [u32], size: u64, n: u64)
+    @target(os: "macos") @objc("setFragmentTexture:atIndex:") fn mtl_fragment_texture(o: MtlId, t: u64, n: u64)
+    @target(os: "macos") @objc("setFragmentSamplerState:atIndex:") fn mtl_fragment_sampler(o: MtlId, s: u64, n: u64)
+    @target(os: "macos") @objc("setRenderPipelineState:") fn mtl_set_pipeline(o: MtlId, p: u64)
+    @target(os: "macos") @objc("setDepthStencilState:") fn mtl_set_test(o: MtlId, s: u64)
+    @target(os: "macos") @objc("setScissorRect:") fn mtl_set_scissor(o: MtlId, move r: MtlRect)
+    @target(os: "macos") @objc("setVisibilityResultMode:offset:") fn mtl_set_counting(o: MtlId, how: u64, at: u64)
+    @target(os: "macos") @objc("drawPrimitives:vertexStart:vertexCount:") fn mtl_draw(o: MtlId, kind: u64, first: u64, n: u64)
+    @target(os: "macos") @objc("setComputePipelineState:") fn mtl_set_kernel(o: MtlId, p: u64)
+    @target(os: "macos") @objc("setTexture:atIndex:") fn mtl_kernel_texture(o: MtlId, t: u64, n: u64)
+    @target(os: "macos") @objc("setBuffer:offset:atIndex:") fn mtl_kernel_buffer(o: MtlId, b: u64, at: u64, n: u64)
+    @target(os: "macos") @objc("setBytes:length:atIndex:") fn mtl_kernel_bytes(o: MtlId, @ptr from: [u32], size: u64, n: u64)
+    @target(os: "macos") @objc("dispatchThreads:threadsPerThreadgroup:") fn mtl_dispatch(o: MtlId, move all: MtlGrid, move group: MtlGrid)
+    @target(os: "macos") @objc("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:") fn mtl_copy_out(o: MtlId, t: u64, slice: u64, level: u64, move from: MtlGrid, move size: MtlGrid, to: u64, at: u64, row: u64, all: u64)
+    @target(os: "macos") @objc("setDevice:") fn mtl_set_device(o: MtlId, d: u64)
+    @target(os: "macos") @objc("setFramebufferOnly:") fn mtl_set_only_drawn(o: MtlId, on: bool)
+    @target(os: "macos") @objc("setDrawableSize:") fn mtl_set_drawable_size(o: MtlId, move size: MtlSize)
+    @target(os: "macos") @objc("nextDrawable") fn mtl_next_drawable(o: MtlId) -> u64
+    @target(os: "macos") @objc("texture") fn mtl_drawable_texture(o: MtlId) -> u64
 }
 pub extern service PoolSym {
     @c_symbol("gekko_work") fn work() -> std.ffi.CFn<fn(u64, u64, u32, u32)>;

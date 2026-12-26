@@ -1,0 +1,148 @@
+/// Metal's language for the programs of the hardware renderer. `glsl.blood` writes their bodies in OpenGL's
+/// language; the names below give those the same meaning here, and a struct stands in for its global variables.
+namespace gekko
+
+const MSL_NAMES: str = r#"#include <metal_stdlib>
+using namespace metal;
+typedef int2 ivec2;typedef int3 ivec3;typedef int4 ivec4;typedef uint2 uvec2;typedef uint4 uvec4;
+typedef float2 vec2;typedef float3 vec3;typedef float4 vec4;
+#define uniform
+#define discard discard_fragment()
+#define dFdx dfdx
+#define dFdy dfdy
+#define floatBitsToInt as_type<int>
+#define greaterThan(a,b) ((a)>(b))
+#define equal(a,b) ((a)==(b))
+#define notEqual(a,b) ((a)!=(b))
+struct sampler2D{texture2d<float> t;sampler s;};
+struct pixel{vec4 v;};
+static inline vec4 texelFetch(sampler2D s,ivec2 p,int l){return s.t.read(uint2(p),uint(l));}
+static inline vec4 texelFetch(pixel s,ivec2 p,int l){return s.v;}
+static inline vec4 textureLod(sampler2D s,vec2 p,float l){return s.t.sample(s.s,p,level(l));}
+static inline vec4 texture(sampler2D s,vec2 p){return s.t.sample(s.s,p,level(0));}
+static inline ivec2 textureSize(sampler2D s,int l){return ivec2(s.t.get_width(),s.t.get_height());}
+constexpr sampler plain(filter::nearest);
+constexpr sampler smooth(filter::linear);
+"#;
+const MSL_UNIFORMS: str = "struct U{ivec4 I[4];ivec4 K[4];ivec4 L;ivec4 N;ivec4 G;vec4 F;vec4 Q[3];ivec4 M[6];ivec4 T[8];};\n";
+/// Covers everything the scissor rectangle lets through.
+const MSL_COVER: str = r#"struct V{vec4 P [[position]];};
+vertex V v(uint n [[vertex_id]]){V o;o.P=vec4(n==1?3.0:-1.0,n==2?3.0:-1.0,0.0,1.0);return o;}
+struct Set{ivec4 a,b;vec4 c;};
+"#;
+
+/// The names, and the vertex function of key `k`: positions are in pixels of the console with the top row first.
+@overflow(wrap)
+fn mtl_vertex(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
+    let b = gl_text()
+    let gen = gl_get(k, GLK_GEN)
+    let nt = gen & 15
+    let nc = gen >> 4 & 15
+    b.push_str(MSL_NAMES)
+    b.push_str("struct V{vec4 P [[position]];float vz [[center_no_perspective]];")
+    for i in 0..nc { b.push_str("vec4 C$i [[center_no_perspective]];") }
+    for i in 0..nt { b.push_str("vec3 V$i [[center_no_perspective]];") }
+    b.push_str("};\nvertex V v(uint n [[vertex_id]],device const packed_float3* d [[buffer(0)]],constant vec2& at [[buffer(1)]]){\n")
+    b.push_str("device const float* f=(device const float*)d+n*${3 + nc * 4 + nt * 3};V o;o.vz=f[2];")
+    let depth = if (gl_get(k, GLK_FLAGS) & GLF_DEPTH) != 0 { "0.5" } else { "f[2]/16777216.0" }
+    b.push_str("o.P=vec4((f[0]+at.x)*(2.0/640.0)-1.0,1.0-(f[1]+at.y)*(2.0/528.0),$depth,1.0);\n")
+    for i in 0..nc {
+        let q = 3 + i * 4
+        b.push_str("o.C$i=vec4(f[$q],f[${q + 1}],f[${q + 2}],f[${q + 3}]);")
+    }
+    for i in 0..nt {
+        let q = 3 + nc * 4 + i * 3
+        b.push_str("o.V$i=vec3(f[$q],f[${q + 1}],f[${q + 2}]);")
+    }
+    b.push_str("return o;}\n")
+    b
+}
+
+/// What stands before the functions of `gl_fragment`.
+fn mtl_begin(mut b: std.bytes.Bytes, k: u64) needs { std.Unsafe } {
+    let gen = gl_get(k, GLK_GEN)
+    b.push_str(MSL_UNIFORMS)
+    b.push_str("struct Pixel{constant ivec4 *I,*K;ivec4 L,N,G;vec4 F;constant vec4 *Q;constant ivec4 *M,*T;vec4 at,gl_FragCoord,o;float vz,gl_FragDepth,mark;\n")
+    for i in 0..gen >> 4 & 15 { b.push_str("vec4 C$i;") }
+    for i in 0..gen & 15 { b.push_str("vec3 V$i;") }
+    b.push_str("\n")
+}
+/// And what stands after them.
+@overflow(wrap)
+fn mtl_finish_text(mut b: std.bytes.Bytes, k: u64) needs { std.Unsafe } {
+    let gen = gl_get(k, GLK_GEN)
+    let flags = gl_get(k, GLK_FLAGS)
+    let depth = (flags & GLF_DEPTH) != 0
+    let boxed = (flags & GLF_BOX) != 0
+    b.push_str("};\nstruct Out{vec4 o [[color(0)]];${if boxed { "float mark [[color(1)]];" } else { "" }}${if depth { "float z [[depth(any)]];" } else { "" }}};\n")
+    b.push_str("fragment Out f(V i [[stage_in]],vec4 o [[color(0)]],${if boxed { "float mark [[color(1)]]," } else { "" }}constant U& u [[buffer(0)]]")
+    let set = gl_text()
+    for n in 0..8u32 {
+        let v = gl_get(k, GLK_UNIT + n.to_u64())
+        if v == 0 || (gen & 15) == 0 { continue }
+        let fast = (v >> 9 & 1) != 0
+        b.push_str(",texture2d<float> t$n [[texture($n)]]")
+        if fast { b.push_str(",sampler z$n [[sampler($n)]]") }
+        set.push_str("p.s$n.t=t$n;p.s$n.s=${if fast { "z$n" } else { "plain" }};")
+    }
+    b.push_str("){\nPixel p;p.I=u.I;p.K=u.K;p.L=u.L;p.N=u.N;p.G=u.G;p.F=u.F;p.Q=u.Q;p.M=u.M;p.T=u.T;\n")
+    b.push_str("p.at=vec4(0.0,0.0,1.0/${std.num.max(flags >> 8, 1)}.0,0.0);p.gl_FragCoord=i.P;p.o=o;p.vz=i.vz;p.gl_FragDepth=0.0;p.mark=${if boxed { "mark" } else { "0.0" }};\n")
+    for n in 0..gen >> 4 & 15 { b.push_str("p.C$n=i.C$n;") }
+    for n in 0..gen & 15 { b.push_str("p.V$n=i.V$n;") }
+    b.push_bytes(set.view_of())
+    b.push_str("p.go();\nOut r;r.o=p.o;${if boxed { "r.mark=p.mark;" } else { "" }}${if depth { "r.z=p.gl_FragDepth;" } else { "" }}return r;}\n")
+}
+
+/// Small program `k` that draws a rectangle.
+fn mtl_small_text(k: u32) -> std.bytes.Bytes {
+    let b = gl_text()
+    b.push_str(MSL_NAMES)
+    b.push_str(MSL_COVER)
+    let efb = k < MTP_COPY
+    b.push_str("struct Pixel{${if efb { "pixel s0;device const uint* words;" } else { "sampler2D s0,s1;" }}ivec4 a,b;vec4 c,gl_FragCoord,o;float gl_FragDepth;\nvoid go(){ivec2 p=ivec2(gl_FragCoord.xy);\n")
+    b.push_str(match k {
+        // The arrays keep 24 bits for each pixel: a.x is the scale and a.y whether that is 6 bits a channel.
+        MTP_LOAD => "p/=a.x;uint v=words[p.y*640+p.x];o=vec4(v>>16&255,v>>8&255,v&255,255)/255.0;\nif(a.y==1){uvec4 w=uvec4(v>>18,v>>12,v>>6,v)&63;o=vec4(w<<2|w>>4)/255.0;}gl_FragDepth=float(words[640*528+p.y*640+p.x]&0xFFFFFF)/16777216.0;",
+        MTP_FORMAT => gl_small(GLS_FORMAT),
+        MTP_CLEAR => "o=vec4(a)/255.0;gl_FragDepth=float(b.x)/16777216.0;",
+        MTP_COPY => gl_small(GLS_COPY),
+        MTP_SCREEN => gl_small(GLS_SCREEN),
+        MTP_SHOW => gl_small(GLS_SHOW),
+        _ => gl_small(GLS_YUYV),
+    })
+    b.push_str("}};\n")
+    // Only two of them change depths; for the third the pipeline's state sees to it that none are written.
+    b.push_str("struct Out{vec4 o [[color(0)]];${if efb { "float z [[depth(any)]];" } else { "" }}};\n")
+    b.push_str("fragment Out f(V i [[stage_in]],constant Set& u [[buffer(2)]],")
+    b.push_str(match k {
+        MTP_LOAD => "device const uint* words [[buffer(3)]]",
+        MTP_FORMAT | MTP_CLEAR => "vec4 d [[color(0)]]",
+        MTP_COPY | MTP_SCREEN => "texture2d<float> t0 [[texture(0)]],texture2d<float> t1 [[texture(1)]]",
+        _ => "texture2d<float> t0 [[texture(0)]]",
+    })
+    b.push_str("){\nPixel p;p.a=u.a;p.b=u.b;p.c=u.c;p.gl_FragCoord=i.P;p.gl_FragDepth=0.0;")
+    b.push_str(match k {
+        MTP_LOAD => "p.words=words;",
+        MTP_FORMAT | MTP_CLEAR => "p.s0.v=d;",
+        MTP_COPY | MTP_SCREEN => "p.s0.t=t0;p.s0.s=plain;p.s1.t=t1;p.s1.s=plain;",
+        _ => "p.s0.t=t0;p.s0.s=smooth;",
+    })
+    b.push_str("p.go();Out r;r.o=p.o;${if efb { "r.z=p.gl_FragDepth;" } else { "" }}return r;}\n")
+    b
+}
+
+/// Small program `k` that hands something back to the processor.
+fn mtl_kernel(k: u32) -> std.bytes.Bytes {
+    let b = gl_text()
+    b.push_str(MSL_NAMES)
+    b.push_str(MSL_COVER)
+    // Colours are averaged and depths taken from the middle.
+    b.push_str("static inline uvec4 mean(texture2d<float> t,uint2 p,uint s){vec4 v=vec4(0);for(uint y=0;y<s;y++)for(uint x=0;x<s;x++)v+=t.read(p*s+uint2(x,y));return uvec4(v/float(s*s)*255.0+0.5);}\n")
+    b.push_str(match k {
+        // a: scale, 6 bits a channel, left, top; b: width, where depths start.
+        MTP_FETCH => "kernel void f(uint2 q [[thread_position_in_grid]],texture2d<float> color [[texture(0)]],texture2d<float> depth [[texture(1)]],device uint* out [[buffer(0)]],constant Set& u [[buffer(2)]]){\nuint s=u.a.x,n=q.y*u.b.x+q.x;uint2 p=q+uint2(u.a.zw);uvec4 v=mean(color,p,s);\nout[n]=u.a.y==1?(v.r>>2)<<18|(v.g>>2)<<12|(v.b>>2)<<6|v.a>>2:v.r<<16|v.g<<8|v.b;\nout[u.b.y+n]=uint(min(int(depth.read(p*s+s/2).r*16777216.0),16777215));}\n",
+        MTP_GRAB => "kernel void f(uint2 q [[thread_position_in_grid]],texture2d<float> color [[texture(0)]],device uint* out [[buffer(0)]],constant Set& u [[buffer(2)]]){\nuvec4 v=mean(color,q,u.a.x);out[q.y*u.a.y+q.x]=v.r|v.g<<8|v.b<<16|v.a<<24;}\n",
+        _ => "kernel void f(uint2 q [[thread_position_in_grid]],texture2d<float> marks [[texture(0)]],device atomic_uint* out [[buffer(0)]],constant Set& u [[buffer(2)]]){\nif(marks.read(q).r==0.0)return;q/=uint(u.a.x);atomic_fetch_min_explicit(out,q.x,memory_order_relaxed);atomic_fetch_max_explicit(out+1,q.x,memory_order_relaxed);\natomic_fetch_min_explicit(out+2,q.y,memory_order_relaxed);atomic_fetch_max_explicit(out+3,q.y,memory_order_relaxed);}\n",
+    })
+    b
+}
