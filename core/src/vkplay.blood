@@ -307,6 +307,9 @@ fn vk_widen(p: u64, x: i32, y: i32, w: i32, h: i32) needs { std.Unsafe } {
 @overflow(wrap)
 fn vk_covers(q: u64, a: u64) -> bool needs { std.Unsafe } { ld32(q) <= ld32(a) && ld32(q + 4) <= ld32(a + 4) && ld32(q) + ld32(q + 8) >= ld32(a + 8) && ld32(q + 4) + ld32(q + 12) >= ld32(a + 12) }
 
+/// Must each triangle have a pass of its own, to read what the ones before it left? Only for testing.
+fn vk_apart(v: u64) -> bool needs { std.Unsafe } { (ld32(v + VKO_CAPS) & GLC_FETCH) != 0 && !vk_has(v, VKU_ORDERED) }
+
 /// Starts a pass on the framebuffer that will do for all operations from `p` to `end` that can share one.
 @overflow(wrap)
 fn vk_enter_efb(v: u64, t: u64, p: u64, end: u64) needs { std.Unsafe, Pool } {
@@ -318,7 +321,7 @@ fn vk_enter_efb(v: u64, t: u64, p: u64, end: u64) needs { std.Unsafe, Pool } {
     while o < end {
         let k = ld32(o)
         if k == VKC_DRAW {
-            if o != p && ld32(o + 12) != 0 { break }
+            if o != p && (ld32(o + 12) != 0 || vk_apart(v)) { break }
             for q in 0..ld32(o + 8 + 32).to_u64() {
                 let w = o + 8 + 104 + q * 24
                 vk_widen(a, ld32(w + 8).to_i32(), ld32(w + 12).to_i32(), ld32(w + 16).to_i32() - ld32(w + 8).to_i32(), ld32(w + 20).to_i32() - ld32(w + 12).to_i32())
@@ -354,7 +357,7 @@ fn vk_enter_efb(v: u64, t: u64, p: u64, end: u64) needs { std.Unsafe, Pool } {
         o += ld32(o + 4).to_u64() * 8
     }
     let s = ld32(v + VKO_SCALE)
-    let pass = (if start && ld32(c) != 0 { 1u64 } else { 0 }) + (if start && ld32(z) != 0 { 3 } else { 0 }) + (if drop { 9 } else { 0 })
+    let pass = (if start && ld32(c) != 0 { 1u64 } else { 0 }) + (if start && ld32(z) != 0 { 3 } else { 0 }) + (if drop && !vk_apart(v) { 9 } else { 0 })
     vk_enter(v, t, pass, ld64(r + VKR_FB + ld32(r + VKR_HALF).to_u64() * 8), ld32(a) * s, ld32(a + 4) * s, (ld32(a + 8) - ld32(a)) * s, (ld32(a + 12) - ld32(a + 4)) * s, 640 * s, 528 * s, ld32(c + 20), ld32(z + 20))
     st32(r + VKR_IN, VKD_EFB + 1)
     if !start {
@@ -505,7 +508,7 @@ fn vk_flat_draw(v: u64, t: u64, pipe: u32, a: u64, how_a: u32, b: u64, x: i32, y
 fn vk_say_push(v: u64, words: [u32]) needs { std.Unsafe } { let _ = vk_put32(v + VKO_REC + VKR_PUSH, words) }
 
 @overflow(wrap)
-fn vk_rects(v: u64, t: u64, o: u64) needs { std.Unsafe, Pool } {
+fn vk_rects(v: u64, t: u64, o: u64, first: u32, n: u32) needs { std.Unsafe, Pool } {
     let s = ld32(v + VKO_SCALE).to_i32()
     let q = o + 104
     for k in 0..ld32(o + 32).to_u64() {
@@ -515,7 +518,7 @@ fn vk_rects(v: u64, t: u64, o: u64) needs { std.Unsafe, Pool } {
         let x = ld32(w + 8).to_i32() * s
         let y = ld32(w + 12).to_i32() * s
         vk_cut(v, t, x, y, ld32(w + 16).to_i32() * s - x, ld32(w + 20).to_i32() * s - y)
-        vk_cmd(v, VKF_CMD_DRAW, ld32(o + 20).to_u64(), 1, 0, 0)
+        vk_cmd(v, VKF_CMD_DRAW, n.to_u64(), 1, first.to_u64(), 0)
     }
 }
 @overflow(wrap)
@@ -524,6 +527,7 @@ fn vk_play_draw(v: u64, t: u64, p: u64, end: u64) needs { std.Unsafe, Pool } {
     let s = ld64(r + VKR_SLOT)
     let o = p + 8
     let z = ld32(o + 28)
+    let all = ld32(o + 20)
     st64(t, ld64(s + VKS_STREAM))
     st64(t + 8, ld32(o + 16).to_u64())
     vk_cmd(v, VKF_CMD_VERTICES, 0, 1, t, t + 8)
@@ -542,21 +546,30 @@ fn vk_play_draw(v: u64, t: u64, p: u64, end: u64) needs { std.Unsafe, Pool } {
         if vk_bind(v, ld32(o + 4) - 1) {
             vk_test(v, z & 0xFF)
             vk_textures(v, t, o + 40)
-            vk_rects(v, t, o)
+            vk_rects(v, t, o, 0, all)
         }
     }
+    if vk_apart(v) { vk_leave_pass(v) }
     vk_enter_efb(v, t, p, end)
     vk_textures(v, t, o + 40)
     if ld32(o + 8) != 0 && vk_bind(v, ld32(o + 8) - 1) {
         // A pixel gets the constant alpha if any triangle passes, which is known before depths change.
         vk_test(v, z & 0xFF)
-        vk_rects(v, t, o)
+        vk_rects(v, t, o, 0, all)
     }
     if !vk_bind(v, ld32(o)) { return }
     vk_test(v, z)
     let q = ld32(o + 12)
     if q != 0 { vk_cmd(v, VKF_CMD_ASK, ld64(s + VKS_QUERIES), (q - 1).to_u64(), if vk_has(v, VKU_EXACT) { 1 } else { 0 }, 0) }
-    vk_rects(v, t, o)
+    if q == 0 && vk_apart(v) {
+        for k in 0..all / 3 {
+            vk_leave_pass(v)
+            vk_enter_efb(v, t, p, end)
+            vk_rects(v, t, o, k * 3, 3)
+        }
+        return
+    }
+    vk_rects(v, t, o, 0, all)
     if q != 0 { vk_cmd(v, VKF_CMD_ASKED, ld64(s + VKS_QUERIES), (q - 1).to_u64(), 0, 0) }
 }
 

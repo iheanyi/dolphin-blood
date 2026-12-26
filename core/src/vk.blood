@@ -4,7 +4,7 @@
 ///
 /// Vulkan's structures are written as 64-bit words, two 32-bit fields to a word where they share one. The
 /// environment variable GEKKO_VK changes choices for testing: validate, sync, surface, nofetch, nodual,
-/// nologic, noclamp, nodynamic, fetch, zero.
+/// nologic, noclamp, nodynamic, fetch, zero. Where reads of the framebuffer have no order, fetch makes a pass per triangle.
 namespace gekko
 
 // Vulkan's block, at the address in GL_VK of the hardware renderer's.
@@ -477,9 +477,7 @@ fn vk_device(v: u64, t: u64, scale: u32, fast: bool) -> bool needs { std.Unsafe,
     let logic = ld32(feature + 8 * 4) != 0 && !vk_wish(v, "nologic")
     let clamp = ld32(feature + 11 * 4) != 0 && !vk_wish(v, "noclamp")
     let exact = ld32(feature + 23 * 4) != 0
-    // Apple's GPUs, which MoltenVK drives, always finish a pixel before the next triangle reads it.
-    let tiles = driver && ld32(t + 0x810) == 14 && vendor == 0x106B
-    let reads = (ordered || tiles) && !vk_wish(v, "nofetch") && (!fast || !dual || vk_wish(v, "fetch"))
+    let reads = (ordered || vk_wish(v, "fetch")) && !vk_wish(v, "nofetch") && (!fast || !dual || vk_wish(v, "fetch"))
     let caps = GLC_ES | (if reads { GLC_FETCH } else { 0 }) | (if dual { GLC_DUAL } else { 0 }) | (if logic { GLC_LOGIC } else { 0 }) | (if clamp { GLC_CLAMP } else { 0 })
     let zero = adreno && version >= 0x802B_C000 || vk_wish(v, "zero")
     st32(v + VKO_CAPS, caps)
