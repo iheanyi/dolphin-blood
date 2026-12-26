@@ -118,7 +118,7 @@ const GLB_RAW: u32 = 1 << 19 // the source factor is OpenGL's
 pub fn gl_start(c: Cpu, how: u32, scale: u32, mode: u32, dir: [u8]) -> bool needs { std.Unsafe, Host, Pool } {
     let g = Host.zeroed(GL_SIZE)
     if g == 0 { return false }
-    let caps = if (mode & 8) != 0 { mtl_open(g, scale, dir) } else { mtl_via_gl(how, scale, dir) }
+    let caps = mtl_via_open(g, (mode & 8) != 0, how, scale, dir)
     if caps == 0 { return false }
     st32(g + GL_CAPS, caps)
     st32(g + GL_SCALE, if mtl_on(g) { mtl_scale(g) } else { Pool.gl_scale() })

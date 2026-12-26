@@ -49,9 +49,14 @@ pub extern service Pool {
     @target(os: "macos") fn mtl_cfstring(allocator: u64, s: [u8], encoding: u32, external: u8) -> u64 = "CFStringCreateWithBytes";
     @target(os: "macos") fn mtl_malloc(n: u64) -> u64 = "malloc";
     @target(os: "macos") fn mtl_free(p: u64) = "free";
+    @target(os: "macos") fn mtl_file(path: u64, how: std.ffi.CStr) -> u64 = "fopen";
+    @target(os: "macos") fn mtl_read(to: u64, size: u64, n: u64, file: u64) -> u64 = "fread";
+    @target(os: "macos") fn mtl_write(from: u64, size: u64, n: u64, file: u64) -> u64 = "fwrite";
+    @target(os: "macos") fn mtl_flush(file: u64) -> i32 = "fflush";
+    @target(os: "macos") fn mtl_rewind(file: u64) = "rewind";
+    @target(os: "macos") fn mtl_close(file: u64) -> i32 = "fclose";
     @target(os: "macos") @objc("supportsFamily:") fn mtl_supports(o: MtlId, family: i64) -> bool
     @target(os: "macos") @objc("newCommandQueue") fn mtl_new_queue(o: MtlId) -> u64
-    @target(os: "macos") @objc("newSharedEvent") fn mtl_new_event(o: MtlId) -> u64
     @target(os: "macos") @objc("newBufferWithLength:options:") fn mtl_new_buffer(o: MtlId, n: u64, how: u64) -> u64
     @target(os: "macos") @objc("contents") fn mtl_contents(o: MtlId) -> u64
     @target(os: "macos") @objc("new") fn mtl_new(o: MtlId) -> u64
@@ -95,11 +100,11 @@ pub extern service Pool {
     @target(os: "macos") @objc("newRenderPipelineStateWithDescriptor:error:") fn mtl_new_pipeline(o: MtlId, d: u64, @ptr mut error: [u64]) -> u64
     @target(os: "macos") @objc("newComputePipelineStateWithFunction:error:") fn mtl_new_kernel(o: MtlId, f: u64, @ptr mut error: [u64]) -> u64
     @target(os: "macos") @objc("commandBufferWithUnretainedReferences") fn mtl_command_buffer(o: MtlId) -> u64
-    @target(os: "macos") @objc("encodeSignalEvent:value:") fn mtl_signal(o: MtlId, event: u64, v: u64)
     @target(os: "macos") @objc("presentDrawable:") fn mtl_present(o: MtlId, d: u64)
     @target(os: "macos") @objc("commit") fn mtl_commit(o: MtlId)
-    @target(os: "macos") @objc("signaledValue") fn mtl_signaled(o: MtlId) -> u64
-    @target(os: "macos") @objc("waitUntilSignaledValue:timeoutMS:") fn mtl_wait_until(o: MtlId, v: u64, ms: u64) -> bool
+    @target(os: "macos") @objc("status") fn mtl_status(o: MtlId) -> u64
+    @target(os: "macos") @objc("waitUntilCompleted") fn mtl_wait_done(o: MtlId)
+    @target(os: "macos") @objc("error") fn mtl_error(o: MtlId) -> u64
     @target(os: "macos") @objc("renderCommandEncoderWithDescriptor:") fn mtl_render(o: MtlId, d: u64) -> u64
     @target(os: "macos") @objc("computeCommandEncoder") fn mtl_compute(o: MtlId) -> u64
     @target(os: "macos") @objc("blitCommandEncoder") fn mtl_blit(o: MtlId) -> u64

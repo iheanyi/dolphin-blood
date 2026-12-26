@@ -1,4 +1,4 @@
-/// Desktop front end: `desktop [--pal] [--renderer software|gl|gl-fast] [--scale N] [--threads N] [--saves DIR] [--no-splash] [--shot FILE.bmp FIELD] FILE`
+/// Desktop front end: `desktop [--pal] [--renderer software|gl|gl-fast|metal|metal-fast] [--scale N] [--threads N] [--saves DIR] [--no-splash] [--shot FILE.bmp FIELD] FILE`
 ///
 /// Keys: arrows = stick, X = A, Z = B, S = X, A = Y, Return = Start, Q/W = L/R, D = Z,
 /// I/J/K/L = D-pad. F5 saves the machine's state and F7 goes back to it, F9 presses the console's
@@ -30,6 +30,8 @@ priv extern service Sdl {
     fn SDL_GL_CreateContext(window: u64) -> u64 = "SDL_GL_CreateContext";
     fn SDL_GL_SetSwapInterval(n: i32) -> bool = "SDL_GL_SetSwapInterval";
     fn SDL_GL_SwapWindow(window: u64) -> bool = "SDL_GL_SwapWindow";
+    fn SDL_Metal_CreateView(window: u64) -> u64 = "SDL_Metal_CreateView";
+    fn SDL_Metal_GetLayer(view: u64) -> u64 = "SDL_Metal_GetLayer";
     fn SDL_GetWindowSizeInPixels(window: u64, w: u64, h: u64) -> bool = "SDL_GetWindowSizeInPixels";
     fn SDL_Quit() = "SDL_Quit";
 }
@@ -76,7 +78,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         }
     }
     if o.path == "" {
-        std.sys.Stdio.eprintln("usage: desktop [--pal] [--renderer software|gl|gl-fast] [--scale N] [--threads N] [--saves DIR] [--no-splash] [--shot FILE.bmp FIELD] FILE")
+        std.sys.Stdio.eprintln("usage: desktop [--pal] [--renderer software|gl|gl-fast|metal|metal-fast] [--scale N] [--threads N] [--saves DIR] [--no-splash] [--shot FILE.bmp FIELD] FILE")
         return 2
     }
     provide { std.Unsafe } {
@@ -115,19 +117,30 @@ fn state_file(o: Options) -> str {
 }
 
 /// A window drawn to by SDL, or by the hardware renderer if `ren` is 0. `sizes` has room for two numbers.
-struct Screen { window: u64, ren: u64, sizes: u64 }
+struct Screen { window: u64, ren: u64, sizes: u64, metal: bool }
 
-/// Opens the window, and starts the hardware renderer if it is wanted and there is OpenGL for it.
+/// Opens the window, and starts the hardware renderer if it is wanted and the computer can.
 fn open_screen(c: gekko.Cpu, o: Options) -> Screen needs { std.Unsafe, gekko.Host, gekko.Pool, gekko.PoolSym, Sdl, std.sys.Stdio } {
     let sizes = gekko.Host.zeroed(16)
-    if o.renderer != "software" {
+    if o.renderer == "metal" || o.renderer == "metal-fast" {
+        let window = Sdl.SDL_CreateWindow(c"dolphin-blood", 960, 720, 0x2000_2020)
+        let layer = if window != 0 { Sdl.SDL_Metal_GetLayer(Sdl.SDL_Metal_CreateView(window)) } else { 0 }
+        // As below, and 8 for Metal.
+        if layer != 0 && gekko.gl_start(c, 1, o.scale, if o.renderer == "metal" { 8 } else { 14 }, std.bytes.of_str(o.saves)) {
+            gekko.mtl_to_window(c, layer, o.shot_at != 0)
+            return Screen { window, ren: 0, sizes, metal: true }
+        }
+        std.sys.Stdio.eprintln("no usable Metal, so drawing without it")
+        if window != 0 { Sdl.SDL_DestroyWindow(window) }
+        gekko.gpu_threads(c, 0)
+    } else if o.renderer != "software" {
         // OpenGL 4.1 core. The picture is drawn elsewhere and only copied to the window.
         for q in [(17i32, 4i32), (18, 1), (20, 1), (6, 0), (7, 0)] { let _ = Sdl.SDL_GL_SetAttribute(q.0, q.1) }
         let window = Sdl.SDL_CreateWindow(c"dolphin-blood", 960, 720, 0x2022)
         // 4 keeps copies of the framebuffer on the GPU, 2 leaves filtering to it.
         if window != 0 && Sdl.SDL_GL_CreateContext(window) != 0 && gekko.gl_start(c, 1, o.scale, if o.renderer == "gl" { 0 } else { 6 }, std.bytes.of_str(o.saves)) {
             let _ = Sdl.SDL_GL_SetSwapInterval(1)
-            return Screen { window, ren: 0, sizes }
+            return Screen { window, ren: 0, sizes, metal: false }
         }
         std.sys.Stdio.eprintln("no usable OpenGL, so drawing without it")
         if window != 0 { Sdl.SDL_DestroyWindow(window) }
@@ -136,8 +149,10 @@ fn open_screen(c: gekko.Cpu, o: Options) -> Screen needs { std.Unsafe, gekko.Hos
     let window = Sdl.SDL_CreateWindow(c"dolphin-blood", 960, 720, 0x20)
     let ren = Sdl.SDL_CreateRenderer(window, 0)
     let _ = Sdl.SDL_SetRenderLogicalPresentation(ren, 640, 480, 2)
-    Screen { window, ren, sizes }
+    Screen { window, ren, sizes, metal: false }
 }
+/// Puts what the hardware renderer drew on the window.
+fn show_screen(c: gekko.Cpu, s: Screen) needs { std.Unsafe, gekko.Pool, Sdl } { if s.metal { gekko.gl_shown(c) } else { let _ = Sdl.SDL_GL_SwapWindow(s.window) } }
 fn screen_size(s: Screen) -> (i32, i32) needs { std.Unsafe, Sdl } {
     let _ = Sdl.SDL_GetWindowSizeInPixels(s.window, s.sizes, s.sizes + 4)
     (gekko.ld32(s.sizes).to_i32(), gekko.ld32(s.sizes + 4).to_i32())
@@ -177,7 +192,7 @@ fn splash(mut j: gekko.Jit, s: Screen, event: u64, mut sound: Sound) -> bool nee
         } else {
             let (w, h) = screen_size(s)
             let _ = gekko.gl_present_rgba(c, p, gekko.SPLASH_W, gekko.SPLASH_H, w, h)
-            let _ = Sdl.SDL_GL_SwapWindow(s.window)
+            show_screen(c, s)
         }
         // To the next sixtieth of a second.
         let next = from + (n.to_u64() + 1) * 1_000_000_000 / 60
@@ -251,7 +266,7 @@ fn show(mut j: gekko.Jit, o: Options) -> u8 needs { std.Unsafe, gekko.Host, gekk
                 std.sys.Fs.write(o.shot, gekko.gl_shot(c, w.to_u32(), h.to_u32())) catch { _ => std.sys.Stdio.eprintln("could not save ${o.shot}") }
                 break
             }
-            if there { let _ = Sdl.SDL_GL_SwapWindow(window) }
+            if there { show_screen(c, screen) }
             let then = std.perf.now_ns()
             if due > then { Sdl.SDL_DelayPrecise(due - then) }
             continue
