@@ -14,12 +14,12 @@ const GL_STRIDE: u64 = 12 // bytes of each
 const GL_SCALE: u64 = 16
 const GL_CHECK: u64 = 20 // draw everything with `raster.blood` too, and compare at every copy
 const GL_SIX: u64 = 24 // the GPU's framebuffer holds 6 bits for each of four channels
-const GL_FAST: u64 = 28 // filter textures with the GPU's own hardware
+const GL_FAST: u64 = 28 // leave filtering textures and the depth between pixels to the hardware
 const GL_COUNTING: u64 = 32 // the game uses the pixel counters
 const GL_BOXING: u64 = 36 // copies to the screen until the bounding box is no longer kept
 const GL_BOXED: u64 = 40 // something was drawn since the box was last read back
 const GL_PROGS: u64 = 44 // programs made
-const GL_ORDERS: u64 = 48 // batches that used what the pixel before left behind, which a GPU cannot know
+const GL_ODD: u64 = 48 // seen since the last copy, when checking: 1 a program that uses what the pixel before left behind, which a GPU cannot know, 2 mipmaps after those of one pixel, which OpenGL has no room for
 const GL_FOUND: u64 = 0x40 // i32 x 4: bounding box read back
 const GL_REC: u64 = 0x400 // the batch being filled
 const GL_NEXT: u64 = 0xC00 // the same for the current registers
@@ -54,6 +54,7 @@ const GLR_BOX: u64 = 84 // program that marks pixels for the bounding box
 const GLR_GROUP: u64 = 85 // which pixel counter
 const GLR_EQA: u64 = 86
 const GLR_SIX: u64 = 87
+const GLR_ALPHA: u64 = 88 // write the constant alpha first, since a logic operation would change it
 const GLR_UNI: u64 = 96 // the uniform block, four words an entry
 const GLU_REG: u64 = 0
 const GLU_KONST: u64 = 4
@@ -105,8 +106,8 @@ const GLB_RAW: u32 = 1 << 19 // the source factor is OpenGL's
 @inline(always) @overflow(wrap) fn gl_get(n: u64, k: u64) -> u32 needs { std.Unsafe } { ld32(n + k * 4) }
 
 /// Starts the hardware renderer at `scale` times the console's resolution. `how` is 0 to make a hidden
-/// context and 1 to use the calling thread's; `mode` adds 1 to compare with `raster.blood` and 2 to filter
-/// textures in hardware. Compiled programs are kept in `dir`, if it isn't empty.
+/// context and 1 to use the calling thread's; `mode` adds 1 to compare with `raster.blood` and 2 to trade
+/// the last bit of accuracy in textures and depths for speed. Compiled programs are kept in `dir`, if it isn't empty.
 pub fn gl_start(c: Cpu, how: u32, scale: u32, mode: u32, dir: [u8]) -> bool needs { std.Unsafe, Host, Pool } {
     let caps = Pool.gl_open(how, scale, dir)
     if caps == 0 { return false }
@@ -140,7 +141,8 @@ fn gl_begin(c: Cpu) needs { std.Unsafe, Pool } {
         gl_put(k, GLK_BLEND, 0)
         gl_put(n, GLR_BOX, gl_program(g, k))
     }
-    if get(c, R_ORDER) != 0 { st32(g + GL_ORDERS, ld32(g + GL_ORDERS) + 1) }
+    if get(c, R_ORDER) != 0 { st32(g + GL_ODD, ld32(g + GL_ODD) | 1) }
+    if ld32(g + GL_CHECK) != 0 { for i in 0..4u32 { gl_put(k, GLK_WORDS - 4 + i.to_u64(), bp(c, 0x40 + i)) } }
     let same = true
     for i in 0..GLR_BYTES / 8 {
         if ld64(n + i * 8) != ld64(g + GL_REC + i * 8) {
@@ -239,7 +241,7 @@ fn gl_key(c: Cpu, k: u64) needs { std.Unsafe } {
     let f: u32 = if ld32(g + GL_SCALE) > 1 { GLF_SCALED } else { 0 }
     f |= caps & GLC_ES
     if early { f |= GLF_EARLY }
-    if (zm & 1) != 0 && ((zt >> 2 & 3) != 0 && !early || (caps & GLC_CLAMP) == 0) { f |= GLF_DEPTH }
+    if (zm & 1) != 0 && ((zt >> 2 & 3) != 0 && !early || (caps & GLC_CLAMP) == 0 || ld32(g + GL_FAST) == 0) { f |= GLF_DEPTH }
     gl_put(k, GLK_FLAGS, f)
     for i in 0..8u32 {
         if (units >> i & 1) == 0 { continue }
@@ -309,8 +311,11 @@ fn gl_fixed(c: Cpu, g: u64, k: u64, n: u64) needs { std.Unsafe } {
         if on { b |= GLB_ON | sf | df << 3 | (if sub { GLB_SUB } else { 0 }) }
         if logic && op != 3 { b |= GLB_LOGIC | op << 15 }
         if keep { b |= GLB_KEEP }
-    } else if logic && op != 3 {
-        if (caps & GLC_LOGIC) != 0 { gl_put(n, GLR_LOGIC, op + 1) } else {
+    } else if logic && op != 3 && !(keep && (caps & GLC_DUAL) != 0 && (op == 0 || op == 5 || op == 12 || op == 15)) {
+        if (caps & GLC_LOGIC) != 0 {
+            gl_put(n, GLR_LOGIC, op + 1)
+            if (b & GLB_CONST) != 0 { gl_put(n, GLR_ALPHA, gl_get(n, GLR_MASK) >> 1) }
+        } else {
             b |= GLB_LOGIC | op << 15
             gl_logic(n, op)
         }
@@ -340,8 +345,9 @@ fn gl_fixed(c: Cpu, g: u64, k: u64, n: u64) needs { std.Unsafe } {
             })
         }
     } else if keep && (caps & GLC_DUAL) != 0 {
-        // Source plus nothing, unless the program says otherwise.
-        b |= GLB_ON | GLB_DUAL | GLB_KEEP | 1
+        // Source plus nothing, unless the program says otherwise. Some logic operations fit in too.
+        b |= GLB_ON | GLB_DUAL | GLB_KEEP | (if logic && op == 5 { 8 } else { 1 })
+        if logic && op != 3 && op != 5 { b |= GLB_LOGIC | op << 15 }
         gl_blend(n, 0x8006, 1, 0x88F9)
         gl_put(n, GLR_DSTA, 0x8589)
     }
@@ -352,7 +358,7 @@ fn gl_fixed(c: Cpu, g: u64, k: u64, n: u64) needs { std.Unsafe } {
         gl_put(n, GLR_SRCA, 1)
         gl_put(n, GLR_DSTA, 0)
     }
-    if plain { b = b & ~GLB_CONST }
+    if plain || sub && (b & GLB_KEEP) != 0 { b = b & ~GLB_CONST }
     gl_put(k, GLK_BLEND, b)
 }
 @inline(always) fn gl_source(f: u32) -> u32 {
@@ -449,7 +455,11 @@ fn gl_numbers(c: Cpu, k: u64, u: u64) needs { std.Unsafe } {
         if (v >> 10 & 3) == 0 {
             let lim = ld32(t + T_LODS)
             gl_put(u, o + 2, (sbits(ld32(t + T_MODE), 9, 8) >> 1).to_u32())
-            gl_put(u, o + 3, lim & 0xFFFF | gl_last(ld32(t + T_W), ld32(t + T_H), std.num.max(lim & 255, lim >> 8 & 255) / 16 + 1) << 16)
+            let most = std.num.max(lim & 255, lim >> 8 & 255) / 16 + 1
+            let end = gl_last(ld32(t + T_W), ld32(t + T_H), most)
+            gl_put(u, o + 3, lim & 0xFFFF | end << 16)
+            let g = get64(c, GL_AT)
+            if end < most && (v >> 6 & 3) != 0 { st32(g + GL_ODD, ld32(g + GL_ODD) | 2) }
         }
     }
 }
@@ -675,8 +685,8 @@ fn gl_copy(c: Cpu, left: i32, top: i32, right: i32, bottom: i32, depth: bool, sc
     }
     if ld32(g + GL_CHECK) != 0 {
         gl_ready(c, six)
-        Pool.gl_compare(c.st + G_EFBC, c.st + G_EFBZ, six, left, top, right - left, bottom - top, ld32(g + GL_ORDERS))
-        st32(g + GL_ORDERS, 0)
+        Pool.gl_compare(c.st + G_EFBC, c.st + G_EFBZ, six, left, top, right - left, bottom - top, ld32(g + GL_ODD), g + GL_KEY + GLK_ALPHA * 4)
+        st32(g + GL_ODD, 0)
         st32(g + GL_OWNER, 0)
         return
     }

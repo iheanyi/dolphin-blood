@@ -335,6 +335,11 @@ fn gl_output(mut b: std.bytes.Bytes, w: u32) {
     // OpenGL blends the source colour with this alpha, so a constant one has to wait for the factors.
     if (w & GLB_DUAL) != 0 { b.push_str("ivec4 S=${if (w & GLB_RAW) != 0 { "ivec4(255)" } else { gl_factor(w & 7, "v", six) }},E=${if six && (w >> 3 & 7) >= 6 { "ivec4(0)" } else { gl_factor(w >> 3 & 7, "v", six) }};") }
     if (w & GLB_CONST) != 0 { b.push_str("v.a=L.w;") }
+    // The console drops the two lowest bits after taking the difference.
+    if (w & GLB_SUB) != 0 && (w & GLB_FETCH) == 0 {
+        if six { b.push_str("v=min(v+2,255);") }
+        if (w & GLB_KEEP) != 0 { b.push_str("if(!pass)v=ivec4(0);") }
+    }
     if (w & GLB_DITHER) != 0 {
         b.push_str("ivec2 J=ivec2(gl_FragCoord.xy)&1;v.rgb=(v.rgb-(v.rgb>>6)+(J.y==0?J.x*2:3-J.x*2))&0xFC;")
     } else if six && (w & GLB_DUAL) == 0 {

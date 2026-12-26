@@ -519,7 +519,7 @@ static GLuint sampler(uint32_t w) {
 // ---- Drawing ----------------------------------------------------------------------------------------
 
 // Words of the record `gl.blood` fills in; see there.
-enum { R_PROG, R_LAYOUT, R_BLEND, R_EQ, R_SRC, R_DST, R_SRCA, R_DSTA, R_MASK, R_DEPTH, R_LOGIC, R_RECTS, R_RECT, R_TEX = 68, R_BOX = 84, R_GROUP, R_EQA, R_UNI = 96 };
+enum { R_PROG, R_LAYOUT, R_BLEND, R_EQ, R_SRC, R_DST, R_SRCA, R_DSTA, R_MASK, R_DEPTH, R_LOGIC, R_RECTS, R_RECT, R_TEX = 68, R_BOX = 84, R_GROUP, R_EQA, R_ALPHA = 88, R_UNI = 96 };
 
 static GLuint layout(uint32_t w) {
   int nc = w & 15, nt = w >> 4 & 15;
@@ -598,6 +598,17 @@ void gl_draw(uint64_t rec, uint64_t vertices, uint32_t n, uint32_t uniform_bytes
   xBindFramebuffer(GL_FRAMEBUFFER, efb_fbo[cur]);
   xDepthMask((GLboolean)(r[R_DEPTH] >> 8 & 1));
   GLboolean rgb = r[R_MASK] & 1, a = r[R_MASK] >> 1 & 1;
+  if (r[R_ALPHA]) {
+    // A pixel gets the constant alpha if any triangle passes, which is known before depths change.
+    xColorMask(0, 0, 0, 1);
+    xDisable(GL_BLEND);
+    if (caps & CAP_LOGIC) xDisable(GL_COLOR_LOGIC_OP);
+    xDepthMask(0);
+    use(programs[r[R_PROG] - 1].id);
+    rects(r, programs[r[R_PROG] - 1].at, (int)n);
+    xDepthMask((GLboolean)(r[R_DEPTH] >> 8 & 1));
+    a = 0;
+  }
   xColorMask(rgb, rgb, rgb, a);
   if (r[R_BLEND]) xEnable(GL_BLEND), xBlendEquationSeparate(r[R_EQ], r[R_EQA]), xBlendFuncSeparate(r[R_SRC], r[R_DST], r[R_SRCA], r[R_DSTA]); else xDisable(GL_BLEND);
   if (caps & CAP_LOGIC) { if (r[R_LOGIC]) xEnable(GL_COLOR_LOGIC_OP), xLogicOp(0x1500 + r[R_LOGIC] - 1); else xDisable(GL_COLOR_LOGIC_OP); }
@@ -739,8 +750,9 @@ static void picture(const char *name, const uint32_t *p, int x, int y, int w, in
   fclose(f);
 }
 // Prints how a rectangle of the GPU's framebuffer differs from the arrays at `color` and `depth`: how many
-// pixels are more than 0, 2, 8 and 32 off in some channel (of 255; the depth's top 8 bits count 65536 each).
-void gl_compare(uint64_t color, uint64_t depth, uint32_t six, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t note) {
+// pixels are more than 0, 2, 8 and 32 off in some channel (of 255), or 0, 4, 256 and 65536 in depth. `about`
+// is the end of the last program's key, to tell what kind of drawing went wrong.
+void gl_compare(uint64_t color, uint64_t depth, uint32_t six, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t note, uint64_t about) {
   static uint32_t mine[2][EFB_W * EFB_H], n;
   gl_fetch((uint64_t)mine[0], (uint64_t)mine[1], six, x, y, w, h);
   const uint32_t *c = (const uint32_t *)color, *z = (const uint32_t *)depth;
@@ -759,9 +771,13 @@ void gl_compare(uint64_t color, uint64_t depth, uint32_t six, int32_t x, int32_t
       deep[0] += e > 0, deep[1] += e > 4, deep[2] += e > 256, deep[3] += e > 65536;
       if (e > deepest) deepest = e;
     }
-  printf("GLCMP %u %d %d color %u %u %u %u %u depth %u %u %u %u %u note %u\n", n, w, h, off[0], off[1], off[2], off[3], worst, deep[0], deep[1], deep[2], deep[3], deepest, note);
+  printf("GLCMP %u %d %d color %u %u %u %u %u depth %u %u %u %u %u note %u", n, w, h, off[0], off[1], off[2], off[3], worst, deep[0], deep[1], deep[2], deep[3], deepest, note);
+  for (const uint32_t *k = (const uint32_t *)about; k < (const uint32_t *)about + 20; k++) printf(" %x", *k);
+  printf("\n");
   const char *dir = getenv("GEKKO_PICTURES"), *only = getenv("GEKKO_ONLY");
-  if (dir && (only ? (uint32_t)atoi(only) == n / 5 : off[2] * 200 > (uint32_t)(w * h))) {
+  char want[16];
+  snprintf(want, sizeof want, ",%u,", (n - 1) / 5);
+  if (dir && (only ? strstr(only, want) != 0 : off[2] * 200 > (uint32_t)(w * h))) {
     char name[1100];
     for (int k = 0; k < 4; k++) {
       snprintf(name, sizeof name, "%s/%05u-%s-%s.ppm", dir, n, k & 2 ? "depth" : "color", k & 1 ? "gl" : "software");
