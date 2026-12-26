@@ -32,9 +32,9 @@ It is not a complete port of Dolphin: Dolphin is about 500,000 lines and this is
 ## What does not
 
 - **Vulkan**: being written; Android draws with OpenGL ES, which has not been checked on a real phone GPU yet
-- **Sound settings in the apps**: they always use high-level sound; only the command line can choose
+- **Cheats**: switching one off doesn't undo what it already wrote to memory
+- **Two-disc games**: only tried with test discs, not with a real game
 - **Wii**: nothing at all; GameCube comes first
-- **In the apps**: changing discs, cheats, language and save import; the command line has them
 - Per-game fixes, GCI folders, netplay, debugger, encrypted Action Replay codes, x86-64
 
 ## Build
@@ -48,10 +48,13 @@ Android app needs a JDK and the Android SDK with its build tools, platform 36 an
 
 ## Run
 
-    out/desktop [--renderer metal-fast|metal|gl-fast|gl|software] [--scale N] [--pal] [--threads N] [--saves DIR] FILE
+    out/desktop [--renderer metal-fast|metal|gl-fast|gl|software] [--scale N] [--pal] [--threads N] [--saves DIR]
+                [--language 0-5] [--component] [--dsp hle|lle] FILE
+    out/desktop --import-save FILE.gci --export-saves DIR   # moves saves, with or without a game
 
 `FILE` is a disc image or a DOL. Saves go to `~/.dolphin-blood`. F5 saves the state, F7 loads it, F9 resets,
-F11 is fullscreen, Tab runs at full speed and Esc quits. On Android, "Open a game" picks a file.
+F11 is fullscreen, Tab runs at full speed and Esc quits. F1, or a gamepad's back button, opens a menu
+for changing the disc and for cheats: Action Replay and Gecko codes in `~/.dolphin-blood/<game code>.ini`. On Android, "Open a game" picks a file, and Select or Back opens the menu; a gamepad is enough for everything.
 
 Both apps write `log.txt` beside the saves: anything a game asked for that is missing, how fast it runs every
 300 fields and, after a crash, where it was. On Android, "Share the log" sends it. **Please attach it when

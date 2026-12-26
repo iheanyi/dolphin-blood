@@ -11,7 +11,7 @@ const RT_READER: u64 = RT_BASE + 0x40 // host address of the job queue, 0 withou
 const RT_SWAPAT: u64 = RT_BASE + 0x48 // u64 cycle at which the next disc goes in, or 0
 const RT_EJECTAT: u64 = RT_BASE + 0x50 // u64 cycle at which the lid opens, or 0
 const RT_OUT: u64 = RT_BASE + 0x58 // the file of the disc that was taken out
-const RT_AUTO: u64 = RT_BASE + 0x60 // swap discs when the game stops the motor
+const RT_AUTO: u64 = RT_BASE + 0x60 // when the game stops the motor: 1 swaps discs, 2 becomes 3 to tell the app
 const RT_NEXT: u64 = RT_BASE + 0x100 // the next disc, or the one before it, as at DISC
 
 const RT_J_TAIL: u64 = 0 // u64 jobs posted
@@ -238,11 +238,15 @@ pub fn rt_disc_eject(c: Cpu) needs { std.Unsafe, Pool } {
 fn rt_disc_ready(c: Cpu, path: str) -> bool needs { std.Unsafe, Host, Pool } {
     let p = Host.file_map(std.bytes.of_str(path))
     let n = Host.file_size()
-    if p == 0 || !is_disc(p, n) { return false }
+    if p == 0 { return false }
     rt_reader_idle(c)
     let old: [u64; 32] = [0; 32]
-    for k in 0..32u64 { old[k] = get64(c, DISC + k * 8) }
-    let ok = blob_open(c, p, n)
+    for k in 0..32u64 {
+        old[k] = get64(c, DISC + k * 8)
+        put64(c, DISC + k * 8, 0)
+    }
+    let ok = app_blob_open(c, p, n)
+    if ok { app_blob_close(c, RT_NEXT) }
     for k in 0..32u64 {
         if ok { put64(c, RT_NEXT + k * 8, get64(c, DISC + k * 8)) }
         put64(c, DISC + k * 8, old[k])
@@ -273,7 +277,8 @@ pub fn rt_disc_other(c: Cpu, path: str) -> bool needs { std.Unsafe, Host, Pool }
 /// The game stopped the motor; `eject` if it also asked for the lid to open.
 @overflow(wrap)
 fn rt_disc_stopped(c: Cpu, eject: bool) needs { std.Unsafe, Pool } {
-    if get(c, RT_AUTO) == 0 || get64(c, RT_NEXT) == 0 {
+    if get(c, RT_AUTO) != 1 || get64(c, RT_NEXT) == 0 {
+        if get(c, RT_AUTO) == 2 { put(c, RT_AUTO, 3) }
         if eject { rt_disc_eject(c) }
         return
     }
