@@ -140,6 +140,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let save_at: u32 = 0
     let resume = ""
     let hash = false
+    let hle = false
     let clock: u32 = 0
     let threads: Option<u32> = .None
     let fields: u32 = 0
@@ -222,11 +223,16 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             k += 2
             continue
         }
+        if args[k] == "--dsp" && k + 1 < args.len() {
+            hle = args[k + 1] == "hle"
+            k += 2
+            continue
+        }
         path = args[k].clone()
         k += 1
     }
     if path == "" {
-        std.sys.Stdio.eprintln("usage: gekko [--interp] [--pal] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--sram FILE] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--hash] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
+        std.sys.Stdio.eprintln("usage: gekko [--interp] [--pal] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--sram FILE] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--hash] [--dsp hle|lle] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
         return 2
     }
     provide { std.Unsafe } {
@@ -235,6 +241,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             let c = try {
                 let m = power_on(pal)?
                 load_file(m, path)?
+                hle_choose(m, hle)
                 m
             } catch {
                 e => {
@@ -277,6 +284,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                     let b = try {
                         let m = power_on(pal)?
                         load_file(m, path)?
+                        hle_choose(m, hle)
                         m
                     } catch { _ => return 1 }
                     if rounds != 0 {
