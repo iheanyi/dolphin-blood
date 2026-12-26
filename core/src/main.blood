@@ -118,6 +118,25 @@ fn wav_file(rate: u32, sound: Vec<u8>) -> Vec<u8> {
     out
 }
 
+/// The picture being shown, as a PPM file; empty if there is none.
+@overflow(wrap)
+fn picture(c: Cpu) -> Vec<u8> needs { std.Unsafe } {
+    let out: Vec<u8> = []
+    let (at, w, h, stride) = display(c)
+    if w == 0 || h == 0 || at + stride * h > RAM_SIZE { return out }
+    for b in std.bytes.of_str("P6 $w $h 255\n") { out.push(b) }
+    for y in 0..h {
+        for x in 0..w {
+            let p = c.mem + (at + y * stride + (x >> 1) * 4).to_u64()
+            let l = (ld8(p + ((x & 1) * 2).to_u64()).to_i32() - 16) * 298 + 128
+            let u = ld8(p + 1).to_i32() - 128
+            let v = ld8(p + 3).to_i32() - 128
+            for q in [l + 409 * v, l - 100 * u - 208 * v, l + 516 * u] { out.push(std.num.min(std.num.max(q >> 8, 0), 255).to_u8()) }
+        }
+    }
+    out
+}
+
 /// Reads a number in base 16, ignoring anything that is not a digit.
 @overflow(wrap)
 fn base16(s: str) -> u32 {
@@ -144,6 +163,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let clock: u32 = 0
     let threads: Option<u32> = .None
     let fields: u32 = 0
+    let shot = ""
+    let splash = ""
+    let every: u32 = 0
+    let presses: Vec<(u32, u32, u32)> = []
     let args = std.os.args()
     let interp = false
     let lock: u64 = 0
@@ -180,6 +203,22 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         if args[k] == "--pad" && k + 2 < args.len() {
             held = (base16(args[k + 1]), base16(args[k + 2]))
             k += 3
+            continue
+        }
+        if args[k] == "--shot" && k + 2 < args.len() {
+            shot = args[k + 1].clone()
+            every = (std.num.parse_u64(args[k + 2]) ?? 0).to_u32()
+            k += 3
+            continue
+        }
+        if args[k] == "--splash" && k + 1 < args.len() {
+            splash = args[k + 1].clone()
+            k += 2
+            continue
+        }
+        if args[k] == "--press" && k + 3 < args.len() {
+            presses.push(((std.num.parse_u64(args[k + 1]) ?? 0).to_u32(), (std.num.parse_u64(args[k + 2]) ?? 0).to_u32(), base16(args[k + 3])))
+            k += 4
             continue
         }
         if args[k] == "--save-state" && k + 2 < args.len() {
@@ -231,8 +270,25 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         path = args[k].clone()
         k += 1
     }
+    if splash != "" {
+        // The loading screen by itself, as images.
+        provide { std.Unsafe } {
+            provide { Host } {
+                let p = splash_open()
+                for n in 0..SPLASH_FRAMES {
+                    let left = SPLASH_FRAMES - n
+                    splash_draw(p, n, if left < 20 { left.to_f32() / 20.0f32 } else { 1.0f32 })
+                    let out: Vec<u8> = []
+                    for b in std.bytes.of_str("P6 640 480 255\n") { out.push(b) }
+                    for q in 0..SPLASH_W * SPLASH_H * 4 { if q % 4 != 3 { out.push(ld8(p + q.to_u64())) } }
+                    std.sys.Fs.write("$splash$n.ppm", out) catch { _ => std.sys.Stdio.eprintln("could not write $splash$n.ppm") }
+                }
+            }
+        }
+        return 0
+    }
     if path == "" {
-        std.sys.Stdio.eprintln("usage: gekko [--interp] [--pal] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--sram FILE] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--hash] [--dsp hle|lle] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
+        std.sys.Stdio.eprintln("usage: gekko [--interp] [--pal] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--sram FILE] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--hash] [--dsp hle|lle] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
         return 2
     }
     provide { std.Unsafe } {
@@ -302,22 +358,28 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                     run_jit(mut j, save_at)
                     std.sys.Fs.write(save, save_state(c)) catch { _ => std.sys.Stdio.eprintln("could not write $save") }
                 }
-                if wav == "" {
+                if wav == "" && every == 0 && presses.len() == 0 {
                     run_jit(mut j, fields)
                 } else {
                     let sound: Vec<u8> = []
                     let heard: u32 = 0
                     let music: Vec<u8> = []
                     let played: u32 = 0
-                    let f: u32 = 0
+                    let f = get(c, H_FRAMES)
                     while !stopped(c) && (fields == 0 || f < fields) {
+                        let now = held.0
+                        for q in presses { if f >= q.0 && f < q.0 + q.1 { now = q.2 } }
+                        set_pad(c, 0, now, held.1, 0)
                         f += 1
                         run_jit(mut j, f)
                         heard = take_sound(c, A_FRAMES, A_RING, heard, mut sound)
                         played = take_sound(c, D_FRAMES, D_RING, played, mut music)
+                        if every != 0 && f % every == 0 { std.sys.Fs.write("$shot$f.ppm", picture(c)) catch { _ => std.sys.Stdio.eprintln("could not write $shot$f.ppm") } }
                     }
-                    std.sys.Fs.write("$wav.disc.wav", wav_file(stream_rate(c), music)) catch { _ => () }
-                    std.sys.Fs.write(wav, wav_file(speaker_rate(c), sound)) catch { _ => std.sys.Stdio.eprintln("could not write $wav") }
+                    if wav != "" {
+                        std.sys.Fs.write("$wav.disc.wav", wav_file(stream_rate(c), music)) catch { _ => () }
+                        std.sys.Fs.write(wav, wav_file(speaker_rate(c), sound)) catch { _ => std.sys.Stdio.eprintln("could not write $wav") }
+                    }
                 }
                 std.sys.Stdio.eprintln("${j.compiled} blocks, ${(j.p - j.base) / 1024} KiB of code")
             }
