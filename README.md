@@ -4,8 +4,9 @@ A port of [Dolphin](https://dolphin-emu.org)'s GameCube emulation to
 [Blood](https://github.com/anomalyco/blood), for macOS and Android on ARM64. An experiment.
 GPL-2.0-or-later, like Dolphin, whose code it is ported from.
 
-**One commercial game has been tried: Metroid Prime.** Its opening and the start of its first level look right;
-it has not been played further.
+**One commercial game has been tried: Metroid Prime.** It boots, saves to a memory card and reaches its first
+playable room. Its disc reads match Dolphin's apart from menu movies it picks at random; its picture was compared
+with Dolphin's only by eye.
 Everything below was checked with homebrew and test programs.
 It is not a complete port of Dolphin: Dolphin is about 500,000 lines and this is about 20,000.
 
@@ -18,7 +19,9 @@ It is not a complete port of Dolphin: Dolphin is about 500,000 lines and this is
 | Address translation and exceptions | BATs, page tables, DSI, ISI and the rest; `--mmu` turns on full translation, games known to need it get it by disc ID; stray accesses are logged and survived | 1,121 results: 1,083 (MMU off) and 1,074 (on) as Dolphin's interpreter, 30 differ from both of Dolphin's cores on purpose. No game that needs it has been run |
 | Sound, high level (default) | AX, Zelda, ASnd, AESnd, memory card and GBA programs, as in Dolphin's HLE; unknown programs go to the interpreter | 560 checksums over 31 programs, no differences; three music players, same samples. Compared with Dolphin's HLE, not with a console |
 | Sound, low level (`--dsp lle`) | DSP instruction interpreter | 60,000 random programs, no differences; three music players, same samples |
-| Discs | ISO/GCM, CISO, GCZ, WIA, RVZ | 349 results equal; 301 of 320 timings within 10 ticks |
+| Discs | ISO/GCM, CISO, GCZ, WIA, RVZ, also trimmed or purged; a second disc with `--disc2` | 349 results equal; 301 of 320 timings within 10 ticks; two discs: 355 equal |
+| Start of a game, graphics FIFO timing | as Dolphin leaves and times them; `--language`, `--component` | 6 kinds of start, no differences; FIFO: 930 results equal |
+| Cheats, saves | Action Replay and Gecko codes (`--cheats FILE.ini`), `.gci` import and export | codes: 780 results equal |
 | Video, serial, expansion interfaces, memory cards | yes | 879 of 882 results equal; the other three hash the time of day |
 | Save states | yes, own format | - |
 | GPU renderer | OpenGL and OpenGL ES, at 1 to 4 times the resolution. `--renderer gl` is the exact one, `gl-fast` keeps framebuffer copies on the GPU | 2,289 of 2,501 random scenes close to the software renderer, 27 differ for no known excuse; Metroid Prime to its first gameplay, at most 1.4% of pixels visibly off |
@@ -30,7 +33,8 @@ It is not a complete port of Dolphin: Dolphin is about 500,000 lines and this is
 - **Metal and Vulkan**: being written; the Mac draws with OpenGL, Android with OpenGL ES, which has not run on a real phone GPU yet
 - **Sound settings in the apps**: they always use high-level sound; only the command line can choose
 - **Wii**: nothing at all; GameCube comes first
-- Cheats, per-game fixes, disc swapping, GCI folders, netplay, debugger, settings UI, x86-64
+- **In the apps**: changing discs, cheats, language and save import; the command line has them
+- Per-game fixes, GCI folders, netplay, debugger, encrypted Action Replay codes, x86-64
 
 ## Build
 
