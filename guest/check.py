@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Runs the test programs and compares them with what Dolphin (66d5cd2, LLE sound, software renderer) gave.
+The DSP is interpreted (--dsp lle) except where noted.
 
 guest/ref holds Dolphin's own output, except for sound.txt and state.txt: those are hashes of our output, the
 first of runs whose samples were compared with Dolphin's, the second only to notice a change."""
@@ -14,8 +15,8 @@ def report(name, ok, text):
     failed |= not ok
     print(f"{'ok  ' if ok else 'FAIL'} {name}: {text}", flush=True)
 
-def run(*args):
-    p = subprocess.run([gekko, *map(str, args)], capture_output=True)
+def run(*args, dsp='lle'):
+    p = subprocess.run([gekko, '--dsp', dsp, *map(str, args)], capture_output=True)
     return p.stdout.decode('latin-1') + p.stderr.decode('latin-1')
 
 def dol(name): return os.path.join(here, name)
@@ -54,6 +55,11 @@ def stored(name, key, value, update):
     if update: have[key] = value; open(path, 'w').write(''.join(f'{k} {v}\n' for k, v in sorted(have.items())))
     return have.get(key) == value
 
+def heard(wav, frames=200000):
+    b = open(wav, 'rb').read()[44:]
+    first = next((i for i in range(0, len(b), 4) if any(b[i:i + 4])), 0)
+    return hashlib.sha256(b[first:first + frames * 4]).hexdigest() if len(b) >= first + frames * 4 else 'short'
+
 update = '--update' in sys.argv
 for region in 'ntsc', 'pal':
     a, b = cards()
@@ -72,6 +78,21 @@ for n in 'mp3player', 'oggplayer', 'modplay':
     wav = os.path.join(tmp, n + '.wav')
     run('--fields', 480, '--wav', wav, dol(f'snd_{n}.dol'))
     report('sound ' + n, stored('sound.txt', n, hashlib.sha256(open(wav, 'rb').read()).hexdigest(), update), 'same samples as before')
+
+# High-level audio against Dolphin's: every sound program it knows, driven with random voices and commands.
+compare('high-level sound programs', ref('hle.txt.gz'), run('--fields', 60000, dol('hletest.dol'), dsp='hle'))
+save = os.path.join(tmp, 'hle.sav')
+run('--fields', 35, '--save-state', save, 35, dol('hletest.dol'), dsp='hle')
+a, b = bench(ref('hle.txt.gz')), bench(run('--fields', 60000, '--load-state', save, dol('hletest.dol')))
+report('high-level sound after loading a state', 100 < len(b) < len(a) and all(a[k] == v for k, v in b.items()), f'{len(b)} results')
+t = run('--fields', 3000, dol('hleback.dol'), dsp='hle')
+report('unknown sound program', t.count('BENCH ok') == 16 and 'WRONG' not in t and 'BENCH end' in t, 'interpreted; known ones are not')
+for n in 'mp3player', 'oggplayer', 'modplay':
+    # The reference is Dolphin's own speaker dump (high-level, PAL) from its first sound on.
+    wav = os.path.join(tmp, n + '.wav')
+    run('--pal', '--fields', 480, '--wav', wav, dol(f'snd_{n}.dol'), dsp='hle')
+    report('high-level sound ' + n, stored('sound.txt', 'dolphin_hle_' + n, heard(wav), False), "Dolphin's samples")
+
 for n in 'acube', 'lesson06', 'texturetest', 'triangle', 'gxSprites':
     for how in [], ['--threads', 0]:
         h = hashlib.sha256('\n'.join(l for l in run('--hash', '--clock', 1000, '--fields', 200, *how, dol(n + '.dol')).splitlines() if l.startswith(('gpu', 'state'))).encode()).hexdigest()
