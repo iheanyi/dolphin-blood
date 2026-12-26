@@ -63,6 +63,7 @@
 #define DECLARE(r, n, p) static r(*x##n) p;
 GL_FUNCS(DECLARE)
 static void (*xLogicOp)(GLenum);
+static void (*xTextureBarrier)(void);
 static void (*xGetProgramBinary)(GLuint, GLsizei, GLsizei *, GLenum *, void *);
 static void (*xProgramBinary)(GLuint, GLenum, const void *, GLsizei);
 static void (*xProgramParameteri)(GLuint, GLenum, GLint);
@@ -76,6 +77,7 @@ static void (*xProgramParameteri)(GLuint, GLenum, GLint);
 #define CAP_CLAMP 16   // depth can be clamped instead of clipped
 #define CAP_BINARY 32  // compiled programs can be saved
 #define CAP_COUNT 64   // queries count pixels instead of only noticing them
+#define CAP_BARRIER 128 // CAP_FETCH by way of a texture, one triangle at a time
 static uint32_t caps;
 
 typedef void *(*loader)(const char *);
@@ -194,7 +196,7 @@ static GLuint framebuffer(GLuint color, GLuint depth) {
 }
 
 // State that is often set to what it already is.
-static GLuint now_prog, now_tex[8], now_samp[8];
+static GLuint now_prog, now_tex[9], now_samp[9];
 static void forget(void) {
   now_prog = ~0u;
   memset(now_tex, 255, sizeof now_tex);
@@ -308,7 +310,7 @@ uint32_t gl_program(const uint8_t *vs, size_t vn, const uint8_t *fs, size_t fn) 
   GLuint p = link_program((const char *)vs, vn, (const char *)fs, fn);
   if (!p) return 0;
   use(p);
-  for (int k = 0; k < 8; k++) {
+  for (int k = 0; k < 9; k++) {
     char name[3] = {'s', (char)('0' + k), 0};
     GLint at = xGetUniformLocation(p, name);
     if (at >= 0) xUniform1i(at, k);
@@ -386,10 +388,6 @@ uint32_t gl_open(uint32_t how, uint32_t times, const uint8_t *dir, size_t dir_le
   GLint n = 0;
   if (strstr((const char *)xGetString(GL_VERSION), "OpenGL ES")) caps |= CAP_ES;
   if (caps & CAP_ES) {
-    if (getenv("GEKKO_FETCH")) {
-      void (*ask)(const char *) = (void (*)(const char *))load("glRequestExtensionANGLE");
-      if (ask) ask("GL_EXT_shader_framebuffer_fetch");
-    }
     if (has("GL_EXT_shader_framebuffer_fetch")) caps |= CAP_FETCH;
     if (has("GL_EXT_blend_func_extended")) caps |= CAP_DUAL;
     if (has("GL_EXT_depth_clamp")) caps |= CAP_CLAMP;
@@ -398,6 +396,9 @@ uint32_t gl_open(uint32_t how, uint32_t times, const uint8_t *dir, size_t dir_le
   } else {
     xLogicOp = (void (*)(GLenum))load("glLogicOp");
     caps |= CAP_DUAL | CAP_LOGIC | CAP_CLAMP | CAP_COUNT;
+    // Runs the programs meant for GPUs that can read the framebuffer: slow, but blends exactly.
+    xTextureBarrier = (void (*)(void))load("glTextureBarrierNV");
+    if (getenv("GEKKO_FETCH") && has("GL_NV_texture_barrier") && xTextureBarrier) caps |= CAP_FETCH | CAP_BARRIER;
   }
   xGetProgramBinary = (void (*)(GLuint, GLsizei, GLsizei *, GLenum *, void *))load("glGetProgramBinary");
   xProgramBinary = (void (*)(GLuint, GLenum, const void *, GLsizei))load("glProgramBinary");
@@ -463,7 +464,7 @@ static struct image images[IMAGES + COPIES];
 static void size_image(struct image *m, int w, int h, int levels) {
   if (m->id && m->w == w && m->h == h && m->levels == levels) return;
   if (m->id) {
-    for (int k = 0; k < 8; k++) if (now_tex[k] == m->id) now_tex[k] = ~0u;
+    for (int k = 0; k < 9; k++) if (now_tex[k] == m->id) now_tex[k] = ~0u;
     xDeleteTextures(1, &m->id);
   }
   xGenTextures(1, &m->id);
@@ -570,7 +571,9 @@ static void rects(const uint32_t *r, GLint at, int n) {
     const int32_t *q = (const int32_t *)r + R_RECT + k * 6, *first = (const int32_t *)r + R_RECT;
     xUniform4f(at, (float)(first[0] - q[0]), (float)(first[1] - q[1]), 1.0f / (float)scale, 0);
     xScissor(q[2] * scale, q[3] * scale, (q[4] - q[2]) * scale, (q[5] - q[3]) * scale);
-    xDrawArrays(GL_TRIANGLES, (GLint)(vbo_at / 4), n);
+    if (caps & CAP_BARRIER) {
+      for (int t = 0; t < n; t += 3) xTextureBarrier(), xDrawArrays(GL_TRIANGLES, (GLint)(vbo_at / 4) + t, 3);
+    } else xDrawArrays(GL_TRIANGLES, (GLint)(vbo_at / 4), n);
   }
 }
 void gl_draw(uint64_t rec, uint64_t vertices, uint32_t n, uint32_t uniform_bytes) {
@@ -582,6 +585,7 @@ void gl_draw(uint64_t rec, uint64_t vertices, uint32_t n, uint32_t uniform_bytes
   xBindBufferRange(GL_UNIFORM_BUFFER, 0, ubo, (GLintptr)un, (GLsizeiptr)uniform_bytes);
   layout(r[R_LAYOUT]);
   for (int k = 0; k < 8; k++) if (r[R_TEX + k * 2]) bind(k, images[r[R_TEX + k * 2] - 1].id, sampler(r[R_TEX + k * 2 + 1]));
+  if (caps & CAP_BARRIER) bind(8, color_tex[cur], plain_sampler);
   xViewport(0, 0, W, H);
   if (r[R_DEPTH] & 1) xEnable(GL_DEPTH_TEST), xDepthFunc(GL_NEVER + (r[R_DEPTH] >> 4 & 7)); else xDisable(GL_DEPTH_TEST);
   vbo_at = at / stride * 4;  // `rects` wants the number of the first vertex

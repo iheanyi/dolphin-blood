@@ -374,7 +374,7 @@ fn gl_fragment(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
     b.push_str("layout(std140) uniform U{ivec4 I[4];ivec4 K[4];ivec4 L;ivec4 N;ivec4 G;vec4 F;vec4 Q[3];ivec4 M[6];ivec4 T[8];};\nin float vz;uniform vec4 at;\n")
     for i in 0..ncol { b.push_str("in vec4 C$i;") }
     for i in 0..ntex { b.push_str("in vec3 V$i;") }
-    b.push_str(if (w & GLB_DUAL) != 0 { "\nlayout(location=0,index=0) out vec4 o;layout(location=0,index=1) out vec4 o1;\n" } else if (w & GLB_FETCH) != 0 { "\nlayout(location=0) inout vec4 o;\n" } else { "\nlayout(location=0) out vec4 o;\n" })
+    b.push_str(if (w & GLB_DUAL) != 0 { "\nlayout(location=0,index=0) out vec4 o;layout(location=0,index=1) out vec4 o1;\n" } else if (w & GLB_FETCH) == 0 { "\nlayout(location=0) out vec4 o;\n" } else if (flags & GLF_ES) != 0 { "\nlayout(location=0) inout vec4 o;\n" } else { "\nuniform sampler2D s8;layout(location=0) out vec4 oo;vec4 o;\n" })
     let lods = false
     for u in 0..8u32 {
         let v = gl_get(k, GLK_UNIT + u.to_u64())
@@ -390,7 +390,10 @@ fn gl_fragment(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
         // Change to the right and downwards from the first pixel of the block of four.
         b.push_str("vec4 dd(vec3 v){vec3 x=dFdx(v),y=dFdy(v);vec2 p=vec2(ivec2(gl_FragCoord.xy)&1);v-=x*p.x+y*p.y;x+=v;y+=v;vec2 a=v.xy/v.z;return abs(vec4(a-x.xy/x.z,a-y.xy/y.z));}\n")
     }
-    b.push_str("void main(){\nivec4 R0=I[0],R1=I[1],R2=I[2],R3=I[3],a,b,c,d,tex=ivec4(0),ras,raw=ivec4(0);ivec3 n;ivec2 tc=ivec2(0),dt;int bump=0;\n")
+    // With a texture barrier in place of framebuffer fetch, the pixel goes in and out by hand.
+    let by_hand = (w & GLB_FETCH) != 0 && (flags & GLF_ES) == 0
+    b.push_str(if by_hand { "void go(){\n" } else { "void main(){\n" })
+    b.push_str("ivec4 R0=I[0],R1=I[1],R2=I[2],R3=I[3],a,b,c,d,tex=ivec4(0),ras,raw=ivec4(0);ivec3 n;ivec2 tc=ivec2(0),dt;int bump=0;\n")
     for i in 0..ncol { b.push_str("ivec4 O$i=ivec4(clamp(C$i+0.004,0.0,255.0));") }
     if ntex == 0 { b.push_str("ivec2 u0=ivec2(0);") }
     for i in 0..ntex {
@@ -407,6 +410,11 @@ fn gl_fragment(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
     for i in 0..last + 1 { gl_stage(mut b, k, i) }
     let end = GLK_STAGE + last.to_u64() * 4
     b.push_str("ivec4 v=ivec4(R${gl_get(k, end) >> 22 & 3}.rgb,R${gl_get(k, end + 1) >> 22 & 3}.a)&255;bool pass=true;\n")
+    let zt = gl_get(k, GLK_ZTEX)
+    let fog = gl_get(k, GLK_FOG)
+    if zt != 0 || fog != 0 || (flags & GLF_DEPTH) != 0 { b.push_str("int z=int(clamp(vz,0.0,16777215.0));\n") }
+    // A pixel tested early keeps this depth, whatever becomes of it later.
+    if (flags & GLF_DEPTH) != 0 && (flags & GLF_EARLY) != 0 { b.push_str("gl_FragDepth=float(z)/16777216.0;") }
     let at = gl_get(k, GLK_ALPHA)
     if at != 0 {
         let j = match at >> 6 & 3 {
@@ -418,9 +426,6 @@ fn gl_fragment(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
         b.push_str("pass=(${gl_compare_text(at & 7, "v.a", "L.x")})$j(${gl_compare_text(at >> 3 & 7, "v.a", "L.y")});\n")
         b.push_str(if (w & GLB_KEEP) == 0 || mark { "if(!pass)discard;\n" } else if (w & GLB_FETCH) != 0 { "if(!pass)return;\n" } else { "" })
     }
-    let zt = gl_get(k, GLK_ZTEX)
-    let fog = gl_get(k, GLK_FOG)
-    if zt != 0 || fog != 0 || (flags & GLF_DEPTH) != 0 { b.push_str("int z=int(clamp(vz,0.0,16777215.0));\n") }
     if zt != 0 {
         b.push_str(match zt & 3 {
             0 => "int zt=L.z+raw.a",
@@ -429,8 +434,6 @@ fn gl_fragment(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
         })
         b.push_str(if (zt >> 2 & 3) == 1 { "+z;" } else { ";" })
     }
-    // A pixel tested before its depth is replaced keeps the first for the framebuffer.
-    if (flags & GLF_DEPTH) != 0 && (flags & GLF_EARLY) != 0 { b.push_str("gl_FragDepth=float(z)/16777216.0;") }
     if zt != 0 { b.push_str("z=zt&0xFFFFFF;") }
     if (flags & GLF_DEPTH) != 0 && (flags & GLF_EARLY) == 0 { b.push_str("gl_FragDepth=float(z)/16777216.0;") }
     if mark {
@@ -443,5 +446,6 @@ fn gl_fragment(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
     }
     gl_output(mut b, w)
     b.push_str("}\n")
+    if by_hand { b.push_str("void main(){o=texelFetch(s8,ivec2(gl_FragCoord.xy),0);go();oo=o;}\n") }
     b
 }
