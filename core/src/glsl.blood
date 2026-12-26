@@ -361,6 +361,18 @@ fn gl_output(mut b: std.bytes.Bytes, w: u32) {
     b.push_str("\no=A/255.0;o1=B;")
 }
 
+/// What a program for OpenGL reads and writes.
+fn gl_inputs(mut b: std.bytes.Bytes, k: u64) needs { std.Unsafe } {
+    let gen = gl_get(k, GLK_GEN)
+    let flags = gl_get(k, GLK_FLAGS)
+    let w = gl_get(k, GLK_BLEND)
+    gl_head(mut b, k, w)
+    b.push_str("layout(std140) uniform U{ivec4 I[4];ivec4 K[4];ivec4 L;ivec4 N;ivec4 G;vec4 F;vec4 Q[3];ivec4 M[6];ivec4 T[8];};\nin float vz;uniform vec4 at;\n")
+    for i in 0..gen >> 4 & 15 { b.push_str("in vec4 C$i;") }
+    for i in 0..gen & 15 { b.push_str("in vec3 V$i;") }
+    b.push_str(if (w & GLB_DUAL) != 0 { "\nlayout(location=0,index=0) out vec4 o;layout(location=0,index=1) out vec4 o1;\n" } else if (w & GLB_FETCH) == 0 { "\nlayout(location=0) out vec4 o;\n" } else if (flags & GLF_ES) != 0 { "\nlayout(location=0) inout vec4 o;\n" } else { "\nuniform sampler2D s8;layout(location=0) out vec4 oo;vec4 o;\n" })
+}
+
 @overflow(wrap)
 fn gl_fragment(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
     let b = gl_text()
@@ -370,11 +382,8 @@ fn gl_fragment(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
     let flags = gl_get(k, GLK_FLAGS)
     let w = gl_get(k, GLK_BLEND)
     let mark = (flags & GLF_MARK) != 0
-    gl_head(mut b, k, w)
-    b.push_str("layout(std140) uniform U{ivec4 I[4];ivec4 K[4];ivec4 L;ivec4 N;ivec4 G;vec4 F;vec4 Q[3];ivec4 M[6];ivec4 T[8];};\nin float vz;uniform vec4 at;\n")
-    for i in 0..ncol { b.push_str("in vec4 C$i;") }
-    for i in 0..ntex { b.push_str("in vec3 V$i;") }
-    b.push_str(if (w & GLB_DUAL) != 0 { "\nlayout(location=0,index=0) out vec4 o;layout(location=0,index=1) out vec4 o1;\n" } else if (w & GLB_FETCH) == 0 { "\nlayout(location=0) out vec4 o;\n" } else if (flags & GLF_ES) != 0 { "\nlayout(location=0) inout vec4 o;\n" } else { "\nuniform sampler2D s8;layout(location=0) out vec4 oo;vec4 o;\n" })
+    let metal = (flags & GLF_METAL) != 0
+    if metal { mtl_begin(mut b, k) } else { gl_inputs(mut b, k) }
     let lods = false
     for u in 0..8u32 {
         let v = gl_get(k, GLK_UNIT + u.to_u64())
@@ -445,7 +454,8 @@ fn gl_fragment(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
         gl_fog(mut b, fog)
     }
     gl_output(mut b, w)
+    if (flags & GLF_BOX) != 0 { b.push_str("mark=1.0;") }
     b.push_str("}\n")
-    if by_hand { b.push_str("void main(){o=texelFetch(s8,ivec2(gl_FragCoord.xy),0);go();oo=o;}\n") }
+    if metal { mtl_finish_text(mut b, k) } else if by_hand { b.push_str("void main(){o=texelFetch(s8,ivec2(gl_FragCoord.xy),0);go();oo=o;}\n") }
     b
 }

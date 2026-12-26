@@ -306,7 +306,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         return 0
     }
     if path == "" {
-        std.sys.Stdio.eprintln("usage: gekko [--interp] [--pal] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--sram FILE] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--renderer software|gl|gl-fast|both] [--scale N] [--programs DIR] [--hash] [--dsp hle|lle] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
+        std.sys.Stdio.eprintln("usage: gekko [--interp] [--pal] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--sram FILE] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--renderer software|gl|gl-fast|both|metal|metal-fast|metal-both] [--scale N] [--programs DIR] [--hash] [--dsp hle|lle] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
         return 2
     }
     provide { std.Unsafe } {
@@ -326,9 +326,16 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             // Drawing threads: as many as suit this computer unless told; 0 draws on the machine's own.
             if renderer != "software" {
                 // "both" draws with each and compares; "gl-fast" leaves filtering textures to the hardware.
-                let mode = (if renderer == "both" || renderer == "both-fast" { 1u32 } else { 0 }) | (if renderer == "gl-fast" { 6 } else if renderer == "both-fast" { 2 } else { 0 })
+                let metal = renderer.starts_with("metal")
+                let kind = if metal { "gl${renderer[5..]}" } else { renderer.clone() }
+                let mode = match kind {
+                    "gl-fast" => 6u32,
+                    "both" | "gl-both" => 1,
+                    "both-fast" | "gl-both-fast" => 3,
+                    _ => 0,
+                } | (if metal { 8 } else { 0 })
                 if !gl_start(c, 0, scale, mode, std.bytes.of_str(programs)) {
-                    std.sys.Stdio.eprintln("no usable OpenGL")
+                    std.sys.Stdio.eprintln(if metal { "no usable Metal" } else { "no usable OpenGL" })
                     return 1
                 }
             }

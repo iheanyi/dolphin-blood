@@ -104,6 +104,8 @@ const MTP_BOX: u32 = 30
 @derive(Copy) @repr(C) pub struct MtlArea { x: u64, y: u64, z: u64, w: u64, h: u64, d: u64 }
 @derive(Copy) @repr(C) pub struct MtlRect { x: u64, y: u64, w: u64, h: u64 }
 @derive(Copy) @repr(C) pub struct MtlGrid { w: u64, h: u64, d: u64 }
+@derive(Copy) @repr(C) pub struct MtlColor { r: f64, g: f64, b: f64, a: f64 }
+@derive(Copy) @repr(C) pub struct MtlSize { w: f64, h: f64 }
 
 @inline(always) fn mtl_id(raw: u64) -> MtlId { MtlId { raw } }
 @inline(always) fn mtl_at(m: u64, k: u64) -> MtlId needs { std.Unsafe } { MtlId { raw: ld64(m + k) } }
@@ -115,10 +117,13 @@ const MTP_BOX: u32 = 30
 
 /// Starts Metal for the hardware renderer's block at `g`. Returns the capabilities, as in gl.c, or 0.
 @overflow(wrap)
-fn mtl_open(g: u64, m: u64, scale: u32, dir: [u8]) -> u32 needs { std.Unsafe, Pool } {
+fn mtl_open(g: u64, scale: u32, dir: [u8]) -> u32 needs { std.Unsafe, Host, Pool } {
     let device = Pool.mtl_device()
     // Reading the framebuffer from a program needs an Apple GPU (MTLGPUFamilyApple1 is 1001).
     if device == 0 || !Pool.mtl_supports(mtl_id(device), 1001) { return 0 }
+    let m = Host.zeroed(MT_SIZE)
+    if m == 0 { return 0 }
+    st64(g + GL_METAL, m)
     let d = mtl_id(device)
     let times = std.num.clamp(scale, 1, 8)
     let w = EFB_W.to_u64() * times.to_u64()
@@ -147,14 +152,12 @@ fn mtl_open(g: u64, m: u64, scale: u32, dir: [u8]) -> u32 needs { std.Unsafe, Po
     Pool.mtl_set_store(depth, 1)
     st64(m + MT_PLAIN, mtl_sampler_make(m, 0xFF_0000))
     st32(m + MT_CLEAR, 1)
-    let name = Pool.mtl_text(Pool.mtl_utf8(mtl_id(Pool.mtl_name(d))))
     Pool.mtl_unpool(pool)
-    let _ = name
-    let _ = g
-    let _ = dir
     if ld64(m + MT_COLOR) == 0 || ld64(m + MT_DEPTH) == 0 || ld64(m + MT_RINGP) == 0 || ld64(m + MT_BACKP) == 0 { return 0 }
     GLC_FETCH | GLC_CLAMP | GLC_METAL
 }
+
+fn mtl_scale(g: u64) -> u32 needs { std.Unsafe } { ld32(ld64(g + GL_METAL) + MT_SCALE) }
 
 /// Writes a line to the terminal and the game's log.
 fn mtl_tell(s: str) needs { Pool } {
@@ -306,7 +309,7 @@ fn mtl_pass(m: u64, boxed: bool) -> MtlId needs { std.Unsafe, Pool } {
     Pool.mtl_set_load(depth, load)
     if (clear & 1) != 0 {
         let v = ld32(m + MT_CLEARC)
-        Pool.mtl_set_clear_color(color, mtl_part(v, 24), mtl_part(v, 16), mtl_part(v, 8), mtl_part(v, 0))
+        Pool.mtl_set_clear_color(color, MtlColor { r: mtl_part(v, 24), g: mtl_part(v, 16), b: mtl_part(v, 8), a: mtl_part(v, 0) })
         Pool.mtl_set_clear_depth(depth, ld32(m + MT_CLEARZ).to_f64() / 16777216.0f64)
     }
     let marks = mtl_id(Pool.mtl_nth(colors, 1))
@@ -524,8 +527,8 @@ fn mtl_image(g: u64, n: u32, w: u32, h: u32, most: u32, pixels: u64) needs { std
 
 // ---- Programs ---------------------------------------------------------------------------------------
 
-/// Compiles `text`, which has a vertex function `v` and one called `name`, into the two words at `to`.
-fn mtl_compile(m: u64, text: [u8], name: str, to: u64) -> bool needs { std.Unsafe, Pool } {
+/// Compiles `text`, which has a vertex function `v` and another called `f`, into the two words at `to`.
+fn mtl_compile(m: u64, text: [u8], to: u64) -> bool needs { std.Unsafe, Pool } {
     let pool = Pool.mtl_pool()
     defer Pool.mtl_unpool(pool)
     let o = mtl_id(Pool.mtl_new(Pool.mtl_class(c"MTLCompileOptions")))
@@ -542,7 +545,7 @@ fn mtl_compile(m: u64, text: [u8], name: str, to: u64) -> bool needs { std.Unsaf
         return false
     }
     let k: u64 = 0
-    for f in ["v", name] {
+    for f in ["v", "f"] {
         let s = mtl_string(std.bytes.of_str(f))
         st64(to + k, Pool.mtl_new_function(mtl_id(lib), s))
         Pool.mtl_release(s)
@@ -559,7 +562,7 @@ fn mtl_program(g: u64, k: u64) -> u32 needs { std.Unsafe, Pool } {
     let n = ld32(g + GL_PROGS)
     let text = mtl_vertex(k)
     text.push_bytes(gl_fragment(k).view_of())
-    if mtl_compile(m, text.view_of(), "f", m + MT_FUNCS + (n - 1).to_u64() * 16) { n } else { 0 }
+    if mtl_compile(m, text.view_of(), m + MT_FUNCS + (n - 1).to_u64() * 16) { n } else { 0 }
 }
 
 /// Program `prog` as a pipeline. `how`: 1 writes colour, 2 alpha, 4 there are marks for the bounding box.
@@ -593,10 +596,10 @@ fn mtl_make(m: u64, functions: u64, format: u64, efb: bool, how: u32) -> u64 nee
 fn mtl_small(m: u64, k: u32) -> u64 needs { std.Unsafe, Pool } {
     let at = m + MT_PASSES + k.to_u64() * 8
     if ld64(at) != 0 { return ld64(at) }
-    let f = Pool.mtl_buffer_new(16)
+    let f = Pool.mtl_malloc(16)
     let made: u64 = 0
     if k >= MTP_FETCH {
-        if mtl_compile(m, mtl_kernel(k), "f", f) {
+        if mtl_compile(m, mtl_kernel(k).view_of(), f) {
             let error = [0u64]
             made = Pool.mtl_new_kernel(mtl_at(m, MT_DEVICE), ld64(f + 8), mut error)
             if made == 0 { mtl_wrong("a pipeline failed", error[0]) }
@@ -604,9 +607,9 @@ fn mtl_small(m: u64, k: u32) -> u64 needs { std.Unsafe, Pool } {
     } else {
         let efb = k < MTP_COPY
         let kind = if efb { k / 8 * 8 } else { k }
-        if mtl_compile(m, mtl_small_text(kind), "f", f) { made = mtl_make(m, f, if k >= MTP_SHOW { MTL_BGRA8 } else { MTL_RGBA8 }, efb, if efb { k & 7 } else { 3 }) }
+        if mtl_compile(m, mtl_small_text(kind).view_of(), f) { made = mtl_make(m, f, if k >= MTP_SHOW { MTL_BGRA8 } else { MTL_RGBA8 }, efb, if efb { k & 7 } else { 3 }) }
     }
-    Pool.mtl_buffer_free(f)
+    Pool.mtl_free(f)
     st64(at, made)
     made
 }
@@ -622,9 +625,7 @@ fn mtl_cover(m: u64, kind: u32, what: u32, x0: i32, y0: i32, x1: i32, y1: i32, s
     mtl_use(m, e, mtl_small(m, kind + (what & 3) + (if boxed { 4 } else { 0 })))
     mtl_test(m, e, if (what & 4) != 0 { 1 | 7 << 4 | 1 << 8 } else { 0 })
     mtl_count(m, e, 0)
-    if from != 0 {
-        Pool.mtl_fragment_buffer(e, ld64(m + MT_RING), from, 3)
-    }
+    if kind == MTP_LOAD { Pool.mtl_fragment_buffer(e, ld64(m + MT_RING), from, 3) }
     Pool.mtl_fragment_bytes(e, settings, 48, 2)
     Pool.mtl_draw(e, 3, 0, 3)
 }
@@ -681,7 +682,7 @@ fn mtl_compute(m: u64, k: u32, t0: u64, t1: u64, w: u32, h: u32, settings: [u32;
 fn mtl_fetch(g: u64, color: u64, depth: u64, six: u32, x: i32, y: i32, w: i32, h: i32) needs { std.Unsafe, Pool } {
     let m = ld64(g + GL_METAL)
     // A clear that waits for the next pass has to happen first.
-    if ld32(m + MT_CLEAR) & 1 != 0 { let _ = mtl_pass(m, false) }
+    if (ld32(m + MT_CLEAR) & 1) != 0 { let _ = mtl_pass(m, false) }
     mtl_compute(m, MTP_FETCH, ld64(m + MT_COLOR), ld64(m + MT_DEPTH), w.to_u32(), h.to_u32(), mtl_floats([ld32(m + MT_SCALE), six, x.to_u32(), y.to_u32(), w.to_u32(), (w * h).to_u32(), 0, 0], [0.0; 4]))
     mtl_finish(m)
     let from = ld64(m + MT_BACKP)
@@ -811,6 +812,7 @@ pub fn mtl_to_window(c: Cpu, layer: u64, shots: bool) needs { std.Unsafe, Pool }
 fn mtl_show_start(g: u64, w: i32, h: i32) -> i32 needs { std.Unsafe, Pool } {
     let m = ld64(g + GL_METAL)
     if w <= 0 || h <= 0 { return 0 }
+    let _ = mtl_show_done(m)
     let v = m + MT_VIEW
     let pool = Pool.mtl_pool()
     defer Pool.mtl_unpool(pool)
@@ -823,7 +825,7 @@ fn mtl_show_start(g: u64, w: i32, h: i32) -> i32 needs { std.Unsafe, Pool } {
     }
     if ld64(m + MT_LAYER) != 0 {
         let l = mtl_at(m, MT_LAYER)
-        if changed { Pool.mtl_set_drawable_size(l, w.to_f64(), h.to_f64()) }
+        if changed { Pool.mtl_set_drawable_size(l, MtlSize { w: w.to_f64(), h: h.to_f64() }) }
         let d = Pool.mtl_next_drawable(l)
         if d == 0 { return 0 }
         st64(m + MT_DRAWABLE, Pool.mtl_retain(d))
@@ -847,7 +849,7 @@ fn mtl_show_start(g: u64, w: i32, h: i32) -> i32 needs { std.Unsafe, Pool } {
     let color = mtl_id(Pool.mtl_nth(mtl_id(Pool.mtl_colors(p)), 0))
     Pool.mtl_set_texture(color, to)
     Pool.mtl_set_load(color, 2)
-    Pool.mtl_set_clear_color(color, 0.0, 0.0, 0.0, 1.0)
+    Pool.mtl_set_clear_color(color, MtlColor { r: 0.0, g: 0.0, b: 0.0, a: 1.0 })
     Pool.mtl_set_store(color, 1)
     st64(m + MT_SHOWING, Pool.mtl_retain(Pool.mtl_render(b, p.raw)))
     Pool.mtl_set_texture(color, 0)
@@ -887,13 +889,18 @@ fn mtl_show_memory(g: u64, at: u64, w: u32, h: u32, stride: u32, rgba: u32) need
     st64(m + MT_IMAGES + n.to_u64() * 32 + 24, ld64(m + MT_NOW))
     mtl_show_part(m, if rgba != 0 { MTP_SHOW } else { MTP_YUYV }, t, 0, 1, 1)
 }
-/// Ends the picture and puts it on the window, if there is one.
-fn mtl_show_end(g: u64) needs { std.Unsafe, Pool } {
-    let m = ld64(g + GL_METAL)
-    if ld64(m + MT_SHOWING) == 0 { return }
+/// Ends the pass on the picture. False if there is none.
+fn mtl_show_done(m: u64) -> bool needs { std.Unsafe, Pool } {
+    if ld64(m + MT_SHOWING) == 0 { return false }
     Pool.mtl_end_encoding(mtl_at(m, MT_SHOWING))
     Pool.mtl_release(ld64(m + MT_SHOWING))
     st64(m + MT_SHOWING, 0)
+    true
+}
+/// Ends the picture and puts it on the window, if there is one.
+fn mtl_show_end(g: u64) needs { std.Unsafe, Pool } {
+    let m = ld64(g + GL_METAL)
+    if !mtl_show_done(m) { return }
     if ld64(m + MT_DRAWABLE) != 0 { Pool.mtl_present(mtl_buffer(m), ld64(m + MT_DRAWABLE)) }
     mtl_commit(m)
 }
@@ -902,6 +909,7 @@ fn mtl_show_end(g: u64) needs { std.Unsafe, Pool } {
 fn mtl_show_read(g: u64, to: u64, w: i32, h: i32) needs { std.Unsafe, Pool } {
     let m = ld64(g + GL_METAL)
     let size = w.to_u64() * h.to_u64() * 4
+    let _ = mtl_show_done(m)
     let pool = Pool.mtl_pool()
     let out = Pool.mtl_new_buffer(mtl_at(m, MT_DEVICE), size, 0)
     let e = mtl_id(Pool.mtl_blit(mtl_buffer(m)))

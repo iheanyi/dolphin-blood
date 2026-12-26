@@ -108,7 +108,7 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
         skipped = 0
         if gekko.gl_alone(c) {
             gekko.gl_to_window(Front.window())
-            if gekko.gl_present(c, 0, 0) { gekko.gl_shown() }
+            if gekko.gl_present(c, 0, 0) { gekko.gl_shown(c) }
             Front.window_done()
             continue
         }
