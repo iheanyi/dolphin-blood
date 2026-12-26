@@ -4,7 +4,35 @@ Package {
     src: "src"
     entry: "gekko.main"
     ffi: Ffi {
-        symbols: ["host_*", "gekko_*", "gl_*", "@indirect"]
+        symbols: ["host_*", "gekko_*", "gl_*", "@indirect",
+            // What the Metal renderer calls: functions, then methods.
+            "MTLCreateSystemDefaultDevice", "objc_autoreleasePoolPush", "objc_autoreleasePoolPop", "objc_retain",
+            "objc_release", "objc_getClass", "write", "CFStringCreateWithBytes", "malloc", "free",
+            "fopen", "fread", "fwrite", "fflush", "rewind", "fclose", "supportsFamily:", "newCommandQueue",
+            "newBufferWithLength:options:", "contents", "new",
+            "UTF8String", "localizedDescription", "colorAttachments", "objectAtIndexedSubscript:", "depthAttachment",
+            "setTexture:", "setStoreAction:", "setLoadAction:", "setClearColor:", "setClearDepth:",
+            "setVisibilityResultBuffer:", "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
+            "setMipmapLevelCount:", "setUsage:", "setStorageMode:", "newTextureWithDescriptor:",
+            "replaceRegion:mipmapLevel:withBytes:bytesPerRow:", "setSAddressMode:", "setTAddressMode:",
+            "setMagFilter:", "setMinFilter:", "setMipFilter:", "setLodMinClamp:", "setLodMaxClamp:",
+            "newSamplerStateWithDescriptor:", "setDepthCompareFunction:", "setDepthWriteEnabled:",
+            "newDepthStencilStateWithDescriptor:", "setFastMathEnabled:", "newLibraryWithSource:options:error:",
+            "newFunctionWithName:", "setVertexFunction:", "setFragmentFunction:", "setPixelFormat:", "setWriteMask:",
+            "setDepthAttachmentPixelFormat:", "newRenderPipelineStateWithDescriptor:error:",
+            "newComputePipelineStateWithFunction:error:", "commandBufferWithUnretainedReferences",
+            "presentDrawable:", "commit", "status",
+            "waitUntilCompleted", "error", "renderCommandEncoderWithDescriptor:", "computeCommandEncoder",
+            "blitCommandEncoder", "endEncoding", "setDepthClipMode:", "setVertexBuffer:offset:atIndex:",
+            "setVertexBytes:length:atIndex:", "setFragmentBuffer:offset:atIndex:", "setFragmentBufferOffset:atIndex:",
+            "setFragmentBytes:length:atIndex:", "setFragmentTexture:atIndex:", "setFragmentSamplerState:atIndex:",
+            "setRenderPipelineState:", "setDepthStencilState:", "setScissorRect:", "setVisibilityResultMode:offset:",
+            "drawPrimitives:vertexStart:vertexCount:", "setComputePipelineState:", "setTexture:atIndex:",
+            "setBuffer:offset:atIndex:", "setBytes:length:atIndex:", "dispatchThreads:threadsPerThreadgroup:",
+            "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:",
+            "setDevice:", "setFramebufferOnly:", "setDrawableSize:", "nextDrawable", "texture",
+        ]
         common: Link { c_sources: ["csrc/host.c", "csrc/fonts.c", "csrc/gl.c"], c_flags: ["-std=gnu11", "-O2"] }
+        macos: Link { frameworks: ["Metal", "QuartzCore", "Foundation"] }
     }
 }

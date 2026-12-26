@@ -92,7 +92,7 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
         let n = ((gekko.Host.millis() - from) * 60 / 1000).to_u32()
         if ready && n >= gekko.SPLASH_FRAMES - 20 || n > 600 { left -= 1 }
         gekko.splash_draw(cover, n, left.to_f32() / 20.0f32)
-        if gekko.gl_present_rgba(cover, gekko.SPLASH_W, gekko.SPLASH_H, 0, 0) { gekko.gl_shown() }
+        if gekko.gl_present_rgba(c, cover, gekko.SPLASH_W, gekko.SPLASH_H, 0, 0) { gekko.gl_shown(c) }
         Front.window_done()
         let _ = Front.pace(16_666_667)
     }
@@ -127,7 +127,7 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
         skipped = 0
         if gekko.gl_alone(c) {
             gekko.gl_to_window(Front.window())
-            if gekko.gl_present(c, 0, 0) { gekko.gl_shown() }
+            if gekko.gl_present(c, 0, 0) { gekko.gl_shown(c) }
             Front.window_done()
             continue
         }
