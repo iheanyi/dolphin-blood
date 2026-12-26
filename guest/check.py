@@ -17,8 +17,8 @@ def report(name, ok, text):
     failed |= not ok
     print(f"{'ok  ' if ok else 'FAIL'} {name}: {text}", flush=True)
 
-def run(*args, dsp='lle', vk=''):
-    env = {**os.environ, 'GEKKO_VK': vk}
+def run(*args, dsp='lle', vk='', **more):
+    env = {**os.environ, 'GEKKO_VK': vk, **more}
     # Where Homebrew has Vulkan's validation layers. macOS doesn't pass DYLD_LIBRARY_PATH on to Python.
     layers = '/opt/homebrew/opt/vulkan-validationlayers'
     if 'validate' in vk and os.path.isdir(layers): env = {'VK_LAYER_PATH': layers + '/share/vulkan/explicit_layer.d', 'DYLD_LIBRARY_PATH': layers + '/lib', **env}
@@ -73,6 +73,8 @@ for region in 'ntsc', 'pal':
               '--sram', os.path.join(tmp, f'sram_{region}'), dol('iotest.dol'))
     # Three results depend on the time of day, and one timing on when the machine started.
     compare(f'devices, {region}', ref(f'io_{region}.txt.gz'), got, known=('d0164', 'd0165', 'd0166'), slack=1)
+# Dolphin's interpreter: its translator gives one other sum (d005f).
+compare('gather pipe aimed at memory', ref('gather.txt.gz'), run('--fields', 60, dol('gathertest.dol')))
 # Seek times depend on where the last read ended to the nearest sector, hence the slack.
 # The discs aren't in the repository, only the programs on them.
 for args in [('disctest.dol', 'disctest.iso'), ('swaptest.dol', 'swap0.iso', 'E', '0'), ('swaptest.dol', 'swap1.iso', 'E', '1'), ('cheattest.dol', 'cheattest.iso', 'E')] + [('boottest.dol', f'boot{r}.iso', r) for r in 'EJP']:
@@ -152,6 +154,14 @@ def near(a, b): return abs(a - b) <= 1 or all(abs((a >> s & 255) - (b >> s & 255
 # In fast mode depths round differently: two pixels show 0x400000, dithered to 6 bits, instead of 0x3fffff.
 bad = [k for k in sw if not near(gl.get(k, 0), fast.get(k, 99)) and k not in ('d00d7', 'd00d8')]
 report('framebuffer access, fast OpenGL', not bad, f'{len(bad)} differ by more than one step {bad[:6]}')
+if sys.platform == 'darwin':
+    # Metal's own checks stop the program at the first complaint. Fast mode has to be exact here as well.
+    # The two counts lie between those of Dolphin's renderers, which leaves 222 of the 224 that ours has.
+    for r in 'metal', 'metal-fast':
+        got = bench(run('--fields', 900, '--renderer', r, dol('gltest.dol'), MTL_DEBUG_LAYER='1'))
+        bad = [k for k in sw if ours[k] != got.get(k) and k not in ('d001c', 'd0092')]
+        near_dolphin = sum(got.get(k) in (sw[k], metal[k]) for k in sw)
+        report('framebuffer access, ' + r, len(sw) == 236 and not bad and near_dolphin == 222, f"{len(bad)} differ from the software renderer {bad[:6]}, {near_dolphin} are one of Dolphin's answers")
 
 # Every scene of the graphics test drawn by both renderers and compared at each copy, five to a scene. A scene
 # is close if under 1% of the pixels are more than 8 of 255 off, and 256 steps in depth. Bit 0 of the note
@@ -164,13 +174,17 @@ def scenes(text):
         o = out.setdefault((n - 1) // 5, [0, 0, 0])
         o[0], o[1], o[2] = max(o[0], color / (w * h)), max(o[1], depth / (w * h)), o[2] | note
     return out
-s = scenes(run('--renderer', 'both', dol('gxtest.dol')))
-far = [k for k, o in sorted(s.items()) if max(o[:2]) >= .01]
-bad = [k for k in far if s[k][2] == 0]
-report('graphics, OpenGL', len(s) >= 2500 and len(bad) <= 27 and len(far) <= 220, f'{len(s) - len(far)} of {len(s)} scenes close; {len(bad)} others can\'t be excused (27 known) {bad[:6]}')
+def graphics(name, how, known, most):
+    s = scenes(run('--renderer', how, dol('gxtest.dol')))
+    far = [k for k, o in sorted(s.items()) if max(o[:2]) >= .01]
+    bad = [k for k in far if s[k][2] == 0]
+    report('graphics, ' + name, len(s) >= 2500 and len(bad) <= known and len(far) <= most, f'{len(s) - len(far)} of {len(s)} scenes close; {len(bad)} others can\'t be excused ({known} known) {bad[:6]}')
+graphics('OpenGL', 'both', 27, 220)
+if sys.platform == 'darwin': graphics('Metal', 'metal-both', 14, 189)
 
-# The same with Vulkan, watched by its validation layers if they are installed: a complaint ends the emulator with 3. "fetch" blends in the program by reading the
-# framebuffer, as on a phone that does so in order; elsewhere it draws one triangle at a time.
+# The same with Vulkan, watched by its validation layers if they are installed: a complaint ends the emulator with 3.
+# "fetch" blends in the program by reading the framebuffer, as on a phone that does so in order; elsewhere it draws
+# one triangle at a time.
 def vulkan(renderer, name, vk):
     for v in vk + ',validate', vk:
         t = run('--renderer', renderer, dol(name), vk=v)

@@ -223,6 +223,7 @@ fn put_texel(p: u64, f: u32, x: u32, y: u32, v: u32) needs { std.Unsafe } {
 @overflow(wrap)
 pub fn gl_present(c: Cpu, w: i32, h: i32) -> bool needs { std.Unsafe, Pool } {
     gl_flush(c)
+    let g = get64(c, GL_AT)
     let (at, wide, high, stride) = display(c)
     if wide == 0 || high == 0 || at + stride * high > RAM_SIZE { return false }
     if vk_or_show_start(get64(c, GL_AT), w, h) == 0 { return false }
