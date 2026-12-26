@@ -1,14 +1,14 @@
 /// The hardware renderer. Triangles still come from `vertex.blood`, clipped and divided; here they are put
 /// into batches, each with a record of everything that decides how it is drawn: a program, blending, depth,
-/// textures and a block of numbers for the program. `glsl.blood` writes the programs and `gl.c` talks to
-/// OpenGL. The rules are those of `raster.blood`, which stays the reference.
+/// textures and a block of numbers for the program. `glsl.blood` writes the programs and `gldraw.blood`
+/// talks to OpenGL. The rules are those of `raster.blood`, which stays the reference.
 namespace gekko
 
 pub const GL_AT: u64 = O_HW + 0x1D000 // host address of the block below, or 0 to draw with `raster.blood`
 const GL_SIZE: u64 = 0x50_0000
 
 const GL_OWNER: u64 = 0 // who has the framebuffer: 0 the arrays in the state block, 1 the GPU, 2 both
-const GL_CAPS: u64 = 4 // as in gl.c
+const GL_CAPS: u64 = 4 // GLC_...
 const GL_COUNT: u64 = 8 // vertices waiting
 const GL_STRIDE: u64 = 12 // bytes of each
 const GL_SCALE: u64 = 16
@@ -113,12 +113,12 @@ const GLB_RAW: u32 = 1 << 19 // the source factor is OpenGL's
 /// the last bit of accuracy in textures and depths for speed, and 4 to keep copies of the
 /// framebuffer from the console's memory until something there needs them. Compiled programs are kept in `dir`, if it isn't empty.
 pub fn gl_start(c: Cpu, how: u32, scale: u32, mode: u32, dir: [u8]) -> bool needs { std.Unsafe, Host, Pool } {
-    let caps = Pool.gl_open(how, scale, dir)
-    if caps == 0 { return false }
     let g = Host.zeroed(GL_SIZE)
     if g == 0 { return false }
+    let caps = glx_open(g, how, scale, dir)
+    if caps == 0 { return false }
     st32(g + GL_CAPS, caps)
-    st32(g + GL_SCALE, Pool.gl_scale())
+    st32(g + GL_SCALE, glx_scale(g))
     st32(g + GL_CHECK, mode & 1)
     st32(g + GL_FAST, mode >> 1 & 1)
     st32(g + GL_KEEP, mode >> 2 & 1)
@@ -178,7 +178,7 @@ fn gl_program(g: u64, k: u64) -> u32 needs { std.Unsafe, Pool } {
                 st32(g + GL_PROGS, ld32(g + GL_PROGS) + 1)
                 st64(e, h)
             }
-            let p = Pool.gl_program(gl_vertex(k), gl_fragment(k))
+            let p = glx_program(g, gl_vertex(k), gl_fragment(k))
             st32(e + 8, p)
             return p
         }
@@ -494,7 +494,7 @@ pub fn gl_flush(c: Cpu) needs { std.Unsafe, Pool } {
     st32(g + GL_COUNT, 0)
     let r = g + GL_REC
     gl_ready(c, gl_get(r, GLR_SIX))
-    Pool.gl_draw(r, g + GL_VERTS, n, GLU_WORDS.to_u32() * 4)
+    glx_draw(g, r, g + GL_VERTS, n, GLU_WORDS.to_u32() * 4)
     st32(g + GL_OWNER, 1)
     st32(g + GL_BOXED, 1)
 }
@@ -503,10 +503,10 @@ pub fn gl_flush(c: Cpu) needs { std.Unsafe, Pool } {
 fn gl_ready(c: Cpu, six: u32) needs { std.Unsafe, Pool } {
     let g = get64(c, GL_AT)
     if ld32(g + GL_OWNER) == 0 {
-        Pool.gl_store(c.st + G_EFBC, c.st + G_EFBZ, six)
+        glx_store(g, c.st + G_EFBC, c.st + G_EFBZ, six)
         st32(g + GL_OWNER, 2)
     } else if ld32(g + GL_SIX) != six {
-        Pool.gl_reformat(six)
+        glx_reformat(g, six)
     }
     st32(g + GL_SIX, six)
 }
@@ -624,7 +624,7 @@ pub fn gl_finish(c: Cpu) needs { std.Unsafe, Pool } {
     if ld32(g + GL_CHECK) != 0 { return }
     gl_tally(c)
     if ld32(g + GL_OWNER) != 1 { return }
-    Pool.gl_fetch(c.st + G_EFBC, c.st + G_EFBZ, ld32(g + GL_SIX), 0, 0, EFB_W, EFB_H)
+    glx_fetch(g, c.st + G_EFBC, c.st + G_EFBZ, ld32(g + GL_SIX), 0, 0, EFB_W, EFB_H)
     st32(g + GL_OWNER, 2)
 }
 /// As `gl_finish`, after which the state block may be replaced: the GPU takes the framebuffer from it again.
@@ -641,14 +641,14 @@ fn gl_tally(c: Cpu) needs { std.Unsafe, Pool } {
     if ld32(g + GL_COUNTING) != 0 {
         // Pixels are only counted after the depth test, so as in Dolphin the counts before it are the same.
         for k in 0..2u64 {
-            let n = Pool.gl_counted(k.to_u32() + 1).to_u32()
+            let n = glx_counted(g, k.to_u32() + 1).to_u32()
             for r in [k * 2, k * 2 + 1, 4] { put(c, G_PERF + r * 4, get(c, G_PERF + r * 4) + n) }
         }
     }
     if ld32(g + GL_BOXING) != 0 && ld32(g + GL_BOXED) != 0 {
         st32(g + GL_BOXED, 0)
         let b = [0i32; 4]
-        Pool.gl_box(g + GL_FOUND)
+        glx_box(g, g + GL_FOUND)
         for k in 0..4u64 { b[k] = ld32(g + GL_FOUND + k * 4).to_i32() }
         if b[0] > b[1] { return }
         put(c, G_BBOX, std.num.min(get(c, G_BBOX), (b[0] & ~1i32).to_u32()))
@@ -665,7 +665,7 @@ pub fn gl_box_set(c: Cpu) needs { std.Unsafe, Pool } {
     if ld32(g + GL_BOXING) == 0 { gx_dirty(c) }
     st32(g + GL_BOXING, 60)
     st32(g + GL_BOXED, 0)
-    Pool.gl_box_start()
+    glx_box_start(g)
 }
 /// Before the game reads the box or, with `counts`, the pixel counters.
 pub fn gl_ask(c: Cpu, counts: bool) needs { std.Unsafe, Pool } {
@@ -677,7 +677,7 @@ pub fn gl_ask(c: Cpu, counts: bool) needs { std.Unsafe, Pool } {
     } else {
         if ld32(g + GL_BOXING) == 0 {
             gx_dirty(c)
-            Pool.gl_box_start()
+            glx_box_start(g)
         }
         st32(g + GL_BOXING, 60)
     }
@@ -700,7 +700,7 @@ fn gl_copy(c: Cpu, v: u32, left: i32, top: i32, right: i32, bottom: i32, stride:
     }
     if ld32(g + GL_CHECK) != 0 {
         gl_ready(c, six)
-        Pool.gl_compare(c.st + G_EFBC, c.st + G_EFBZ, six, left, top, right - left, bottom - top, ld32(g + GL_ODD), g + GL_KEY + GLK_ALPHA * 4)
+        glx_compare(g, c.st + G_EFBC, c.st + G_EFBZ, six, left, top, right - left, bottom - top, ld32(g + GL_ODD), g + GL_KEY + GLK_ALPHA * 4)
         st32(g + GL_ODD, 0)
         st32(g + GL_OWNER, 0)
         return false
@@ -716,7 +716,7 @@ fn gl_copy(c: Cpu, v: u32, left: i32, top: i32, right: i32, bottom: i32, stride:
     let y0 = std.num.max(top - 1, 0)
     let y1 = std.num.min(bottom + 1, EFB_H)
     let depth = !screen && fmt == 3
-    Pool.gl_fetch(if depth { 0 } else { c.st + G_EFBC }, if depth { c.st + G_EFBZ } else { 0 }, six, left, y0, right - left, y1 - y0)
+    glx_fetch(g, if depth { 0 } else { c.st + G_EFBC }, if depth { c.st + G_EFBZ } else { 0 }, six, left, y0, right - left, y1 - y0)
     false
 }
 
@@ -729,7 +729,7 @@ fn gl_clear(c: Cpu, left: i32, top: i32, right: i32, bottom: i32, color: u32, z:
     let bm = bp(c, 0x41)
     gl_ready(c, if six { 1 } else { 0 })
     let what = bm >> 3 & 1 | (if six { bm >> 4 & 1 } else { 0 }) << 1 | (bp(c, 0x40) >> 4 & 1) << 2
-    Pool.gl_clear(left, top, right - left, bottom - top, gl_shade(color, six), z, what)
+    glx_clear(g, left, top, right - left, bottom - top, gl_shade(color, six), z, what)
     st32(g + GL_OWNER, 1)
     true
 }
@@ -746,5 +746,5 @@ fn gl_poke(c: Cpu, x: i32, y: i32, color: u32, z: u32, what: u32) needs { std.Un
     if g == 0 || ld32(g + GL_OWNER) == 0 { return }
     let six = (bp(c, 0x43) & 7) == 1
     gl_ready(c, if six { 1 } else { 0 })
-    Pool.gl_clear(x, y, 1, 1, gl_shade(color, six), z, if six { what } else { what & ~2u32 })
+    glx_clear(g, x, y, 1, 1, gl_shade(color, six), z, if six { what } else { what & ~2u32 })
 }

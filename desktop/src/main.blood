@@ -187,7 +187,7 @@ fn splash(mut j: gekko.Jit, s: Screen, o: Options, event: u64, mut sound: Sound)
             let _ = Sdl.SDL_RenderPresent(ren)
         } else {
             let (w, h) = screen_size(s)
-            let _ = gekko.gl_present_rgba(p, gekko.SPLASH_W, gekko.SPLASH_H, w, h)
+            let _ = gekko.gl_present_rgba(c, p, gekko.SPLASH_W, gekko.SPLASH_H, w, h)
             if o.film != "" { film(o, c, w, h) }
             let _ = Sdl.SDL_GL_SwapWindow(s.window)
         }
