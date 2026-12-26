@@ -72,10 +72,14 @@ pub struct AppAsk { fields: u32 }
 /// Call after each field. True once each time the game asks for another disc, half a second later: about what
 /// a player takes to get to the lid.
 pub fn app_disc_due(c: Cpu, mut ask: AppAsk) -> bool needs { std.Unsafe } {
-    // Some games have the lid opened for them, too.
-    let waits = rt_disc_wanted(c) || !has_disc(c) && get64(c, RT_OUT) != 0
+    if get(c, RT_AUTO) == 0 { put(c, RT_AUTO, 2) }
+    // A drive that hasn't been reset since its last disc doesn't show that it was stopped, and some games have the
+    // lid opened for them, too.
+    let state = get(c, D_STATE)
+    let waits = state == DS_STOPPED || state == DS_CHANGED && get(c, RT_AUTO) == 3 || !has_disc(c) && get64(c, RT_OUT) != 0
     if !waits || get64(c, RT_SWAPAT) != 0 || get64(c, RT_EJECTAT) != 0 {
         ask.fields = 0
+        if get(c, RT_AUTO) == 3 { put(c, RT_AUTO, 2) }
         return false
     }
     ask.fields = std.num.min(ask.fields + 1, 31)

@@ -21,6 +21,10 @@ test "cheats go on and off in their file" {
 }
 
 test "one list of games that need the MMU" {
-    for id in ["GWJE52", "GLRE64", "GJXP51"] { assert (rt_game_flags_of(id) & RT_MMU) != 0 }
+    // Every GameCube game of the list that mmu.blood used to have, in any region and from any maker.
+    for g in "D85 D86 DLS G3F G3X G99 GFH GH9 GIS GK2 GK5 GLR GLZ GOS GQC GS2 GSW GSX GUM GUT GWJ GWX GWY GXU GXX PM4".split(" ") {
+        for rest in ["E01", "P64", "J8P"] { assert (rt_game_flags_of("$g$rest") & RT_MMU) != 0 }
+    }
+    assert (rt_game_flags_of("GJXP51") & RT_MMU) != 0
     for id in ["GM8E01", "GJXE51", "GLME01", ""] { assert (rt_game_flags_of(id) & RT_MMU) == 0 }
 }

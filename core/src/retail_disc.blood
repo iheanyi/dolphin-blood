@@ -11,7 +11,7 @@ const RT_READER: u64 = RT_BASE + 0x40 // host address of the job queue, 0 withou
 const RT_SWAPAT: u64 = RT_BASE + 0x48 // u64 cycle at which the next disc goes in, or 0
 const RT_EJECTAT: u64 = RT_BASE + 0x50 // u64 cycle at which the lid opens, or 0
 const RT_OUT: u64 = RT_BASE + 0x58 // the file of the disc that was taken out
-const RT_AUTO: u64 = RT_BASE + 0x60 // swap discs when the game stops the motor
+const RT_AUTO: u64 = RT_BASE + 0x60 // when the game stops the motor: 1 swaps discs, 2 becomes 3 to tell the app
 const RT_NEXT: u64 = RT_BASE + 0x100 // the next disc, or the one before it, as at DISC
 
 const RT_J_TAIL: u64 = 0 // u64 jobs posted
@@ -277,7 +277,8 @@ pub fn rt_disc_other(c: Cpu, path: str) -> bool needs { std.Unsafe, Host, Pool }
 /// The game stopped the motor; `eject` if it also asked for the lid to open.
 @overflow(wrap)
 fn rt_disc_stopped(c: Cpu, eject: bool) needs { std.Unsafe, Pool } {
-    if get(c, RT_AUTO) == 0 || get64(c, RT_NEXT) == 0 {
+    if get(c, RT_AUTO) != 1 || get64(c, RT_NEXT) == 0 {
+        if get(c, RT_AUTO) == 2 { put(c, RT_AUTO, 3) }
         if eject { rt_disc_eject(c) }
         return
     }
