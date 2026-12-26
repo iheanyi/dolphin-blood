@@ -50,11 +50,11 @@ const HLE_TASK_CONTINUE: u32 = 0xCDD1_0003
 
 const HLE_PERIOD: u64 = 486_000 // cycles between updates
 
-/// Picks high-level audio or the interpreter. Call before the machine runs.
+/// Picks high-level audio, which is the default, or the interpreter. Call before the machine runs.
 pub fn hle_choose(c: Cpu, on: bool) needs { std.Unsafe } {
     for k in 0..HLE_TMP - HLE_BASE { if k % 8 == 0 { put64(c, HLE_BASE + k, 0) } }
-    put(c, HLE_PROG + HLE_SIZE, HLE_NONE)
     if on {
+        put(c, HLE_PROG + HLE_SIZE, HLE_NONE)
         put(c, HLE_MODE, 1)
         hle_set_program(c, HLE_ROM)
     }

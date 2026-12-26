@@ -746,7 +746,8 @@ fn hle_zelda_pcm(c: Cpu, b: u64, to: u64, need: u32, wide: u32) needs { std.Unsa
     }
 }
 
-/// Reads samples from main memory. At the end, Dolphin writes the last sample over the first ones.
+/// Reads samples from main memory. After the end the last one repeats; Dolphin means to do that, but writes
+/// it over the first samples and leaves the last ones undefined.
 @overflow(wrap)
 fn hle_zelda_memory(c: Cpu, b: u64, to: u64, need: u32) needs { std.Unsafe } {
     let pos = hle_pb(b, HLE_VP_POS)
@@ -758,7 +759,7 @@ fn hle_zelda_memory(c: Cpu, b: u64, to: u64, need: u32) needs { std.Unsafe } {
             hle_in16(c, to, a, left)
             last = hle_zs(to, left - 1)
         }
-        for k in 0..need { if k < need - left || k >= left { hle_set_zs(to, k, last) } }
+        for k in left..need { hle_set_zs(to, k, last) }
         hle_set_pb(b, HLE_VP_POS, pos + left)
         hle_set_pb_long(b, HLE_VP_LEFT, 0)
         hle_set_pb(b, HLE_VP_DONE, 1)

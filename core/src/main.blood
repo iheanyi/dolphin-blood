@@ -140,7 +140,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let save_at: u32 = 0
     let resume = ""
     let hash = false
-    let hle = false
+    let lle = false
     let clock: u32 = 0
     let threads: Option<u32> = .None
     let fields: u32 = 0
@@ -224,7 +224,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             continue
         }
         if args[k] == "--dsp" && k + 1 < args.len() {
-            hle = args[k + 1] == "hle"
+            lle = args[k + 1] == "lle"
             k += 2
             continue
         }
@@ -241,7 +241,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             let c = try {
                 let m = power_on(pal)?
                 load_file(m, path)?
-                hle_choose(m, hle)
+                if lle { hle_choose(m, false) }
                 m
             } catch {
                 e => {
@@ -284,7 +284,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                     let b = try {
                         let m = power_on(pal)?
                         load_file(m, path)?
-                        hle_choose(m, hle)
+                        if lle { hle_choose(m, false) }
                         m
                     } catch { _ => return 1 }
                     if rounds != 0 {

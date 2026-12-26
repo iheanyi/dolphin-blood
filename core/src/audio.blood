@@ -25,6 +25,7 @@ const MAIL_SLICE: u32 = 72
 
 pub fn audio_reset(c: Cpu) needs { std.Unsafe } {
     dsp_power_on(c)
+    hle_choose(c, true)
     w16(c, 0x5016, 1)
     w16(c, 0x501A, 156)
     put64(c, A_TDMA, dma_period(c))
