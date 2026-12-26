@@ -13,7 +13,8 @@ It is not a complete port of Dolphin: Dolphin is about 500,000 lines and this is
 |---|---|---|
 | CPU | interpreter and ARM64 JIT | interpreter: benchmark checksums; JIT against interpreter, block by block and with random programs |
 | Graphics | software renderer on several threads | 12,498 of 12,500 image hashes from 2,500 random scenes are equal |
-| Audio DSP | instruction-level interpreter | 60,000 random programs, no differences; three music players, same samples |
+| Sound, high level (default) | AX, Zelda, ASnd, AESnd, memory card and GBA programs, as in Dolphin's HLE; unknown programs go to the interpreter | 560 checksums over 31 programs, no differences; three music players, same samples. Compared with Dolphin's HLE, not with a console |
+| Sound, low level (`--dsp lle`) | DSP instruction interpreter | 60,000 random programs, no differences; three music players, same samples |
 | Discs | ISO/GCM, CISO, GCZ, WIA, RVZ | 349 results equal; 301 of 320 timings within 10 ticks |
 | Video, serial, expansion interfaces, memory cards | yes | 879 of 882 results equal; the other three hash the time of day |
 | Save states | yes, own format | - |
@@ -24,7 +25,7 @@ It is not a complete port of Dolphin: Dolphin is about 500,000 lines and this is
 
 - **MMU**: no page tables, so games that use virtual memory will not run
 - **GPU rendering**: everything is drawn on the CPU, at the console's own resolution
-- **High-level audio (HLE)**: only the slower instruction-level kind
+- **Sound settings in the apps**: they always use high-level sound; only the command line can choose
 - **Wii**: nothing at all; GameCube comes first
 - Cheats, per-game fixes, disc swapping, GCI folders, netplay, debugger, settings UI, x86-64
 
@@ -64,7 +65,7 @@ not flushed, denormal double multiplicands are rounded as normals, and NaN paylo
 ## Layout
 
 - `core/src/`: the machine. `interp`, `fp`: interpreter; `jit`, `arm64`: translator; `gx`, `vertex`, `raster`,
-  `texture`, `copy`, `pool`: graphics; `dsp`, `dsprom`, `audio`: sound; `blob`, `unpack`, `disc`, `boot`: discs;
+  `texture`, `copy`, `pool`: graphics; `dsp`, `dsprom`, `audio`, `hle*`: sound; `blob`, `unpack`, `disc`, `boot`: discs;
   `vi`, `si`, `exi`, `hw`: devices; `save`: save states; `log`: the log; `lockstep`, `fuzz`: self-checks
 - `core/csrc/host.c`: memory, threads and files from the operating system
 - `desktop/`: the Mac app (SDL3)
