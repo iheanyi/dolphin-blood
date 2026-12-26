@@ -822,7 +822,13 @@ fn vk_play(v: u64, t: u64, n: u64) needs { std.Unsafe, Pool } {
     let _ = vk_put(t, [1000001001, 0, 1, frame + 24, 1, r + VKR_CHAIN, r + VKR_NEXT, 0])
     let shown = vk_run(v, VKF_PRESENT, ld64(v + VKO_QUEUE), t, 0, 0, 0, 0, 0, 0).to_i32()
     // The window changed: new images next time. "Not quite right" (positive) will do, as Android says it of every rotated screen.
-    if shown < 0 { vk_no_chain(v) }
+    if shown < 0 || n % 32 == 0 && vk_resized(v, t) { vk_no_chain(v) }
+}
+/// Has the window another size than its images? Android may only stretch them.
+fn vk_resized(v: u64, t: u64) -> bool needs { std.Unsafe, Pool } {
+    let r = v + VKO_REC
+    if vk_run(v, VKF_CAPABILITIES, ld64(v + VKO_PHYSICAL), ld64(v + VKO_SURFACE), t, 0, 0, 0, 0, 0) != 0 { return true }
+    ld32(t + 8) != NONE && (ld32(t + 8) != ld32(r + VKR_WIDE) || ld32(t + 12) != ld32(r + VKR_HIGH))
 }
 
 /// What a colour as RRGGBBAA becomes when its bits are read as the other pixel format.

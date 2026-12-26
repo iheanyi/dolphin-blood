@@ -35,6 +35,7 @@ const VKO_SAVED: u64 = 140 // pipelines when the files were last written
 const VKO_SCREENS: u64 = 144 // copies to the screen since then
 const VKO_SIX: u64 = 148 // pixel format of the framebuffer
 const VKO_OPEN: u64 = 152 // a slot is being filled
+const VKO_FULL: u64 = 156 // said that there is no room
 const VKO_BACK: u64 = 160 // buffer for reading back: handle, memory, address, size
 const VKO_WINDOW: u64 = 192
 const VKO_SURFACE: u64 = 200
@@ -56,17 +57,18 @@ const VKO_PLAYING: u64 = 0x6000 // and the recording one
 const VKO_SLOTS: u64 = 0xA000
 const VKO_PASSES: u64 = 0xC000
 const VKO_PROG: u64 = 0x1_0000
-const VKO_PIPE: u64 = 0x1E_0000
-const VKO_RINGS: u64 = 0x24_0000
-const VKO_RING: u64 = 0x26_0000 // u64 tail of each
-const VKO_IMAGES: u64 = 0x27_0000
-const VKO_FREE: u64 = 0x2C_0000
-const VKO_BLOCKS: u64 = 0x2E_0000
-const VKO_HOLES: u64 = 0x2E_4000
-const VKO_SAMPLERS: u64 = 0x30_0000
-const VKO_SETS: u64 = 0x30_4000
-const VKO_DESK: u64 = 0x31_0000 // 256 KiB for each worker
-const VKO_SIZE: u64 = 0x3D_0000
+const VKO_PIPE: u64 = 0x64_0000
+const VKO_RINGS: u64 = 0x7C_0000
+const VKO_RING: u64 = 0x84_0000 // u64 tail of each
+const VKO_TABLE: u64 = 0x86_0000 // u32 x 0x1_0000: pipelines + 1, by hash
+const VKO_IMAGES: u64 = 0x8A_0000
+const VKO_FREE: u64 = 0x8F_0000
+const VKO_BLOCKS: u64 = 0x91_0000
+const VKO_HOLES: u64 = 0x91_4000
+const VKO_SAMPLERS: u64 = 0x93_0000
+const VKO_SETS: u64 = 0x93_4000
+const VKO_DESK: u64 = 0x94_0000 // 256 KiB for each worker
+const VKO_SIZE: u64 = 0xA0_0000
 
 // What this device is used with.
 const VKU_ORDERED: u32 = 1 // reads the framebuffer through VK_EXT_rasterization_order_attachment_access
@@ -99,9 +101,9 @@ const VK_QUERIES: u32 = 1024
 const VK_POOL_SETS: u32 = 512
 
 const VK_PROG_SIZE: u64 = 8 + 96 * 4 // hash, key
-const VK_MOST_PROGS: u32 = 4096
+const VK_MOST_PROGS: u32 = 16384
 const VK_PIPE_SIZE: u64 = 48
-const VK_MOST_PIPES: u32 = 8192
+const VK_MOST_PIPES: u32 = 32768
 const VKJ_STATE: u64 = 0 // u64: 1 wanted, 2 made, 3 refused
 const VKJ_HANDLE: u64 = 8
 const VKJ_WHAT: u64 = 16 // program | target << 16, vertices and blending, factors, depth
@@ -681,6 +683,11 @@ fn vk_first(v: u64, t: u64) needs { std.Unsafe, Host, Pool } {
     st32(v + VKO_EARLY, ld32(v + VKO_PIPES))
     st32(v + VKO_SAVED, ld32(v + VKO_PIPES))
 }
+/// Says once that no more programs or pipelines fit, after which what needs new ones isn't drawn.
+fn vk_full(v: u64, what: str) needs { std.Unsafe, Pool } {
+    if ld32(v + VKO_FULL) == 0 { vk_tell("vulkan: no room for more $what, so some things won't be drawn") }
+    st32(v + VKO_FULL, 1)
+}
 @overflow(wrap)
 fn vk_word(b: [u8], o: u64) -> u32 { b[o].to_u32() | b[o + 1].to_u32() << 8 | b[o + 2].to_u32() << 16 | b[o + 3].to_u32() << 24 }
 
@@ -691,15 +698,24 @@ fn vk_word(b: [u8], o: u64) -> u32 { b[o].to_u32() | b[o + 1].to_u32() << 8 | b[
 fn vk_pipe(v: u64, what: u32, how: u32, mix: u32, depth: u32) -> u32 needs { std.Unsafe, Pool } {
     let n = ld32(v + VKO_PIPES)
     let z = if vk_has(v, VKU_DYNAMIC) { 0 } else { depth }
-    for k in 0..n {
+    let h = stir(stir(1, vk_two(what, how)), vk_two(mix, z))
+    let slot = v + VKO_TABLE + (h & 0xFFFF) * 4
+    while ld32(slot) != 0 {
+        let k = ld32(slot) - 1
         let e = v + VKO_PIPE + k.to_u64() * VK_PIPE_SIZE
         if ld32(e + VKJ_WHAT) == what && ld32(e + VKJ_WHAT + 4) == how && ld32(e + VKJ_WHAT + 8) == mix && ld32(e + VKJ_WHAT + 12) == z {
             // One from an earlier run may still be waiting its turn.
             if k < ld32(v + VKO_EARLY) && Pool.load(e + VKJ_STATE) == 1 { vk_job(v, k, k) }
             return k
         }
+        h += 1
+        slot = v + VKO_TABLE + (h & 0xFFFF) * 4
     }
-    if n == VK_MOST_PIPES { return NONE }
+    if n == VK_MOST_PIPES {
+        vk_full(v, "pipelines")
+        return NONE
+    }
+    st32(slot, n + 1)
     let e = v + VKO_PIPE + n.to_u64() * VK_PIPE_SIZE
     let _ = vk_put32(e + VKJ_WHAT, [what, how, mix, z])
     st32(v + VKO_PIPES, n + 1)
@@ -712,7 +728,7 @@ fn vk_pipe(v: u64, what: u32, how: u32, mix: u32, depth: u32) -> u32 needs { std
 fn vk_job(v: u64, job: u32, n: u32) needs { std.Unsafe, Pool } {
     let w = (n % ld32(v + VKO_WORKERS)).to_u64()
     let tail = ld64(v + VKO_RING + w * 128)
-    st32(v + VKO_RINGS + w * 0x8000 + tail % 8192 * 4, job)
+    st32(v + VKO_RINGS + w * 0x2_0000 + tail % 32768 * 4, job)
     Pool.store(v + VKO_RING + w * 128, tail + 1)
     Pool.post(v + VKO_MAKING, ld64(v + VKO_MAKING) + 1)
 }
@@ -722,13 +738,13 @@ fn vk_job(v: u64, job: u32, n: u32) needs { std.Unsafe, Pool } {
 fn on_vk_work(v: u64, none: u64, w: u32, count: u32) {
     provide { std.Unsafe } { provide { Host, Pool } {
         let t = v + VKO_DESK + w.to_u64() * 0x4_0000 + 16
-        let ring = v + VKO_RINGS + w.to_u64() * 0x8000
+        let ring = v + VKO_RINGS + w.to_u64() * 0x2_0000
         let next: u64 = 0
         let early = w
         while Pool.load(v + VKO_QUIT) == 0 {
             let seen = Pool.load(v + VKO_MAKING)
             if next != Pool.load(v + VKO_RING + w.to_u64() * 128) {
-                let job = ld32(ring + next % 8192 * 4)
+                let job = ld32(ring + next % 32768 * 4)
                 next += 1
                 if job == VKJ_SAVE { vk_save(v, t) } else { vk_forge(v, t, job) }
             } else if early < ld32(v + VKO_EARLY) {

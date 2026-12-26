@@ -101,7 +101,10 @@ fn vk_or_program(g: u64, k: u64) -> u32 needs { std.Unsafe, Pool } {
     for i in 0..GLK_WORDS / 2 { h = stir(h, ld64(k + i * 8)) }
     let n = ld32(v + VKO_PROGS)
     for i in 0..n { if ld64(v + VKO_PROG + i.to_u64() * VK_PROG_SIZE) == h { return i + 1 } }
-    if n == VK_MOST_PROGS { return 0 }
+    if n == VK_MOST_PROGS {
+        vk_full(v, "programs")
+        return 0
+    }
     let e = v + VKO_PROG + n.to_u64() * VK_PROG_SIZE
     st64(e, h)
     blit(e + 8, k, (GLK_WORDS * 4).to_u32())
