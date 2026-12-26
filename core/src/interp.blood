@@ -163,6 +163,7 @@ fn write_spr(c: Cpu, n: u32, v: u32) needs { std.Unsafe, Pool } {
             if ((v ^ old) & 0xA000_0000) != 0 { mmu_flush(c) }
         }
         921 => {
+            // WPAR: drops what a partly full gather pipe holds. Games do this when they aim it elsewhere.
             set_spr(c, n, v)
             put(c, G_GATHER, 0)
         }

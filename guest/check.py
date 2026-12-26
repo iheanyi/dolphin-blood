@@ -69,6 +69,8 @@ for region in 'ntsc', 'pal':
               '--sram', os.path.join(tmp, f'sram_{region}'), dol('iotest.dol'))
     # Three results depend on the time of day, and one timing on when the machine started.
     compare(f'devices, {region}', ref(f'io_{region}.txt.gz'), got, known=('d0164', 'd0165', 'd0166'), slack=1)
+# Dolphin's interpreter: its translator gives one other sum (d005f).
+compare('gather pipe aimed at memory', ref('gather.txt.gz'), run('--fields', 60, dol('gathertest.dol')))
 # Seek times depend on where the last read ended to the nearest sector, hence the slack.
 # The discs aren't in the repository, only the programs on them.
 for args in [('disctest.dol', 'disctest.iso'), ('swaptest.dol', 'swap0.iso', 'E', '0'), ('swaptest.dol', 'swap1.iso', 'E', '1'), ('cheattest.dol', 'cheattest.iso', 'E')] + [('boottest.dol', f'boot{r}.iso', r) for r in 'EJP']:
