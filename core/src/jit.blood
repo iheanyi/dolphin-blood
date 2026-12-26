@@ -929,10 +929,8 @@ fn pair_doubles(mut j: Jit, pc: u32, i: u32, op: u32) needs { std.Unsafe } {
         }
         if op >= 12 && op != 23 && !is_single(j, m) {
             // Only 25 bits of frC take part in a multiply.
-            e(mut j, a64.shl_2d(0, vm, 36))
-            e(mut j, a64.ushr_2d(3, vm, 27))
-            e(mut j, a64.usra_2d(3, 0, 63))
-            e(mut j, a64.shl_2d(3, 3, 27))
+            e(mut j, a64.urshr_2d(3, vm, 28))
+            e(mut j, a64.shl_2d(3, 3, 28))
             vm = 3
         }
     }

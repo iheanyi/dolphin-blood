@@ -101,6 +101,7 @@ pub fn load_state(c: Cpu, b: [u8]) -> bool needs { std.Unsafe, Pool } {
     gx_dirty(c)
     for k in 0..16u64 { put64(c, R_SEEN + k * 8, 0) }
     cache_stale(c)
+    sp_stale(c)
     mmu_refresh(c)
     put(c, O_FLUSH, 1)
     k is .Some(_)

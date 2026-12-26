@@ -32,7 +32,7 @@ fn target(mut r: Rng) -> u32 {
 /// One of eight float registers, four of which translated code keeps in memory.
 fn one_of_few(n: u32) -> u32 { if (n & 4) != 0 { 14 + (n & 3) } else { n & 3 } }
 
-/// `few`: float instructions only use a few registers, so that they work on each other's results.
+/// `few`: mostly float instructions, which only use a few registers so that they work on each other's results.
 @overflow(wrap)
 fn random_inst(mut r: Rng, few: bool) -> u32 {
     let d = target(mut r)
@@ -43,6 +43,7 @@ fn random_inst(mut r: Rng, few: bool) -> u32 {
     let imm = next(mut r) & 0xFFFF
     let base: u32 = if pick(mut r, 2) == 0 { 13 } else { 31 }
     let kind = pick(mut r, 15)
+    if few && pick(mut r, 3) != 0 { kind = 9 + pick(mut r, 4) }
     let k = pick(mut r, 32)
     if few && kind >= 9 && kind != 13 {
         a = one_of_few(a)
@@ -135,9 +136,14 @@ fn random_word(mut r: Rng) -> u32 {
 
 /// fctiw and fctiwz
 fn makes_int(i: u32) -> bool { i >> 26 == 63 && ((i >> 1 & 0x3FF) == 14 || (i >> 1 & 0x3FF) == 15) }
-/// `but`: a register that may hold one.
-fn any_nan(c: Cpu, but: u32) -> bool needs { std.Unsafe } {
-    for k in 0..64u64 { if k != but.to_u64() * 2 && (get64(c, O_PS + k * 8) & 0x7FF0_0000_0000_0000) == 0x7FF0_0000_0000_0000 { return true } }
+/// Whether a register holds a NaN, an infinity or a value too small for a normal single, which translated
+/// code treats more simply, as Dolphin's does. `but`: a register that may hold one.
+fn any_odd(c: Cpu, but: u32) -> bool needs { std.Unsafe } {
+    for k in 0..64u64 {
+        let v = get64(c, O_PS + k * 8)
+        let e = v & 0x7FF0_0000_0000_0000
+        if k != but.to_u64() * 2 && (e == 0x7FF0_0000_0000_0000 || e < 0x3810_0000_0000_0000 && v << 1 != 0) { return true }
+    }
     false
 }
 
@@ -283,7 +289,7 @@ pub fn fuzz(mut j: Jit, b: Cpu, rounds: u64, seed: u64) -> Option<u64> needs { s
         }
         let end = code + len * 4
         let steps: u32 = 0
-        let nan = false
+        let odd = false
         if round % 2 == 1 {
             // Free run: the first pass links the blocks, the second runs them chained together.
             let state: Vec<u64> = []
@@ -303,13 +309,13 @@ pub fn fuzz(mut j: Jit, b: Cpu, rounds: u64, seed: u64) -> Option<u64> needs { s
                     enter(mut j)
                 }
             }
-            while get(b, O_PC) != end && !nan {
+            while get(b, O_PC) != end && !odd {
                 put(b, O_SLICE, 1)
                 put(b, O_DOWN, 1)
                 step(b)
-                nan = any_nan(b, int)
+                odd = any_odd(b, int)
             }
-            if !nan && (differs(a, b, code, len) || paged && fuzz_faults_differ(a, b, false)) {
+            if !odd && (differs(a, b, code, len) || paged && fuzz_faults_differ(a, b, false)) {
                 std.sys.Stdio.eprintln("round $round, seed $seed, free run")
                 return .None
             }
@@ -328,9 +334,10 @@ pub fn fuzz(mut j: Jit, b: Cpu, rounds: u64, seed: u64) -> Option<u64> needs { s
                 put(b, O_SLICE, 1)
                 put(b, O_DOWN, 1)
                 step(b)
+                odd = odd || any_odd(b, int)
             }
-            if any_nan(a, int) || any_nan(b, int) {
-                nan = true
+            if odd || any_odd(a, int) {
+                odd = true
                 break
             }
             if differs(a, b, pc, used) || paged && fuzz_faults_differ(a, b, true) {
@@ -339,7 +346,7 @@ pub fn fuzz(mut j: Jit, b: Cpu, rounds: u64, seed: u64) -> Option<u64> needs { s
             }
             steps += 1
         }
-        if nan { continue }
+        if odd { continue }
         if int < 32 && ps0b(a, int) != ps0b(b, int) {
             std.sys.Stdio.eprintln("round $round, seed $seed: f$int jit ${hex(ps0b(a, int))} interp ${hex(ps0b(b, int))}")
             return .None
