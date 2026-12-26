@@ -379,12 +379,12 @@ uint32_t gl_program(const uint8_t *vs, size_t vn, const uint8_t *fs, size_t fn) 
 
 // Small programs that cover a rectangle: `body` computes `o` from the pixel `p`.
 struct pass { GLuint id; GLint a, b, c; };
-static struct pass make_pass(const char *body) {
+static struct pass make_pass(const char *body, size_t size) {
   char fs[4096], vs[512];
   const char *head = caps & CAP_ES ? "#version 300 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2D;\n" : "#version 410 core\n";
   snprintf(vs, sizeof vs, "%svoid main(){gl_Position=vec4(gl_VertexID==1?3.0:-1.0,gl_VertexID==2?3.0:-1.0,0.0,1.0);}\n", head);
   snprintf(fs, sizeof fs, "%suniform sampler2D s0,s1;uniform ivec4 a,b;uniform vec4 c;layout(location=0) out vec4 o;\n"
-           "void main(){ivec2 p=ivec2(gl_FragCoord.xy);\n%s}\n", head, body);
+           "void main(){ivec2 p=ivec2(gl_FragCoord.xy);\n%.*s}\n", head, (int)size, body);
   struct pass q = {link_program(vs, strlen(vs), fs, strlen(fs)), 0, 0, 0};
   use(q.id);
   xUniform1i(xGetUniformLocation(q.id, "s0"), 0);
@@ -392,8 +392,17 @@ static struct pass make_pass(const char *body) {
   q.a = xGetUniformLocation(q.id, "a"), q.b = xGetUniformLocation(q.id, "b"), q.c = xGetUniformLocation(q.id, "c");
   return q;
 }
-static struct pass p_color, p_depth, p_load, p_format, p_copy, p_screen, p_show, p_yuyv;
+static struct pass passes[8];  // in the order of small.blood
+#define p_color passes[0]
+#define p_depth passes[1]
+#define p_load passes[2]
+#define p_format passes[3]
+#define p_copy passes[4]
+#define p_screen passes[5]
+#define p_show passes[6]
+#define p_yuyv passes[7]
 static GLuint plain_sampler, smooth_sampler;
+void gl_small(uint32_t k, const uint8_t *body, size_t n) { passes[k] = make_pass((const char *)body, n); }
 
 static void quiet(void) {
   xDisable(GL_BLEND);
@@ -488,44 +497,6 @@ uint32_t gl_open(uint32_t how, uint32_t times, const uint8_t *dir, size_t dir_le
   xSamplerParameteri(smooth_sampler, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
   xSamplerParameteri(smooth_sampler, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
   xSamplerParameteri(smooth_sampler, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-  // a.x is the scale. Colours are averaged and depths taken from the middle.
-  p_color = make_pass("vec4 t=vec4(0);for(int y=0;y<a.x;y++)for(int x=0;x<a.x;x++)t+=texelFetch(s0,p*a.x+ivec2(x,y),0);o=t/float(a.x*a.x);");
-  p_depth = make_pass("int z=min(int(texelFetch(s0,p*a.x+a.x/2,0).r*16777216.0),16777215);"
-                      "o=vec4(ivec4(z>>16,z>>8,z,0)&255)/255.0;");
-  p_load = make_pass("p/=a.x;ivec4 z=ivec4(texelFetch(s1,p,0)*255.0+0.5);"
-                     "o=texelFetch(s0,p,0);gl_FragDepth=float(z.r<<16|z.g<<8|z.b)/16777216.0;");
-  // The same 24 bits read as the other pixel format: a.x is 1 when going to 6 bits per channel.
-  p_format = make_pass("ivec4 v=ivec4(texelFetch(s0,p,0)*255.0+0.5);\n"
-                       "if(a.x==1){int k=v.r<<16|v.g<<8|v.b;v=ivec4(k>>18,k>>12,k>>6,k)&63;v=v<<2|v>>4;}\n"
-                       "else{v=v>>2;int k=v.r<<18|v.g<<12|v.b<<6|v.a;v=ivec4(k>>16&255,k>>8&255,k&255,255);}o=vec4(v)/255.0;");
-  // A copy to a texture, as the texture would be decoded: a is where from and the scale, b the kind of copy,
-  // what the pixels are (0 colour, 1 with 6 bits a channel, 3 depth), whether to halve and to take the brightness.
-  p_copy = make_pass("ivec4 v=ivec4(0);p=a.xy+p*(b.z+1);\n"
-                     "for(int k=0;k<(b.z==1?4:1);k++){ivec2 q=min(p+ivec2(k&1,k>>1),a.zw);\n"
-                     "if(b.y==3){int z=min(int(texelFetch(s1,q,0).r*16777216.0),16777215);v+=ivec4(z>>16,z>>8&255,z&255,255);}\n"
-                     "else{ivec4 t=ivec4(texelFetch(s0,q,0)*255.0+0.5);v+=b.y==1&&b.z==1?t>>2:t;}}\n"
-                     "if(b.z==1)v=b.y==1?v+(v>>6)&255:v>>2;if(b.y!=1)v.a=255;\n"
-                     "if(b.w==1)v.r=(4096+66*v.r+129*v.g+25*v.b)>>8&255;int i=v.r,l=v.r;\n"
-                     "if(b.x==0)i=l=(v.r>>4)*17;else if(b.x==2){i=(v.r>>4)*17;l=(v.a>>4)*17;}else if(b.x==3)l=v.a;\n"
-                     "else if(b.x==7)i=l=v.a;else if(b.x==9)i=l=v.g;else if(b.x==10)i=l=v.b;else if(b.x==11)l=v.g;else if(b.x==12){i=v.g;l=v.b;}\n"
-                     "ivec4 w=ivec4(i,i,i,l);if(b.x==6)w=v;\n"
-                     "if(b.x==4){v=v>>ivec4(3,2,3,0);w=ivec4(v.r<<3|v.r>>2,v.g<<2|v.g>>4,v.b<<3|v.b>>2,255);}\n"
-                     "if(b.x==5){int A=v.a>>5;if(A==7){v=v>>3;w=v<<3|v>>2;w.a=255;}else{w=(v>>4)*17;w.a=A<<5|A<<2|A>>1;}}\n"
-                     "o=vec4(w)/255.0;");
-  // A copy to the screen: a is where from, the scale and the lowest line, b the weights of the lines above,
-  // here and below and the highest line, c the lines per line and the exponent.
-  p_screen = make_pass("int y=min(a.y+int(floor(float(p.y)*c.x+0.5)),b.w);int x=a.x+p.x;\n"
-                       "vec3 h=floor(texelFetch(s0,ivec2(x,y),0).rgb*255.0+0.5);vec3 u=h*float(b.x+b.y+b.z);\n"
-                       "if(a.z==1)u=h*float(b.y)+floor(texelFetch(s0,ivec2(x,max(y-1,a.w)),0).rgb*255.0+0.5)*float(b.x)"
-                       "+floor(texelFetch(s0,ivec2(x,min(y+1,int(c.z))),0).rgb*255.0+0.5)*float(b.z);\n"
-                       "u=min(floor(u/64.0),255.0);if(c.y!=1.0)u=floor(pow(u/255.0,vec3(c.y))*255.0+0.001);o=vec4(u/255.0,1.0);");
-  // Pictures on the window: c is the rectangle's left and top edge and size, upside down when a.x is 1.
-  p_show = make_pass("vec2 q=(gl_FragCoord.xy-c.xy)/c.zw;if(a.x==1)q.y=1.0-q.y;o=vec4(texture(s0,q).rgb,1.0);");
-  p_yuyv = make_pass("vec2 q=(gl_FragCoord.xy-c.xy)/c.zw;if(a.x==1)q.y=1.0-q.y;ivec2 z=textureSize(s0,0)*ivec2(2,1);\n"
-                     "q=q*vec2(z)-0.5;ivec2 f=ivec2(floor(q));q-=vec2(f);vec3 d=vec3(0);\n"
-                     "for(int k=0;k<4;k++){ivec2 e=ivec2(k&1,k>>1),t=clamp(f+e,ivec2(0),z-1);vec4 v=texelFetch(s0,ivec2(t.x>>1,t.y),0)*255.0;\n"
-                     "float y=1.164*((t.x&1)==0?v.r-16.0:v.b-16.0),u=v.g-128.0,w=v.a-128.0;vec2 m=mix(1.0-q,q,vec2(e));\n"
-                     "d+=m.x*m.y*clamp(vec3(y+1.596*w,y-0.391*u-0.813*w,y+2.018*u)/255.0,0.0,1.0);}o=vec4(d,1.0);");
   xGenFramebuffers(1, &copy_fbo);
   xEnable(GL_SCISSOR_TEST);
   if (caps & CAP_CLAMP) xEnable(DEPTH_CLAMP);
@@ -942,9 +913,10 @@ static void picture(const char *name, const uint32_t *p, int x, int y, int w, in
 // Prints how a rectangle of the GPU's framebuffer differs from the arrays at `color` and `depth`: how many
 // pixels are more than 0, 2, 8 and 32 off in some channel (of 255), or 0, 4, 256 and 65536 in depth. `about`
 // is the end of the last program's key, to tell what kind of drawing went wrong.
-void gl_compare(uint64_t color, uint64_t depth, uint32_t six, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t note, uint64_t about) {
-  static uint32_t mine[2][EFB_W * EFB_H], n;
-  gl_fetch((uint64_t)mine[0], (uint64_t)mine[1], six, x, y, w, h);
+// `have` is where the GPU's framebuffer was fetched to: two arrays like these.
+void gl_differ(uint64_t color, uint64_t depth, uint32_t six, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t note, uint64_t about, uint64_t have) {
+  static uint32_t n;
+  const uint32_t (*mine)[EFB_W * EFB_H] = (const uint32_t (*)[EFB_W * EFB_H])have;
   const uint32_t *c = (const uint32_t *)color, *z = (const uint32_t *)depth;
   uint32_t off[4] = {0}, deep[4] = {0}, worst = 0, deepest = 0;
   for (int j = y; j < y + h; j++)
@@ -975,4 +947,9 @@ void gl_compare(uint64_t color, uint64_t depth, uint32_t six, int32_t x, int32_t
     }
   }
   n++;
+}
+void gl_compare(uint64_t color, uint64_t depth, uint32_t six, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t note, uint64_t about) {
+  static uint32_t mine[2][EFB_W * EFB_H];
+  gl_fetch((uint64_t)mine[0], (uint64_t)mine[1], six, x, y, w, h);
+  gl_differ(color, depth, six, x, y, w, h, note, about, (uint64_t)mine);
 }

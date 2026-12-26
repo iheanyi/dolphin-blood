@@ -4,7 +4,7 @@ The DSP is interpreted (--dsp lle) except where noted.
 
 guest/ref holds Dolphin's own output, except for sound.txt and state.txt: those are hashes of our output, the
 first of runs whose samples were compared with Dolphin's, the second only to notice a change."""
-import gzip, hashlib, os, random, re, subprocess, sys, tempfile
+import gzip, hashlib, os, random, re, struct, subprocess, sys, tempfile, zlib
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, here)
 import mkwia
@@ -17,8 +17,8 @@ def report(name, ok, text):
     failed |= not ok
     print(f"{'ok  ' if ok else 'FAIL'} {name}: {text}", flush=True)
 
-def run(*args, dsp='lle'):
-    p = subprocess.run([gekko, '--dsp', dsp, *map(str, args)], capture_output=True)
+def run(*args, dsp='lle', **env):
+    p = subprocess.run([gekko, '--dsp', dsp, *map(str, args)], capture_output=True, env={**os.environ, **env})
     return p.stdout.decode('latin-1') + p.stderr.decode('latin-1')
 
 def dol(name): return os.path.join(here, name)
@@ -115,6 +115,36 @@ again = blank('bootE.iso', 'GZZE01', '--import-save', save)
 back = bytearray(open(os.path.join(tmp, 'out0.gci'), 'rb').read()); back[0x36:0x38] = gci[0x36:0x38]
 report('save in and out of a card', back == gci and 'could not add' not in first and 'could not add' in again, f'{len(back)} bytes')
 
+# What the apps know of a game before it runs: its code, disc number and title, whatever the image's format.
+def gcz(b, size=0x4000):
+    parts, table, at = [], [], 0
+    for k in range(0, len(b), size):
+        z, plain = zlib.compress(b[k:k + size]), b[k:k + size]
+        table.append(at | (len(z) >= size) << 63)
+        parts.append(plain if len(z) >= size else z)
+        at += len(parts[-1])
+    return struct.pack('<IIQQII', 0xB10BC001, 0, at, len(b), size, len(table)) + struct.pack(f'<{len(table)}Q', *table) + bytes(4 * len(table)) + b''.join(parts)
+def ciso(b, size=0x200000):
+    used = [any(b[k:k + size]) for k in range(0, len(b), size)]
+    return b'CISO' + struct.pack('<I', size) + bytes(used).ljust(0x7FF8, b'\0') + b''.join(b[k * size:(k + 1) * size].ljust(size, b'\0') for k, u in enumerate(used) if u)
+second = open(dol('swap1.iso'), 'rb').read()
+got = []
+for kind, data in ('iso', second), ('gcz', gcz(second)), ('ciso', ciso(second)), ('wia', mkwia.build(second)), ('bad.gcz', gcz(second)[:0x9000]), ('dol', open(dol('bench.dol'), 'rb').read()):
+    f = os.path.join(tmp, 'about.' + kind); open(f, 'wb').write(data)
+    got.append(run('--about', f).strip())
+report('which game an image holds', got == ['DBLE00 1 disc drive tes'] * 4 + ['', ''], str(got))
+# The Mac app moves saves without a game or a window: in, once only, and out as they were.
+desktop, cards_dir, out = os.path.join(here, '..', 'out', 'desktop'), os.path.join(tmp, 'saves'), os.path.join(tmp, 'gci')
+japan = os.path.join(tmp, 'j.gci'); open(japan, 'wb').write(b'GPXJ' + gci[4:])
+move = subprocess.run([desktop, '--saves', cards_dir, *(x for f in (save, save, japan, dol('bench.dol')) for x in ('--import-save', f)), '--export-saves', out], capture_output=True, text=True).stderr
+def same(a, b): return a[:0x36] + a[0x38:] == b[:0x36] + b[0x38:]
+files = sorted(os.listdir(out))
+report('saves in and out of the Mac app', move.count('added') == 2 and 'already' in move and 'not a .gci' in move and files == ['GPXJ01-a save-2.gci', 'GZZE01-a save-1.gci']
+       and same(open(os.path.join(out, files[1]), 'rb').read(), gci) and same(open(os.path.join(out, files[0]), 'rb').read(), open(japan, 'rb').read())
+       and sorted(f for f in os.listdir(cards_dir) if 'card' in f) == ['card-a.jp.59.raw', 'card-a.raw'], str(files))
+t = subprocess.run(['blood', 'test', 'core/src/app_tests.blood'], cwd=os.path.join(here, '..'), capture_output=True, text=True, env={**os.environ, 'PATH': os.path.expanduser('~/.blood/bin') + ':' + os.environ['PATH']})
+report('lists of cheats and games', t.returncode == 0, (t.stdout + t.stderr).strip().splitlines()[-1][:120])
+
 # Address translation and exceptions, without and with Dolphin's MMU option. Dolphin's interpreter and its
 # translator disagree here and there; every result has to be what one of them gives. Its translator stops
 # early, when an interrupt it should take doesn't come. Where both raise an exception some instructions late
@@ -150,6 +180,14 @@ def near(a, b): return abs(a - b) <= 1 or all(abs((a >> s & 255) - (b >> s & 255
 # In fast mode depths round differently: two pixels show 0x400000, dithered to 6 bits, instead of 0x3fffff.
 bad = [k for k in sw if not near(gl.get(k, 0), fast.get(k, 99)) and k not in ('d00d7', 'd00d8')]
 report('framebuffer access, fast OpenGL', not bad, f'{len(bad)} differ by more than one step {bad[:6]}')
+if sys.platform == 'darwin':
+    # Metal's own checks stop the program at the first complaint. Fast mode has to be exact here as well.
+    # The two counts lie between those of Dolphin's renderers, which leaves 222 of the 224 that ours has.
+    for r in 'metal', 'metal-fast':
+        got = bench(run('--fields', 900, '--renderer', r, dol('gltest.dol'), MTL_DEBUG_LAYER='1'))
+        bad = [k for k in sw if ours[k] != got.get(k) and k not in ('d001c', 'd0092')]
+        near_dolphin = sum(got.get(k) in (sw[k], metal[k]) for k in sw)
+        report('framebuffer access, ' + r, len(sw) == 236 and not bad and near_dolphin == 222, f"{len(bad)} differ from the software renderer {bad[:6]}, {near_dolphin} are one of Dolphin's answers")
 
 # Every scene of the graphics test drawn by both renderers and compared at each copy, five to a scene. A scene
 # is close if under 1% of the pixels are more than 8 of 255 off, and 256 steps in depth. Bit 0 of the note
@@ -162,10 +200,13 @@ def scenes(text):
         o = out.setdefault((n - 1) // 5, [0, 0, 0])
         o[0], o[1], o[2] = max(o[0], color / (w * h)), max(o[1], depth / (w * h)), o[2] | note
     return out
-s = scenes(run('--renderer', 'both', dol('gxtest.dol')))
-far = [k for k, o in sorted(s.items()) if max(o[:2]) >= .01]
-bad = [k for k in far if s[k][2] == 0]
-report('graphics, OpenGL', len(s) >= 2500 and len(bad) <= 27 and len(far) <= 220, f'{len(s) - len(far)} of {len(s)} scenes close; {len(bad)} others can\'t be excused (27 known) {bad[:6]}')
+def graphics(name, how, known, most):
+    s = scenes(run('--renderer', how, dol('gxtest.dol')))
+    far = [k for k, o in sorted(s.items()) if max(o[:2]) >= .01]
+    bad = [k for k in far if s[k][2] == 0]
+    report('graphics, ' + name, len(s) >= 2500 and len(bad) <= known and len(far) <= most, f'{len(s) - len(far)} of {len(s)} scenes close; {len(bad)} others can\'t be excused ({known} known) {bad[:6]}')
+graphics('OpenGL', 'both', 27, 220)
+if sys.platform == 'darwin': graphics('Metal', 'metal-both', 14, 189)
 
 for n in 'mp3player', 'oggplayer', 'modplay':
     wav = os.path.join(tmp, n + '.wav')
