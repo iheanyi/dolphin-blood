@@ -87,6 +87,7 @@ for f in 'boottest.dol', 'bootE.iso', 'bootJ.iso', 'bootP.iso':
     compare('start of ' + f, ref(f[:-4] + '.txt.gz'), run('--fields', 400, dol(f)))
 compare('start in French', ref('boot_french.txt.gz'), run('--fields', 400, '--language', 2, dol('bootP.iso')))
 compare('start with a component cable', ref('boot_component.txt.gz'), run('--fields', 400, '--component', dol('bootE.iso')))
+compare('Action Replay and Gecko codes', ref('cheats.txt.gz'), run('--fields', 200, '--cheats', dol('cheattest.ini'), dol('cheattest.iso')))
 compare('graphics FIFO', ref('fifo.txt.gz'), run('--fields', 600, dol('fifotest.dol')), slack=8)
 
 # Blank cards: text encoding by region, and a size that the game takes. Then a save in, out and refused twice.

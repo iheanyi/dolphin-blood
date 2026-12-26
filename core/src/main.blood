@@ -168,6 +168,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let component = false
     let imports: Vec<str> = []
     let exports = ""
+    let cheats = ""
     let fields: u32 = 0
     let shot = ""
     let splash = ""
@@ -268,6 +269,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             k += 2
             continue
         }
+        if args[k] == "--cheats" && k + 1 < args.len() {
+            cheats = args[k + 1].clone()
+            k += 2
+            continue
+        }
         if args[k] == "--component" {
             component = true
             k += 1
@@ -319,7 +325,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         return 0
     }
     if path == "" {
-        std.sys.Stdio.eprintln("usage: gekko [--interp] [--pal] [--component] [--language 0-5] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--sram FILE] [--import-save FILE.gci]... [--export-saves PREFIX] [--disc2 FILE] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--hash] [--dsp hle|lle] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
+        std.sys.Stdio.eprintln("usage: gekko [--interp] [--pal] [--component] [--language 0-5] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--sram FILE] [--import-save FILE.gci]... [--export-saves PREFIX] [--disc2 FILE] [--cheats FILE.ini] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--hash] [--dsp hle|lle] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
         return 2
     }
     provide { std.Unsafe } {
@@ -395,7 +401,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                     run_jit(mut j, save_at)
                     std.sys.Fs.write(save, save_state(c)) catch { _ => std.sys.Stdio.eprintln("could not write $save") }
                 }
-                if wav == "" && every == 0 && presses.len() == 0 {
+                if wav == "" && every == 0 && presses.len() == 0 && cheats == "" {
                     run_jit(mut j, fields)
                 } else {
                     let sound: Vec<u8> = []
@@ -403,11 +409,13 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                     let music: Vec<u8> = []
                     let played: u32 = 0
                     let f = get(c, H_FRAMES)
+                    let codes = cheats_read(if cheats == "" { "" } else { std.text.from_utf8_lossy(std.sys.Fs.read(cheats) catch { _ => std.bytes.of_str("") }) })
                     while !stopped(c) && (fields == 0 || f < fields) {
                         let now = held.0
                         for q in presses { if f >= q.0 && f < q.0 + q.1 { now = q.2 } }
                         set_pad(c, 0, now, held.1, 0)
                         f += 1
+                        cheats_run(c, mut codes)
                         run_jit(mut j, f)
                         heard = take_sound(c, A_FRAMES, A_RING, heard, mut sound)
                         played = take_sound(c, D_FRAMES, D_RING, played, mut music)
