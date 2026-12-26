@@ -37,6 +37,18 @@ It is not a complete port of Dolphin: Dolphin is about 500,000 lines and this is
 - **Wii**: nothing at all; GameCube comes first
 - Per-game fixes, GCI folders, netplay, debugger, encrypted Action Replay codes, x86-64
 
+## Speed
+
+CPU time against Dolphin's C++ on an M1 Max: Metroid Prime, as fast as each can go, both drawing with Metal
+(`metal-fast` at 1x here, one core for Dolphin). The Mac was busy, so take these as approximate.
+
+| Part of the game | Dolphin | This port |
+|---|---|---|
+| Logos and title, first 20 s (median of 5) | 3.3 s | 2.5 s |
+| Space cutscene, 50 s of 3D (median of 3) | 24.5 s | 42.8 s |
+
+Idle loops are skipped when one lap provably changes nothing. In 3D most of the time goes to vertices.
+
 ## Build
 
 Needs [Blood](https://github.com/anomalyco/blood) 0.0.23. The Mac app needs SDL3 (`brew install sdl3`). The

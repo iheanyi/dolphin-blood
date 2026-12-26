@@ -134,6 +134,7 @@ pub fn load_state(c: Cpu, b: [u8]) -> bool needs { std.Unsafe, Pool } {
     gx_dirty(c)
     for k in 0..16u64 { put64(c, R_SEEN + k * 8, 0) }
     cache_stale(c)
+    sp_stale(c)
     mmu_refresh(c)
     put(c, O_FLUSH, 1)
     k is .Some(_)
@@ -144,6 +145,10 @@ pub fn load_state(c: Cpu, b: [u8]) -> bool needs { std.Unsafe, Pool } {
 pub fn state_hash(c: Cpu) -> u64 needs { std.Unsafe } {
     let h: u64 = 0xCBF2_9CE4_8422_2325
     for k in 0..RAM_SIZE.to_u64() / 8 { h = (h ^ ld64(c.mem + k * 8)) * 0x100_0000_01B3 ^ h >> 29 }
-    for k in 0..O_SPR / 8 { if k * 8 < O_TABLE { h = (h ^ ld64(c.st + k * 8)) * 0x100_0000_01B3 ^ h >> 29 } }
+    // The word after PC holds what was interpreted last, which says how we got here and not where we are.
+    for k in 0..O_SPR / 8 {
+        let v = ld64(c.st + k * 8)
+        if k * 8 < O_TABLE { h = (h ^ (if k * 8 == O_PC { v & 0xFFFF_FFFF } else { v })) * 0x100_0000_01B3 ^ h >> 29 }
+    }
     h
 }
