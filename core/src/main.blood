@@ -142,7 +142,7 @@ fn picture(c: Cpu) -> Vec<u8> needs { std.Unsafe } {
 
 /// Reads a number in base 16, ignoring anything that is not a digit.
 @overflow(wrap)
-fn base16(s: str) -> u32 {
+pub fn base16(s: str) -> u32 {
     let v: u32 = 0
     for b in std.bytes.of_str(s) {
         let d = b.to_u32()
