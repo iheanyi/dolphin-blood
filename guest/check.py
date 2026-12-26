@@ -15,8 +15,8 @@ def report(name, ok, text):
     failed |= not ok
     print(f"{'ok  ' if ok else 'FAIL'} {name}: {text}", flush=True)
 
-def run(*args, dsp='lle'):
-    p = subprocess.run([gekko, '--dsp', dsp, *map(str, args)], capture_output=True)
+def run(*args, dsp='lle', **env):
+    p = subprocess.run([gekko, '--dsp', dsp, *map(str, args)], capture_output=True, env={**os.environ, **env})
     return p.stdout.decode('latin-1') + p.stderr.decode('latin-1')
 
 def dol(name): return os.path.join(here, name)
@@ -87,6 +87,12 @@ def near(a, b): return abs(a - b) <= 1 or all(abs((a >> s & 255) - (b >> s & 255
 # In fast mode depths round differently, which two pixels here carry into 6-bit colours.
 bad = [k for k in sw if not near(gl.get(k, 0), fast.get(k, 99)) and k not in ('d00d7', 'd00d8')]
 report('framebuffer access, fast OpenGL', not bad, f'{len(bad)} differ by more than one step {bad[:6]}')
+if sys.platform == 'darwin':
+    # Metal's own checks stop the program at the first complaint. Fast mode has to be exact here as well.
+    for r in 'metal', 'metal-fast':
+        got = bench(run('--fields', 900, '--renderer', r, dol('gltest.dol'), MTL_DEBUG_LAYER='1'))
+        bad = [k for k in sw if ours[k] != got.get(k) and k not in ('d001c', 'd0092')]
+        report('framebuffer access, ' + r, len(sw) == 236 and not bad, f'{len(bad)} differ from the software renderer {bad[:6]}')
 
 # Every scene of the graphics test drawn by both renderers and compared at each copy, five to a scene. A scene
 # is close if under 1% of the pixels are more than 8 of 255 off, and 256 steps in depth. Bit 0 of the note
@@ -99,10 +105,13 @@ def scenes(text):
         o = out.setdefault((n - 1) // 5, [0, 0, 0])
         o[0], o[1], o[2] = max(o[0], color / (w * h)), max(o[1], depth / (w * h)), o[2] | note
     return out
-s = scenes(run('--renderer', 'both', dol('gxtest.dol')))
-far = [k for k, o in sorted(s.items()) if max(o[:2]) >= .01]
-bad = [k for k in far if s[k][2] == 0]
-report('graphics, OpenGL', len(s) >= 2500 and len(bad) <= 27 and len(far) <= 220, f'{len(s) - len(far)} of {len(s)} scenes close; {len(bad)} others can\'t be excused (27 known) {bad[:6]}')
+def graphics(name, how, known, most):
+    s = scenes(run('--renderer', how, dol('gxtest.dol')))
+    far = [k for k, o in sorted(s.items()) if max(o[:2]) >= .01]
+    bad = [k for k in far if s[k][2] == 0]
+    report('graphics, ' + name, len(s) >= 2500 and len(bad) <= known and len(far) <= most, f'{len(s) - len(far)} of {len(s)} scenes close; {len(bad)} others can\'t be excused ({known} known) {bad[:6]}')
+graphics('OpenGL', 'both', 27, 220)
+if sys.platform == 'darwin': graphics('Metal', 'metal-both', 14, 189)
 
 for n in 'mp3player', 'oggplayer', 'modplay':
     wav = os.path.join(tmp, n + '.wav')

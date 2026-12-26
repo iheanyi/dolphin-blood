@@ -236,6 +236,8 @@ fn mtl_past(m: u64, n: u64) -> bool needs { std.Unsafe, Pool } {
         let status = Pool.mtl_status(b)
         if status < 4 { return false }
         if status == 5 { mtl_wrong("the GPU gave up", Pool.mtl_error(b)) }
+        // Nothing left to wait for, except that Metal may not have let go of everything just yet.
+        Pool.mtl_wait_done(b)
         Pool.mtl_release(b.raw)
         st64(m + MT_DONE, k)
     }
