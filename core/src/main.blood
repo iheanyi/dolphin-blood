@@ -264,7 +264,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             // Drawing threads: as many as suit this computer unless told; 0 draws on the machine's own.
             if renderer != "software" {
                 // "both" draws with each and compares; "gl-fast" leaves filtering textures to the hardware.
-                let mode = (if renderer == "both" || renderer == "both-fast" { 1u32 } else { 0 }) | (if renderer == "gl-fast" || renderer == "both-fast" { 2 } else { 0 })
+                let mode = (if renderer == "both" || renderer == "both-fast" { 1u32 } else { 0 }) | (if renderer == "gl-fast" { 6 } else if renderer == "both-fast" { 2 } else { 0 })
                 if !gl_start(c, 0, scale, mode, std.bytes.of_str("")) {
                     std.sys.Stdio.eprintln("no usable OpenGL")
                     return 1

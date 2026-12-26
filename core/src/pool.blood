@@ -24,6 +24,15 @@ pub extern service Pool {
     fn gl_counted(group: u32) -> u64 = "gl_counted";
     fn gl_box_start() = "gl_box_start";
     fn gl_box(to: u64) = "gl_box";
+    fn gl_copy_texture(n: u32, x: i32, y: i32, w: i32, h: i32, how: u32) = "gl_copy_texture";
+    fn gl_copy_screen(n: u32, x: i32, y: i32, w: i32, h: i32, lines: i32, weights: u32, first: i32, last: i32, ratio: f32, power: f32) = "gl_copy_screen";
+    fn gl_grab(n: u32, to: u64) = "gl_grab";
+    fn gl_window(window: u64) = "gl_window";
+    fn gl_show_start(w: i32, h: i32) -> i32 = "gl_show_start";
+    fn gl_show(n: u32, top: i32, bottom: i32, of: i32) = "gl_show";
+    fn gl_show_memory(at: u64, w: u32, h: u32, stride: u32) = "gl_show_memory";
+    fn gl_show_end() = "gl_show_end";
+    fn gl_shot(file: [u8], w: i32, h: i32) -> i32 = "gl_shot";
     fn gl_compare(color: u64, depth: u64, six: u32, x: i32, y: i32, w: i32, h: i32, note: u32, about: u64) = "gl_compare";
 }
 pub extern service PoolSym { @c_symbol("gekko_work") fn work() -> std.ffi.CFn<fn(u64, u64, u32, u32)>; }

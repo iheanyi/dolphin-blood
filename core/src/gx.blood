@@ -360,6 +360,7 @@ fn load_bp(c: Cpu, r: u32, raw: u32) needs { std.Unsafe, Pool } {
             cache_stale(c)
         }
         0x65 => {
+            if gl_on(c) { gl_write(c, bp(c, 0x64) << 5, (v >> 10 & 0x7FF) * 32) }
             blit(c.st + G_TMEM + ((v & 0x3FF) << 9).to_u64(), phys(c, bp(c, 0x64) << 5), (v >> 10 & 0x7FF) * 32)
             cache_stale(c)
         }
@@ -393,11 +394,12 @@ pub fn blit(dst: u64, src: u64, n: u32) needs { std.Unsafe } {
 
 /// GX_PreloadEntireTexture: copies tiles into texture memory, AR and GB halves of RGBA8 apart.
 @overflow(wrap)
-fn preload(c: Cpu, v: u32) needs { std.Unsafe } {
+fn preload(c: Cpu, v: u32) needs { std.Unsafe, Pool } {
     let src = bp(c, 0x60) << 5
     let even = bp(c, 0x61) * 32
     let odd = bp(c, 0x62) * 32
     let n = v & 0x7FFF
+    if gl_on(c) { gl_write(c, src, n * 64) }
     if (v >> 15 & 3) != 3 {
         if even < 0x10_0000 { blit(c.st + G_TMEM + even.to_u64(), phys(c, src), std.num.min(n * 32, 0x10_0000 - even)) }
         return

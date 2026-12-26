@@ -5,7 +5,7 @@
 namespace gekko
 
 pub const GL_AT: u64 = O_HW + 0x1D000 // host address of the block below, or 0 to draw with `raster.blood`
-const GL_SIZE: u64 = 0x20_0000
+const GL_SIZE: u64 = 0x50_0000
 
 const GL_OWNER: u64 = 0 // who has the framebuffer: 0 the arrays in the state block, 1 the GPU, 2 both
 const GL_CAPS: u64 = 4 // as in gl.c
@@ -21,6 +21,8 @@ const GL_BOXED: u64 = 40 // something was drawn since the box was last read back
 const GL_PROGS: u64 = 44 // programs made
 const GL_ODD: u64 = 48 // seen since the last copy, when checking: 1 a program that uses what the pixel before left behind, which a GPU cannot know, 2 mipmaps after those of one pixel, which OpenGL has no room for
 const GL_FOUND: u64 = 0x40 // i32 x 4: bounding box read back
+const GL_KEEP: u64 = 52 // keep copies of the framebuffer on the GPU, see glcopy.blood
+const GL_STAMP: u64 = 56 // copies made
 const GL_REC: u64 = 0x400 // the batch being filled
 const GL_NEXT: u64 = 0xC00 // the same for the current registers
 const GL_KEY: u64 = 0x1400 // u32 x GLK_WORDS: what the program depends on
@@ -28,6 +30,7 @@ const GL_TABLE: u64 = 0x2_0000 // hash of a key u64, program u32
 const GL_SLOTS: u64 = 4096
 const GL_VERTS: u64 = 0x4_0000
 const GL_ROOM: u32 = 0x18_0000
+const GL_GRAB: u64 = 0x20_0000 // a copy read back, up to 640 x 1024
 
 const GLC_ES: u32 = 1
 const GLC_FETCH: u32 = 2
@@ -107,7 +110,8 @@ const GLB_RAW: u32 = 1 << 19 // the source factor is OpenGL's
 
 /// Starts the hardware renderer at `scale` times the console's resolution. `how` is 0 to make a hidden
 /// context and 1 to use the calling thread's; `mode` adds 1 to compare with `raster.blood` and 2 to trade
-/// the last bit of accuracy in textures and depths for speed. Compiled programs are kept in `dir`, if it isn't empty.
+/// the last bit of accuracy in textures and depths for speed, and 4 to keep copies of the
+/// framebuffer from the console's memory until something there needs them. Compiled programs are kept in `dir`, if it isn't empty.
 pub fn gl_start(c: Cpu, how: u32, scale: u32, mode: u32, dir: [u8]) -> bool needs { std.Unsafe, Host, Pool } {
     let caps = Pool.gl_open(how, scale, dir)
     if caps == 0 { return false }
@@ -117,6 +121,7 @@ pub fn gl_start(c: Cpu, how: u32, scale: u32, mode: u32, dir: [u8]) -> bool need
     st32(g + GL_SCALE, Pool.gl_scale())
     st32(g + GL_CHECK, mode & 1)
     st32(g + GL_FAST, mode >> 1 & 1)
+    st32(g + GL_KEEP, mode >> 2 & 1)
     put64(c, GL_AT, g)
     gx_dirty(c)
     true
@@ -252,10 +257,12 @@ fn gl_key(c: Cpu, k: u64) needs { std.Unsafe } {
         let odd_w = (w & (w + 1)) != 0
         let odd_h = (h & (h + 1)) != 0
         let mip = m >> 5 & 3
+        // A copy still on the GPU may be larger than it was, so only sampling by proportion will do.
+        let kept = ld32(u + T_IMAGE) >= C_WAYS.to_u32()
         let v = m & 15 | (m >> 4 & 1) << 4 | (m >> 7 & 1) << 5 | mip << 6 | (m >> 8 & 1) << 8 | ld32(u + T_FLAT) << 10 | 0x1000
         // Hardware can only do sizes and wraps that it agrees with the console about.
         let odd = odd_w && ((m & 3) == 1 || (m & 3) == 2) || odd_h && ((m >> 2 & 3) == 1 || (m >> 2 & 3) == 2) || (odd_w || odd_h) && mip != 0
-        if ld32(g + GL_FAST) != 0 && !odd { v |= 0x200 }
+        if ld32(g + GL_FAST) != 0 && !odd || kept { v |= 0x200 }
         gl_put(k, GLK_UNIT + i.to_u64(), v)
     }
 }
@@ -452,6 +459,11 @@ fn gl_numbers(c: Cpu, k: u64, u: u64) needs { std.Unsafe } {
         let o = GLU_TEX * 4 + (i * 4).to_u64()
         gl_put(u, o, ld32(t + T_W))
         gl_put(u, o + 1, ld32(t + T_H))
+        if ld32(t + T_IMAGE) >= C_WAYS.to_u32() {
+            let e = gl_kept(c, ld32(t + T_IMAGE) - C_WAYS.to_u32())
+            gl_put(u, o, ld32(e + CP_W) - 1)
+            gl_put(u, o + 1, ld32(e + CP_H) - 1)
+        }
         if (v >> 10 & 3) == 0 {
             let lim = ld32(t + T_LODS)
             gl_put(u, o + 2, (sbits(ld32(t + T_MODE), 9, 8) >> 1).to_u32())
@@ -618,6 +630,7 @@ pub fn gl_finish(c: Cpu) needs { std.Unsafe, Pool } {
 /// As `gl_finish`, after which the state block may be replaced: the GPU takes the framebuffer from it again.
 pub fn gl_leave(c: Cpu) needs { std.Unsafe, Pool } {
     gl_finish(c)
+    gl_write_all(c)
     st32(get64(c, GL_AT) + GL_OWNER, 0)
 }
 
@@ -671,13 +684,15 @@ pub fn gl_ask(c: Cpu, counts: bool) needs { std.Unsafe, Pool } {
     if ld32(g + GL_CHECK) == 0 { gl_tally(c) }
 }
 
-/// Before a copy out of lines `top` to `bottom`: brings those the copy reads, and a line around them, to the
-/// arrays. When checking, compares them instead.
+/// Before copy `v` out of the framebuffer. Keeps the copy on the GPU and returns true if it can; otherwise
+/// brings the lines the copy reads, and one around them, to the arrays. When checking, compares them instead.
 @overflow(wrap)
-fn gl_copy(c: Cpu, left: i32, top: i32, right: i32, bottom: i32, depth: bool, screen: bool) needs { std.Unsafe, Pool } {
+fn gl_copy(c: Cpu, v: u32, left: i32, top: i32, right: i32, bottom: i32, stride: u32) -> bool needs { std.Unsafe, Pool } {
     let g = get64(c, GL_AT)
+    let fmt = bp(c, 0x43) & 7
+    let six = if fmt == 1 { 1u32 } else { 0 }
+    let screen = (v >> 14 & 1) != 0
     gl_flush(c)
-    let six = if (bp(c, 0x43) & 7) == 1 { 1u32 } else { 0 }
     let old = ld32(g + GL_BOXING)
     if screen && old != 0 {
         st32(g + GL_BOXING, old - 1)
@@ -688,13 +703,21 @@ fn gl_copy(c: Cpu, left: i32, top: i32, right: i32, bottom: i32, depth: bool, sc
         Pool.gl_compare(c.st + G_EFBC, c.st + G_EFBZ, six, left, top, right - left, bottom - top, ld32(g + GL_ODD), g + GL_KEY + GLK_ALPHA * 4)
         st32(g + GL_ODD, 0)
         st32(g + GL_OWNER, 0)
-        return
+        return false
     }
-    if ld32(g + GL_OWNER) != 1 { return }
+    if stride == 0 { return false }
+    if ld32(g + GL_KEEP) != 0 {
+        gl_ready(c, six)
+        if if screen { gl_keep_screen(c, v, left, top, right, bottom, stride) } else { gl_keep_texture(c, v, left, top, stride) } { return true }
+    }
+    gl_forget(c, bp(c, 0x4B) << 5 & 0x01FF_FFFF, stride * (bottom - top).to_u32() * 2)
+    if ld32(g + GL_OWNER) != 1 { return false }
     gl_ready(c, six)
     let y0 = std.num.max(top - 1, 0)
     let y1 = std.num.min(bottom + 1, EFB_H)
+    let depth = !screen && fmt == 3
     Pool.gl_fetch(if depth { 0 } else { c.st + G_EFBC }, if depth { c.st + G_EFBZ } else { 0 }, six, left, y0, right - left, y1 - y0)
+    false
 }
 
 /// Clears on the GPU if it has the framebuffer; otherwise the caller does.

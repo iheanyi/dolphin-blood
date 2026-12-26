@@ -151,6 +151,13 @@ fn find_image(c: Cpu, u: u64, levels: u32) -> u64 needs { std.Unsafe, Pool } {
         if spot == 0 || ld64(e + 48) < ld64(spot + 48) { spot = e }
     }
     let n = image_bytes(f, w, h, levels).to_u64()
+    if src >= c.mem && gl_on(c) {
+        let k = gl_find(c, (src - c.mem).to_u32(), n.to_u32(), f, w + 1, h + 1)
+        if k != NONE {
+            st32(u + T_IMAGE, k)
+            return NONE.to_u64()
+        }
+    }
     let sum = hash_bytes(src, if odd != 0 { n / 2 } else { n }, n)
     if odd != 0 { sum = hash_bytes(odd, n / 2, sum) }
     if paletted { sum = hash_bytes(lut, if f == 8 { 32 } else if f == 9 { 512 } else { 0x8000 }, sum) }

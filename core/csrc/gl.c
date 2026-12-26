@@ -19,6 +19,7 @@
 
 #define EFB_W 640
 #define EFB_H 528
+#define SMALL_H 1024  // a copy to the screen can be stretched past the framebuffer's height
 #ifndef GL_SAMPLES_PASSED
 #define GL_SAMPLES_PASSED 0x8914
 #endif
@@ -166,7 +167,7 @@ void gl_window(uint64_t window) {
 static int scale = 1, W = EFB_W, H = EFB_H;
 static GLuint color_tex[2], depth_tex, mask_tex, efb_fbo[2], mask_fbo;  // the framebuffer has a spare colour half for conversions
 static int cur;
-static GLuint small_fbo, small_tex, load_tex[2];  // one pixel per console pixel, for reading back and loading
+static GLuint copy_fbo, ram_tex, small_fbo, small_tex, load_tex[2];  // one pixel per console pixel, for reading back and loading
 static GLuint vbo, ubo, empty_vao, vaos[3][9][2];
 static size_t vbo_at, ubo_at;
 static GLint ubo_align;
@@ -337,7 +338,7 @@ static struct pass make_pass(const char *body) {
   q.a = xGetUniformLocation(q.id, "a"), q.b = xGetUniformLocation(q.id, "b"), q.c = xGetUniformLocation(q.id, "c");
   return q;
 }
-static struct pass p_color, p_depth, p_load, p_format;
+static struct pass p_color, p_depth, p_load, p_format, p_copy, p_screen, p_show, p_yuyv;
 static GLuint plain_sampler, smooth_sampler;
 
 static void quiet(void) {
@@ -413,7 +414,7 @@ uint32_t gl_open(uint32_t how, uint32_t times, const uint8_t *dir, size_t dir_le
   forget();
   for (int k = 0; k < 2; k++) color_tex[k] = texture(GL_RGBA8, W, H, GL_RGBA, GL_UNSIGNED_BYTE);
   depth_tex = texture(GL_DEPTH_COMPONENT32F, W, H, GL_DEPTH_COMPONENT, GL_FLOAT);
-  small_tex = texture(GL_RGBA8, EFB_W, EFB_H, GL_RGBA, GL_UNSIGNED_BYTE);
+  small_tex = texture(GL_RGBA8, EFB_W, SMALL_H, GL_RGBA, GL_UNSIGNED_BYTE);
   for (int k = 0; k < 2; k++) load_tex[k] = texture(GL_RGBA8, EFB_W, EFB_H, GL_RGBA, GL_UNSIGNED_BYTE);
   for (int k = 0; k < 2; k++) efb_fbo[k] = framebuffer(color_tex[k], depth_tex);
   small_fbo = framebuffer(small_tex, 0);
@@ -442,6 +443,34 @@ uint32_t gl_open(uint32_t how, uint32_t times, const uint8_t *dir, size_t dir_le
   p_format = make_pass("ivec4 v=ivec4(texelFetch(s0,p,0)*255.0+0.5);\n"
                        "if(a.x==1){int k=v.r<<16|v.g<<8|v.b;v=ivec4(k>>18,k>>12,k>>6,k)&63;v=v<<2|v>>4;}\n"
                        "else{v=v>>2;int k=v.r<<18|v.g<<12|v.b<<6|v.a;v=ivec4(k>>16&255,k>>8&255,k&255,255);}o=vec4(v)/255.0;");
+  // A copy to a texture, as the texture would be decoded: a is where from and the scale, b the kind of copy,
+  // what the pixels are (0 colour, 1 with 6 bits a channel, 3 depth), whether to halve and to take the brightness.
+  p_copy = make_pass("ivec4 v=ivec4(0);p=a.xy+p*(b.z+1);\n"
+                     "for(int k=0;k<(b.z==1?4:1);k++){ivec2 q=min(p+ivec2(k&1,k>>1),a.zw);\n"
+                     "if(b.y==3){int z=min(int(texelFetch(s1,q,0).r*16777216.0),16777215);v+=ivec4(z>>16,z>>8&255,z&255,255);}\n"
+                     "else{ivec4 t=ivec4(texelFetch(s0,q,0)*255.0+0.5);v+=b.y==1&&b.z==1?t>>2:t;}}\n"
+                     "if(b.z==1)v=b.y==1?v+(v>>6)&255:v>>2;if(b.y!=1)v.a=255;\n"
+                     "if(b.w==1)v.r=(4096+66*v.r+129*v.g+25*v.b)>>8&255;int i=v.r,l=v.r;\n"
+                     "if(b.x==0)i=l=(v.r>>4)*17;else if(b.x==2){i=(v.r>>4)*17;l=(v.a>>4)*17;}else if(b.x==3)l=v.a;\n"
+                     "else if(b.x==7)i=l=v.a;else if(b.x==9)i=l=v.g;else if(b.x==10)i=l=v.b;else if(b.x==11)l=v.g;else if(b.x==12){i=v.g;l=v.b;}\n"
+                     "ivec4 w=ivec4(i,i,i,l);if(b.x==6)w=v;\n"
+                     "if(b.x==4){v=v>>ivec4(3,2,3,0);w=ivec4(v.r<<3|v.r>>2,v.g<<2|v.g>>4,v.b<<3|v.b>>2,255);}\n"
+                     "if(b.x==5){int A=v.a>>5;if(A==7){v=v>>3;w=v<<3|v>>2;w.a=255;}else{w=(v>>4)*17;w.a=A<<5|A<<2|A>>1;}}\n"
+                     "o=vec4(w)/255.0;");
+  // A copy to the screen: a is where from, the scale and the lowest line, b the weights of the lines above,
+  // here and below and the highest line, c the lines per line and the exponent.
+  p_screen = make_pass("int y=min(a.y+int(floor(float(p.y)*c.x+0.5)),b.w);int x=a.x+p.x;\n"
+                       "vec3 h=floor(texelFetch(s0,ivec2(x,y),0).rgb*255.0+0.5);vec3 u=h*float(b.x+b.y+b.z);\n"
+                       "if(a.z==1)u=h*float(b.y)+floor(texelFetch(s0,ivec2(x,max(y-1,a.w)),0).rgb*255.0+0.5)*float(b.x)"
+                       "+floor(texelFetch(s0,ivec2(x,min(y+1,int(c.z))),0).rgb*255.0+0.5)*float(b.z);\n"
+                       "u=min(floor(u/64.0),255.0);if(c.y!=1.0)u=floor(pow(u/255.0,vec3(c.y))*255.0+0.001);o=vec4(u/255.0,1.0);");
+  // Pictures on the window: c is the rectangle's left and top edge and size, upside down when a.x is 1.
+  p_show = make_pass("vec2 q=(gl_FragCoord.xy-c.xy)/c.zw;if(a.x==1)q.y=1.0-q.y;o=vec4(texture(s0,q).rgb,1.0);");
+  p_yuyv = make_pass("vec2 q=(gl_FragCoord.xy-c.xy)/c.zw;if(a.x==1)q.y=1.0-q.y;ivec2 z=textureSize(s0,0);\n"
+                     "ivec2 t=min(ivec2(q*vec2(z.x*2,z.y)),ivec2(z.x*2,z.y)-1);vec4 v=texelFetch(s0,ivec2(t.x>>1,t.y),0)*255.0;\n"
+                     "float y=1.164*((t.x&1)==0?v.r-16.0:v.b-16.0),u=v.g-128.0,w=v.a-128.0;\n"
+                     "o=vec4(clamp(vec3(y+1.596*w,y-0.391*u-0.813*w,y+2.018*u)/255.0,0.0,1.0),1.0);");
+  xGenFramebuffers(1, &copy_fbo);
   xEnable(GL_SCISSOR_TEST);
   if (caps & CAP_CLAMP) xEnable(DEPTH_CLAMP);
   xDisable(0x0BD0);  // GL_DITHER
@@ -634,7 +663,7 @@ void gl_draw(uint64_t rec, uint64_t vertices, uint32_t n, uint32_t uniform_bytes
 
 // Writes the framebuffer's rectangle as 24-bit words of the console's pixel format to 640-wide arrays;
 // either can be 0. `six` means 6 bits for each of four channels.
-static uint32_t pixels[EFB_W * EFB_H];
+static uint32_t pixels[EFB_W * SMALL_H];
 void gl_fetch(uint64_t color, uint64_t depth, uint32_t six, int32_t x, int32_t y, int32_t w, int32_t h) {
   quiet();
   for (int k = 0; k < 2; k++) {
@@ -704,6 +733,117 @@ void gl_clear(int32_t x, int32_t y, int32_t w, int32_t h, uint32_t color, uint32
     xDepthMask(1);
     xClearBufferfv(GL_DEPTH, 0, &d);
   }
+}
+
+// ---- Copies that stay here ----------------------------------------------------------------------------
+
+static void draw_copy(uint32_t n, int w, int h) {
+  size_image(&images[n], w * scale, h * scale, 0);
+  xBindFramebuffer(GL_FRAMEBUFFER, copy_fbo);
+  xFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, images[n].id, 0);
+  quiet();
+  bind(0, color_tex[cur], plain_sampler);
+  bind(1, depth_tex, plain_sampler);
+}
+// Copies from (x, y) to image `n`, `w` by `h` of the console's pixels afterwards. `how`: kind, contents of the
+// framebuffer << 4, halve << 8, brightness << 9.
+void gl_copy_texture(uint32_t n, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t how) {
+  draw_copy(n, w, h);
+  use(p_copy.id);
+  xUniform4i(p_copy.a, x * scale, y * scale, W - 1, H - 1);
+  xUniform4i(p_copy.b, how & 15, how >> 4 & 15, how >> 8 & 1, how >> 9 & 1);
+  cover(copy_fbo, 0, 0, w * scale, h * scale, w * scale, h * scale);
+}
+// Copies `h` lines as `lines`. `weights` has 8 bits each for the line above, this one and the one below, which
+// stay between lines `first` and `last`; `ratio` is lines per line and `power` the exponent, both as floats' bits.
+void gl_copy_screen(uint32_t n, int32_t x, int32_t y, int32_t w, int32_t h, int32_t lines, uint32_t weights, int32_t first, int32_t last, float ratio, float power) {
+  draw_copy(n, w, lines);
+  use(p_screen.id);
+  xUniform4i(p_screen.a, x * scale, y * scale, scale, first);
+  xUniform4i(p_screen.b, weights & 255, weights >> 8 & 255, weights >> 16 & 255, (y + h) * scale - 1);
+  xUniform4f(p_screen.c, ratio, power, (float)last, 0);
+  cover(copy_fbo, 0, 0, w * scale, lines * scale, w * scale, lines * scale);
+}
+// Writes image `n` at the console's size to `to`, one u32 for each pixel with red lowest.
+void gl_grab(uint32_t n, uint64_t to) {
+  int w = images[n].w / scale, h = images[n].h / scale;
+  quiet();
+  bind(0, images[n].id, plain_sampler);
+  use(p_color.id);
+  xUniform4i(p_color.a, scale, 0, 0, 0);
+  cover(small_fbo, 0, 0, w, h, EFB_W, SMALL_H);
+  xReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, (void *)to);
+}
+
+// ---- The window ---------------------------------------------------------------------------------------
+
+static int win_x, win_y, win_w, win_h;
+// Starts a picture for the window, 4:3 in the middle of `w` by `h`; 0 asks the window for its size.
+int32_t gl_show_start(int32_t w, int32_t h) {
+#if !defined(__APPLE__)
+  if (!ewin) return 0;
+  if (w == 0) eQuerySurface(edpy, esurf, 0x3057, &w), eQuerySurface(edpy, esurf, 0x3056, &h);
+#endif
+  if (w <= 0 || h <= 0) return 0;
+  win_w = w * 3 > h * 4 ? h * 4 / 3 : w, win_h = w * 3 > h * 4 ? h : w * 3 / 4;
+  win_x = (w - win_w) / 2, win_y = (h - win_h) / 2;
+  quiet();
+  xBindFramebuffer(GL_FRAMEBUFFER, 0);
+  xViewport(0, 0, w, h);
+  xScissor(0, 0, w, h);
+  static const float black[4] = {0, 0, 0, 1};
+  xClearBufferfv(GL_COLOR, 0, black);
+  return 1;
+}
+static void show(struct pass *p, int top, int bottom, int of) {
+  int y0 = win_h * top / of, y1 = win_h * bottom / of;
+  use(p->id);
+  xUniform4i(p->a, 1, 0, 0, 0);
+  xUniform4f(p->c, (float)win_x, (float)(win_y + win_h - y1), (float)win_w, (float)(y1 - y0));
+  xBindFramebuffer(GL_FRAMEBUFFER, 0);
+  xScissor(win_x, win_y + win_h - y1, win_w, y1 - y0);
+  xDrawArrays(GL_TRIANGLES, 0, 3);
+}
+// Shows image `n` in lines `top` to `bottom` of a picture of `of` lines.
+void gl_show(uint32_t n, int32_t top, int32_t bottom, int32_t of) {
+  bind(0, images[n].id, smooth_sampler);
+  show(&p_show, top, bottom, of);
+}
+// Shows a picture from the console's memory.
+void gl_show_memory(uint64_t at, uint32_t w, uint32_t h, uint32_t stride) {
+  static uint32_t have_w, have_h;
+  if (!ram_tex) xGenTextures(1, &ram_tex);
+  bind(0, ram_tex, plain_sampler);
+  xActiveTexture(GL_TEXTURE0);
+  xPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)stride / 4);
+  if (have_w != w || have_h != h) {
+    xTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    xTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)w / 2, (GLsizei)h, 0, GL_RGBA, GL_UNSIGNED_BYTE, (const void *)at);
+  } else xTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)w / 2, (GLsizei)h, GL_RGBA, GL_UNSIGNED_BYTE, (const void *)at);
+  have_w = w, have_h = h;
+  xPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+  show(&p_yuyv, 0, 1, 1);
+}
+// Puts the picture on an Android window. Elsewhere the front end does it.
+void gl_show_end(void) { if (ewin) eSwapBuffers(edpy, esurf); }
+// Saves what the window will show as a BMP file.
+int32_t gl_shot(const uint8_t *name, size_t n, int32_t w, int32_t h) {
+  char file[1024];
+  size_t row = ((size_t)w * 3 + 3) & ~(size_t)3, size = 54 + row * (size_t)h;
+  uint8_t *b = calloc(1, size), *rgba = malloc((size_t)w * (size_t)h * 4);
+  if (n >= sizeof file || !b || !rgba) return free(b), free(rgba), 0;
+  memcpy(file, name, n), file[n] = 0;
+  xReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+  const uint32_t head[] = {(uint32_t)size, 0, 54, 40, (uint32_t)w, (uint32_t)h, 24u << 16 | 1};
+  b[0] = 'B', b[1] = 'M';
+  memcpy(b + 2, head, sizeof head);
+  for (int y = 0; y < h; y++)
+    for (int x = 0; x < w; x++)
+      for (int k = 0; k < 3; k++) b[54 + (size_t)y * row + (size_t)x * 3 + (size_t)k] = rgba[((size_t)y * (size_t)w + (size_t)x) * 4 + 2 - (size_t)k];
+  FILE *f = fopen(file, "wb");
+  int ok = f && fwrite(b, 1, size, f) == size;
+  if (f) ok = fclose(f) == 0 && ok;
+  return free(b), free(rgba), ok;
 }
 
 // ---- Bounding box -----------------------------------------------------------------------------------
