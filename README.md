@@ -27,7 +27,7 @@ It is not a complete port of Dolphin: Dolphin is about 500,000 lines and this is
 | GPU renderer, Metal (the Mac app's default) | macOS on Apple GPUs, 1 to 4 times the resolution. `--renderer metal` is the exact one; `metal-fast` keeps framebuffer copies on the GPU and leaves texture filtering to it. Without Metal the app falls back to `software` | 2,312 of 2,501 random scenes close to the software renderer, 14 differ for no known excuse; Metroid Prime's first 5,700 fields |
 | GPU renderer, OpenGL | OpenGL and OpenGL ES, at 1 to 4 times the resolution. `--renderer gl` is the exact one, `gl-fast` keeps framebuffer copies on the GPU | 2,289 of 2,501 random scenes close to the software renderer, 27 differ for no known excuse; Metroid Prime to its first gameplay, at most 1.4% of pixels visibly off |
 | Mac app | window, sound, four gamepads, keyboard, loading screen (`--no-splash` skips it) | - |
-| Android app | touch controls, gamepads, sound, save states, GPU drawing, loading screen | on the emulator, with Metroid Prime's opening |
+| Android app | touch controls, gamepads, sound, save states, GPU drawing, loading screen | on the emulator: Metroid Prime's opening; changing discs, cheats, settings, and moving saves with test discs |
 
 ## What does not
 
