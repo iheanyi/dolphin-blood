@@ -16,10 +16,11 @@ const INT_X: [u32; 38] = [
     266, 40, 235, 10, 8, 75, 11, 138, 136, 202, 200, 234, 232, 104, 459, 491, 28, 60, 444, 412, 316, 284, 124, 476,
     24, 536, 792, 824, 26, 922, 954, 0, 32, 19, 144, 339, 467, 266,
 ]
-const MEM_X: [u32; 22] = [23, 55, 87, 119, 279, 311, 343, 375, 151, 183, 215, 247, 407, 439, 534, 662, 790, 918, 535, 599, 663, 727]
+const MEM_X: [u32; 23] = [23, 55, 87, 119, 279, 311, 343, 375, 151, 183, 215, 247, 407, 439, 534, 662, 790, 918, 535, 599, 663, 727, 1014]
+const CR_X: [u32; 9] = [257, 129, 289, 225, 33, 449, 417, 193, 0]
 const PS_X: [u32; 18] = [40, 72, 264, 528, 560, 592, 624, 0, 32, 64, 96, 40, 72, 528, 560, 592, 624, 72]
-const PS_A: [u32; 14] = [10, 11, 12, 13, 14, 15, 18, 20, 21, 25, 28, 29, 30, 31]
-const FP_A: [u32; 8] = [18, 20, 21, 25, 28, 29, 30, 31]
+const PS_A: [u32; 15] = [10, 11, 12, 13, 14, 15, 18, 20, 21, 25, 28, 29, 30, 31, 23]
+const FP_A: [u32; 9] = [18, 20, 21, 25, 28, 29, 30, 31, 23]
 const FP_X: [u32; 8] = [0, 32, 40, 72, 264, 12, 14, 15]
 
 /// r13 (kept in memory) and r31 (kept in a host register) always point at the data area.
@@ -37,7 +38,7 @@ fn random_inst(mut r: Rng) -> u32 {
     let rc = pick(mut r, 4) / 3
     let imm = next(mut r) & 0xFFFF
     let base: u32 = if pick(mut r, 2) == 0 { 13 } else { 31 }
-    match pick(mut r, 14) {
+    match pick(mut r, 15) {
         0 | 1 => {
             let x = INT_X[pick(mut r, 38).to_u64()]
             if x == 0 || x == 32 { return 31 << 26 | pick(mut r, 8) << 23 | a << 16 | b << 11 | x << 1 }
@@ -61,7 +62,7 @@ fn random_inst(mut r: Rng) -> u32 {
             op << 26 | s << 21 | base << 16 | (imm & 0x7FF)
         }
         8 => {
-            let x = MEM_X[pick(mut r, 22).to_u64()]
+            let x = MEM_X[pick(mut r, 23).to_u64()]
             if (x & 32) != 0 && x < 500 { return 0x6000_0000 }
             // rB is r0 cleared by the round's first instruction, or the base with rA = 0.
             31 << 26 | d << 21 | base << 11 | x << 1
@@ -73,9 +74,23 @@ fn random_inst(mut r: Rng) -> u32 {
                 let x = PS_X[pick(mut r, 18).to_u64()]
                 return 4 << 26 | (if (x == 0 || x == 32 || x == 64 || x == 96) { a & 28 } else { a }) << 21 | b << 16 | m << 11 | x << 1
             }
-            4 << 26 | a << 21 | b << 16 | m << 11 | pick(mut r, 32) << 6 | PS_A[pick(mut r, 14).to_u64()] << 1
+            4 << 26 | a << 21 | b << 16 | m << 11 | pick(mut r, 32) << 6 | PS_A[pick(mut r, 15).to_u64()] << 1
         }
-        12 => (if pick(mut r, 2) == 0 { 59 } else { 63 }) << 26 | a << 21 | b << 16 | m << 11 | pick(mut r, 32) << 6 | FP_A[pick(mut r, 8).to_u64()] << 1
+        12 => {
+            let double = pick(mut r, 2)
+            (59 + double * 4) << 26 | a << 21 | b << 16 | m << 11 | pick(mut r, 32) << 6 | FP_A[pick(mut r, 8 + double).to_u64()] << 1
+        }
+        13 => {
+            match pick(mut r, 8) {
+                0 => 31 << 26 | d << 21 | 1 << 16 | 339 << 1 // XER
+                1 => FUZZ_MTXER
+                2 => 31 << 26 | a << 21 | (16 + pick(mut r, 2)) << 16 | 28 << 11 | 467 << 1 // GQR0 or 1
+                _ => {
+                    let x = CR_X[pick(mut r, 9).to_u64()]
+                    if x == 0 { 19 << 26 | (a & 28) << 21 | (b & 28) << 16 } else { 19 << 26 | a << 21 | b << 16 | m << 11 | x << 1 }
+                }
+            }
+        }
         _ => {
             let x = FP_X[pick(mut r, 8).to_u64()]
             63 << 26 | (if x == 0 || x == 32 { a & 28 } else { a }) << 21 | (if x == 0 || x == 32 { b } else { 0 }) << 16 | m << 11 | x << 1
@@ -109,6 +124,9 @@ fn any_nan(c: Cpu) -> bool needs { std.Unsafe } {
     for k in 0..64u64 { if (get64(c, O_PS + k * 8) & 0x7FF0_0000_0000_0000) == 0x7FF0_0000_0000_0000 { return true } }
     false
 }
+
+// mtxer r13. Compares in translated code leave out XER[SO], so only a base address without it will do.
+const FUZZ_MTXER: u32 = 0x7DA1_03A6
 
 // In MMU mode the programs' code and data are in pages, some of them missing: a DSI exception skips the
 // instruction, an ISI exception marks the second code page valid.
@@ -192,7 +210,8 @@ pub fn fuzz(mut j: Jit, b: Cpu, rounds: u64, seed: u64) -> Option<u64> needs { s
                 let bo = [12u32, 4, 16, 18, 8, 0][pick(mut r, 6).to_u64()]
                 words.push(16 << 26 | bo << 21 | pick(mut r, 32) << 16 | (1 + pick(mut r, len - k)) * 4)
             } else {
-                words.push(random_inst(mut r))
+                let i = random_inst(mut r)
+                words.push(if i == FUZZ_MTXER && !paged { 0x6000_0000 } else { i })
             }
         }
         words.push(0x4800_0000)
@@ -215,12 +234,18 @@ pub fn fuzz(mut j: Jit, b: Cpu, rounds: u64, seed: u64) -> Option<u64> needs { s
         let cr = next(mut r)
         let ca = pick(mut r, 2)
         let ctr = pick(mut r, 3)
+        // Mostly floats, as in games.
+        let gqr: [u32; 2] = [0; 2]
+        for q in 0..2u64 { if pick(mut r, 3) != 0 { gqr[q] = next(mut r) & 0x3F07_3F07 } }
         for c in [a, b] {
             set_cr_masked(c, cr & 0xEEEE_EEEE, 0xFF)
             put(c, O_CA, ca)
             put(c, O_CTR, ctr)
             put(c, O_LR, cr)
             set_msr(c, 0x2032)
+            put(c, O_XER, 0)
+            set_spr(c, 1008, 0x4000)
+            for q in 0..2u32 { set_spr(c, 912 + q, gqr[q.to_u64()]) }
             for n in [18u32, 19, 26, 27, 272, 273] { set_spr(c, n, 0) }
             if paged { fuzz_pages(c, missing) }
             put(c, O_PC, code)

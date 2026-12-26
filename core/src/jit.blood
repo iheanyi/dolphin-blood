@@ -7,6 +7,7 @@
 /// Each pinned float register is in one of four forms, tracked at compile time:
 ///   P  two doubles          S   two singles
 ///   SD two equal singles    L   one double, with ps1 parked in O_PSUP
+/// The four that aren't pinned (f14 to f17) are always two doubles in the state block.
 /// Blocks are compiled per (address, forms at entry), so loops settle into their natural forms and
 /// need no conversions at all. The dispatcher's table only holds the all-P version.
 ///
@@ -80,7 +81,7 @@ enum Far {
     /// Whole-instruction fallback for float accesses to devices, and in MMU mode for all accesses.
     Interp { site: u64, back: u64, pc: u32, inst: u32, forms: [u8; 32], after: u8 },
     /// The same for an instruction with several sites.
-    Interps { sites: Vec<u64>, back: u64, pc: u32, inst: u32, forms: [u8; 32] },
+    Interps { sites: Vec<u64>, back: u64, pc: u32, inst: u32, forms: [u8; 32], after: u8 },
     /// The interpreter raised an exception: leaves through the address in NPC.
     Leave { site: u64, n: u32, forms: [u8; 32] },
     Exit { site: u64, to: u32, n: u32, forms: [u8; 32] },
@@ -109,6 +110,7 @@ pub struct Jit {
     s_interp: u64
     s_load: u64
     s_store: u64
+    s_mfcr: u64 // w0 = CR, using w1
     links: Vec<Link>
     blocks: Map<u64, u64>
     variants: Map<u32, u32>
@@ -223,16 +225,64 @@ fn all_pairs(mut j: Jit, f: [u8; 32]) needs { std.Unsafe } { for r in 0..32u64 {
 /// Scalar double view of ps0.
 fn dsrc(mut j: Jit, r: u32, tmp: u32) -> u32 needs { std.Unsafe } {
     let k = r.to_u64()
+    if HF[k] == NOREG {
+        e(mut j, a64.ldr_d(tmp, ST, O_PS + k * 16))
+        return tmp
+    }
     if j.forms[k] == FP || j.forms[k] == FL { return HF[k] }
     e(mut j, a64.r2(a64.FCVT_DS, tmp, HF[k]))
     tmp
 }
+/// Both halves as doubles.
+fn qsrc(mut j: Jit, r: u32, tmp: u32) -> u32 needs { std.Unsafe } {
+    let k = r.to_u64()
+    let h = HF[k]
+    if h == NOREG {
+        e(mut j, a64.ldr_q(tmp, ST, O_PS + k * 16))
+        return tmp
+    }
+    match j.forms[k] {
+        FP => return h,
+        FL => {
+            e(mut j, a64.ldr_d(tmp, ST, O_PSUP + k * 8))
+            e(mut j, a64.r3(a64.ZIP1_2D, tmp, h, tmp))
+        }
+        _ => e(mut j, a64.r2(a64.FCVTL, tmp, h)),
+    }
+    tmp
+}
+/// Where to compute a new value of `r` that replaces both halves, for `put_singles` or `put_pair`.
+fn fdst(r: u32) -> u32 { if HF[r.to_u64()] == NOREG { 0 } else { HF[r.to_u64()] } }
+/// `r` becomes the two singles in v`v`, which are equal if `f` is FSD.
+fn put_singles(mut j: Jit, r: u32, v: u32, f: u8) needs { std.Unsafe } {
+    let k = r.to_u64()
+    if HF[k] == NOREG {
+        e(mut j, a64.r2(a64.FCVTL, 0, v))
+        e(mut j, a64.str_q(0, ST, O_PS + k * 16))
+        return
+    }
+    if HF[k] != v { e(mut j, a64.mov_v(HF[k], v)) }
+    j.forms[k] = f
+}
+/// `r` becomes the two doubles in v`v`.
+fn put_pair(mut j: Jit, r: u32, v: u32) needs { std.Unsafe } {
+    let k = r.to_u64()
+    if HF[k] == NOREG {
+        e(mut j, a64.str_q(v, ST, O_PS + k * 16))
+        return
+    }
+    if HF[k] != v { e(mut j, a64.mov_v(HF[k], v)) }
+    j.forms[k] = FP
+}
+/// Ends what `ddst` began.
+fn ddone(mut j: Jit, r: u32, t: u32) needs { std.Unsafe } { if HF[r.to_u64()] == NOREG { e(mut j, a64.str_d(t, ST, O_PS + r.to_u64() * 16)) } }
 fn is_single(j: Jit, r: u32) -> bool { j.forms[r.to_u64()] == FS || j.forms[r.to_u64()] == FSD }
 
-/// Makes `r` ready to receive a scalar double, parking the ps1 it must keep.
+/// Makes `r` ready to receive a scalar double, parking the ps1 it must keep. Uses v0 and x0.
 fn ddst(mut j: Jit, r: u32) -> u32 needs { std.Unsafe } {
     let k = r.to_u64()
     let h = HF[k]
+    if h == NOREG { return 0 }
     let f = j.forms[k]
     if f == FSD {
         e(mut j, a64.r2(a64.FCVT_DS, 0, h))
@@ -483,12 +533,9 @@ fn int_access(i: u32) -> Option<(u32, bool, u32, bool)> {
 fn float_access(mut j: Jit, pc: u32, i: u32, kind: u32, x: bool, up: bool) needs { std.Unsafe } {
     let r = i >> 21 & 31
     let k = r.to_u64()
-    let h = HF[k]
-    if h == NOREG {
-        fallback(mut j, pc, i, FP)
-        return
-    }
-    if kind == 1 {
+    let pinned = HF[k] != NOREG
+    let h = if !pinned && kind == 2 { dsrc(mut j, r, 1) } else { fdst(r) }
+    if kind == 1 && pinned {
         if j.mmu && is_single(j, r) {
             // The old value must still be whole if this raises an exception.
             to_pair(mut j, k, j.forms[k])
@@ -522,11 +569,12 @@ fn float_access(mut j: Jit, pc: u32, i: u32, kind: u32, x: bool, up: bool) needs
             e(mut j, a64.r3(0xBC60_4800, h, MEM, 1))
             e(mut j, a64.r2(a64.REV32_8B, h, h))
             e(mut j, a64.r2(a64.DUP_S0, h, h))
-            j.forms[k] = FSD
+            put_singles(mut j, r, h, FSD)
         }
         1 => {
             e(mut j, a64.r3(0xFC60_4800, h, MEM, 1))
             e(mut j, a64.r2(a64.REV64_8B, h, h))
+            ddone(mut j, r, h)
         }
         2 => {
             e(mut j, a64.r2(a64.REV32_8B, 0, v))
@@ -555,7 +603,7 @@ fn quant_access(mut j: Jit, pc: u32, i: u32, n: u32) needs { std.Unsafe } {
     let w = (i & 0x8000) != 0
     let live = spr(j.c, 912 + q.to_u32())
     if h == NOREG || (live & 0x0007_0007) != 0 || (!is_load && !is_single(j, r)) {
-        fallback(mut j, pc, i, result_form(i))
+        quant_other(mut j, pc, i, if is_load { live >> 16 } else { live & 0xFFFF })
         return
     }
     let forms = j.forms
@@ -569,15 +617,7 @@ fn quant_access(mut j: Jit, pc: u32, i: u32, n: u32) needs { std.Unsafe } {
         j.far.push(.Bail { site, pc, inst: i, n, forms })
         j.gqr[q] = 0
     }
-    let a = i >> 16 & 31
-    let up = (op & 1) != 0
-    let off = ((i << 20).to_i32() >> 20).to_u32()
-    if a == 0 && !up {
-        imm(mut j, 1, off)
-    } else {
-        let ha = src(mut j, a, 1)
-        add_imm(mut j, 1, ha, off)
-    }
+    quant_address(mut j, i)
     let site = mark_site(mut j)
     if is_load {
         if w {
@@ -594,8 +634,104 @@ fn quant_access(mut j: Jit, pc: u32, i: u32, n: u32) needs { std.Unsafe } {
         e(mut j, a64.r2(a64.REV32_8B, 0, h))
         e(mut j, a64.r3(if w { 0xBC20_4800 } else { 0xFC20_4800 }, 0, MEM, 1))
     }
-    if up { update(mut j, i) }
+    if (op & 1) != 0 { update(mut j, i) }
     j.far.push(.Interp { site, back: j.p, pc, inst: i, forms, after: j.forms[k] })
+}
+@overflow(wrap)
+fn quant_address(mut j: Jit, i: u32) needs { std.Unsafe } {
+    let a = i >> 16 & 31
+    let off = ((i << 20).to_i32() >> 20).to_u32()
+    if a == 0 && (i >> 26 & 1) == 0 {
+        imm(mut j, 1, off)
+    } else {
+        let ha = src(mut j, a, 1)
+        add_imm(mut j, 1, ha, off)
+    }
+}
+
+/// The accesses `quant_access` has no short code for: integer types, registers that aren't pinned and
+/// stores of doubles. `half` is the half of the GQR in use; should it change, the interpreter helps.
+@overflow(wrap)
+fn quant_other(mut j: Jit, pc: u32, i: u32, half: u32) needs { std.Unsafe } {
+    let r = i >> 21 & 31
+    let is_load = i >> 26 < 60
+    let q = (i >> 12 & 7).to_u64()
+    let w = (i & 0x8000) != 0
+    let ty = half & 7
+    if ty >= 1 && ty <= 3 {
+        fallback(mut j, pc, i, result_form(i))
+        return
+    }
+    let forms = j.forms
+    let sites: Vec<u64> = []
+    let bytes = quant_size(ty)
+    let size = if w { bytes } else { bytes * 2 }
+    let k = quant_scale(half >> 8 & 63, is_load).to_bits()
+    let h = if is_load { fdst(r) } else { 0 }
+    if !is_load {
+        let single = is_single(j, r)
+        let v = if single { HF[r.to_u64()] } else { qsrc(mut j, r, 2) }
+        if !single { e(mut j, a64.r2(a64.FCVTN, 0, v)) }
+        if ty == 0 {
+            // A store doesn't round, so this is only right for values that are singles already.
+            if !single {
+                e(mut j, a64.r2(a64.FCVTL, 1, 0))
+                e(mut j, a64.r3(0x6E20_1C00, 1, 1, v)) // eor v1, v1, v
+                e(mut j, 0x6EA1_A421) // umaxp v1.4s, v1.4s, v1.4s
+                e(mut j, a64.r2(a64.FMOV_XD, 0, 1))
+                sites.push(hole(mut j, a64.cbnz(0) | a64.X))
+            }
+            e(mut j, a64.r2(a64.REV32_8B, 0, if single { v } else { 0 }))
+        } else {
+            let x = if single { v } else { 0 }
+            if k != 0x3F80_0000 {
+                imm(mut j, 0, k)
+                e(mut j, a64.r2(a64.DUP_2S_W, 1, 0))
+                e(mut j, a64.r3(a64.FMUL_2S, 0, x, 1))
+                x = 0
+            }
+            let signed: u32 = if ty >= 6 { 0 } else { 0x2000_0000 }
+            e(mut j, a64.r2(0x0EA1_B800 | signed, 0, x)) // fcvtzs or fcvtzu v0.2s
+            e(mut j, a64.r2(0x0E61_4800 | signed, 0, 0)) // sqxtn or uqxtn v0.4h, v0.4s
+            e(mut j, a64.r2(if bytes == 1 { 0x0E21_4800 | signed } else { a64.REV16_8B }, 0, 0))
+        }
+    }
+    e(mut j, a64.ldr(0, ST, O_SPR + (912 + q) * 4))
+    e(mut j, if is_load { a64.ubfm(0, 0, 16, 31) } else { a64.ubfm(0, 0, 0, 15) })
+    imm(mut j, 2, half)
+    e(mut j, a64.r3(a64.EOR, 0, 0, 2))
+    sites.push(hole(mut j, a64.cbnz(0)))
+    quant_address(mut j, i)
+    sites.push(mark_site(mut j))
+    let access = match size {
+        1 => 0x3C20_4800u32,
+        2 => 0x7C20_4800,
+        4 => 0xBC20_4800,
+        _ => 0xFC20_4800,
+    }
+    e(mut j, a64.r3(if is_load { access | 0x40_0000 } else { access }, h, MEM, 1))
+    if is_load {
+        if ty == 0 {
+            e(mut j, a64.r2(a64.REV32_8B, h, h))
+        } else {
+            let signed: u32 = if ty >= 6 { 0 } else { 0x2000_0000 }
+            e(mut j, a64.r2(if bytes == 1 { 0x0F08_A400 | signed } else { a64.REV16_8B }, h, h)) // sshll or ushll v.8h
+            e(mut j, a64.r2(0x0F10_A400 | signed, h, h)) // sshll or ushll v.4s
+            e(mut j, a64.r2(0x0E21_D800 | signed, h, h)) // scvtf or ucvtf v.2s
+            if k != 0x3F80_0000 {
+                imm(mut j, 0, k)
+                e(mut j, a64.r2(a64.DUP_2S_W, 1, 0))
+                e(mut j, a64.r3(a64.FMUL_2S, h, h, 1))
+            }
+        }
+        if w {
+            e(mut j, 0x0F03_F601) // fmov v1.2s, #1.0
+            e(mut j, a64.r3(a64.ZIP1_2S, h, h, 1))
+        }
+        put_singles(mut j, r, h, FS)
+    }
+    if (i >> 26 & 1) != 0 { update(mut j, i) }
+    j.far.push(.Interps { sites, back: j.p, pc, inst: i, forms, after: FS })
 }
 
 @overflow(wrap)
@@ -612,7 +748,7 @@ fn multiple(mut j: Jit, pc: u32, i: u32) needs { std.Unsafe } {
         }
         sites.push(if is_load { load(mut j, pc, r, 4, 0) } else { store(mut j, pc, r, 4) })
     }
-    if j.mmu { j.far.push(.Interps { sites, back: j.p, pc, inst: i, forms: j.forms }) }
+    if j.mmu { j.far.push(.Interps { sites, back: j.p, pc, inst: i, forms: j.forms, after: FP }) }
 }
 
 // ---- Float arithmetic --------------------------------------------------------------------------
@@ -636,22 +772,30 @@ fn vec_op(mut j: Jit, op: u32, t: u32, a: u32, b: u32, m: u32) needs { std.Unsaf
 /// Opcode 59 and 63 arithmetic. Returns false when the interpreter should take it.
 fn scalar_arith(mut j: Jit, pc: u32, i: u32, single: bool) -> bool needs { std.Unsafe } {
     let op = i >> 1 & 31
-    if !(op == 18 || op == 20 || op == 21 || op == 25 || op >= 28) || (i & 1) != 0 { return false }
+    if !(op == 18 || op == 20 || op == 21 || op == 25 || op >= 28 || op == 23 && !single) || (i & 1) != 0 { return false }
     let d = i >> 21 & 31
     let a = i >> 16 & 31
     let b = i >> 11 & 31
     let m = i >> 6 & 31
     let has_b = op != 25
     let has_m = op == 25 || op >= 28
-    if HF[d.to_u64()] == NOREG || HF[a.to_u64()] == NOREG || (has_b && HF[b.to_u64()] == NOREG) || (has_m && HF[m.to_u64()] == NOREG) {
-        return false
+    let hd = fdst(d)
+    if op == 23 {
+        let va = dsrc(mut j, a, 1)
+        let vb = dsrc(mut j, b, 2)
+        let vm = dsrc(mut j, m, 3)
+        let t = ddst(mut j, d)
+        e(mut j, 0x1E60_2008 | va << 5) // fcmp va, #0.0
+        e(mut j, a64.r3(0x1E60_0C00 | a64.GE << 12, t, vm, vb)) // fcsel
+        ddone(mut j, d, t)
+        j.flags = NOREG
+        return true
     }
-    let hd = HF[d.to_u64()]
     if single && is_single(j, a) && (!has_b || is_single(j, b)) && (!has_m || is_single(j, m)) {
         vec_op(mut j, op, hd, HF[a.to_u64()], HF[b.to_u64()], HF[m.to_u64()])
         let eq = j.forms[a.to_u64()] == FSD && (!has_b || j.forms[b.to_u64()] == FSD) && (!has_m || j.forms[m.to_u64()] == FSD)
         if !eq { e(mut j, a64.r2(a64.DUP_S0, hd, hd)) }
-        j.forms[d.to_u64()] = FSD
+        put_singles(mut j, d, hd, FSD)
         return true
     }
     let va = dsrc(mut j, a, 1)
@@ -660,7 +804,8 @@ fn scalar_arith(mut j: Jit, pc: u32, i: u32, single: bool) -> bool needs { std.U
     if has_m {
         if single && !is_single(j, m) {
             // Only 25 bits of frC take part in a single-precision multiply.
-            e(mut j, a64.r2(a64.FMOV_XD, 0, HF[m.to_u64()]))
+            let whole = dsrc(mut j, m, 3)
+            e(mut j, a64.r2(a64.FMOV_XD, 0, whole))
             e(mut j, 0x9265_9001) // and x1, x0, #0xfffffffff8000000
             e(mut j, 0x9265_0000) // and x0, x0, #0x8000000
             e(mut j, a64.r3(a64.ADD | a64.X, 0, 0, 1))
@@ -695,53 +840,44 @@ fn scalar_arith(mut j: Jit, pc: u32, i: u32, single: bool) -> bool needs { std.U
         }
         e(mut j, a64.r2(a64.FCVT_SD, 0, 0))
         e(mut j, a64.r2(a64.DUP_S0, hd, 0))
+        put_singles(mut j, d, hd, FSD)
         if site != 0 { j.far.push(.Interp { site, back: j.p, pc, inst: i, forms, after: FSD }) }
-        j.forms[d.to_u64()] = FSD
+    } else {
+        ddone(mut j, d, t)
     }
     true
 }
 
-/// Paired-single arithmetic and shuffles on S-form inputs.
-fn paired(mut j: Jit, i: u32) -> bool needs { std.Unsafe } {
+/// Paired-single arithmetic and shuffles. Pairs of singles are worked on as such, others as doubles.
+fn paired(mut j: Jit, pc: u32, i: u32) -> bool needs { std.Unsafe } {
+    let op = i >> 1 & 31
     if (i & 1) != 0 { return false }
     let d = i >> 21 & 31
     let a = i >> 16 & 31
     let b = i >> 11 & 31
     let m = i >> 6 & 31
-    let hd = HF[d.to_u64()]
-    if hd == NOREG { return false }
-    let sa = is_single(j, a)
-    let sb = is_single(j, b)
-    let sm = is_single(j, m)
+    let hd = fdst(d)
+    if op == 0 || op == 8 || op == 16 { return pair_move(mut j, i >> 1 & 0x3FF, d, a, b, hd) }
+    if op < 10 || op == 16 || op == 19 || op == 22 || op == 24 || op == 26 || op == 27 || op == 17 { return false }
+    let has_b = op != 25 && op != 12 && op != 13
+    let has_m = op != 18 && op != 20 && op != 21
+    if !is_single(j, a) || (has_b && !is_single(j, b)) || (has_m && !is_single(j, m)) {
+        pair_doubles(mut j, pc, i, op)
+        return true
+    }
     let ha = HF[a.to_u64()]
     let hb = HF[b.to_u64()]
     let hm = HF[m.to_u64()]
-    let op = i >> 1 & 31
     match op {
-        18 | 20 | 21 => {
-            if !(sa && sb) { return false }
-            vec_op(mut j, op, hd, ha, hb, 0)
-        }
-        25 => {
-            if !(sa && sm) { return false }
-            vec_op(mut j, op, hd, ha, 0, hm)
-        }
-        28 | 29 | 30 | 31 => {
-            if !(sa && sb && sm) { return false }
-            vec_op(mut j, op, hd, ha, hb, hm)
-        }
         12 | 13 => {
-            if !(sa && sm) { return false }
             e(mut j, a64.r2(if op == 12 { a64.DUP_S0 } else { a64.DUP_S1 }, 1, hm))
             vec_op(mut j, 25, hd, ha, 0, 1)
         }
         14 | 15 => {
-            if !(sa && sb && sm) { return false }
             e(mut j, a64.r2(if op == 14 { a64.DUP_S0 } else { a64.DUP_S1 }, 1, hm))
             vec_op(mut j, 29, hd, ha, hb, 1)
         }
         10 | 11 => {
-            if !(sa && sb && sm) { return false }
             e(mut j, a64.r2(a64.DUP_S1, 0, hb))
             e(mut j, a64.r3(a64.FADD_2S, 0, 0, ha))
             if op == 10 {
@@ -751,33 +887,125 @@ fn paired(mut j: Jit, i: u32) -> bool needs { std.Unsafe } {
                 e(mut j, a64.r3(a64.ZIP1_2S, hd, hm, 0))
             }
         }
-        0 | 8 | 16 => {
-            match i >> 1 & 0x3FF {
-                40 | 72 | 264 => {
-                    if !sb { return false }
-                    let x = i >> 1 & 0x3FF
-                    e(mut j, if x == 72 { a64.mov_v(hd, hb) } else { a64.r2(if x == 40 { a64.FNEG_2S } else { a64.FABS_2S }, hd, hb) })
-                    j.forms[d.to_u64()] = j.forms[b.to_u64()]
-                    return true
-                }
-                528 | 560 | 592 | 624 => {
-                    if !(sa && sb) { return false }
-                    match i >> 1 & 0x3FF {
-                        528 => e(mut j, a64.r3(a64.ZIP1_2S, hd, ha, hb)),
-                        624 => e(mut j, a64.r3(a64.ZIP2_2S, hd, ha, hb)),
-                        592 => e(mut j, a64.ext4(hd, ha, hb)),
-                        _ => {
-                            e(mut j, a64.r2(a64.DUP_S1, 0, hb))
-                            e(mut j, a64.r3(a64.ZIP1_2S, hd, ha, 0))
-                        }
-                    }
-                }
-                _ => return false,
+        23 => {
+            e(mut j, a64.r2(a64.FCMGE0_2S, 0, ha))
+            e(mut j, a64.r3(a64.BSL, 0, hm, hb))
+            put_singles(mut j, d, 0, FS)
+            return true
+        }
+        _ => vec_op(mut j, op, hd, ha, hb, hm),
+    }
+    put_singles(mut j, d, hd, FS)
+    true
+}
+
+/// `paired` for the arithmetic opcodes when an input may not be a pair of singles.
+fn pair_doubles(mut j: Jit, pc: u32, i: u32, op: u32) needs { std.Unsafe } {
+    let d = i >> 21 & 31
+    let m = i >> 6 & 31
+    let forms = j.forms
+    let vm: u32 = 3
+    if op != 18 && op != 20 && op != 21 {
+        vm = qsrc(mut j, m, 3)
+        if op >= 12 && op <= 15 {
+            e(mut j, a64.r2(if (op & 1) == 0 { a64.DUP_D0 } else { a64.DUP_D1 }, 3, vm))
+            vm = 3
+        }
+        if op >= 12 && op != 23 && !is_single(j, m) {
+            // Only 25 bits of frC take part in a multiply.
+            e(mut j, a64.shl_2d(0, vm, 36))
+            e(mut j, a64.ushr_2d(3, vm, 27))
+            e(mut j, a64.usra_2d(3, 0, 63))
+            e(mut j, a64.shl_2d(3, 3, 27))
+            vm = 3
+        }
+    }
+    let va = qsrc(mut j, i >> 16 & 31, 1)
+    let vb = if op == 25 || op == 12 || op == 13 { 2 } else { qsrc(mut j, i >> 11 & 31, 2) }
+    let site: u64 = 0
+    match op {
+        18 => e(mut j, a64.r3(a64.FDIV_2D, 0, va, vb)),
+        20 => e(mut j, a64.r3(a64.FSUB_2D, 0, va, vb)),
+        21 => e(mut j, a64.r3(a64.FADD_2D, 0, va, vb)),
+        25 | 12 | 13 => e(mut j, a64.r3(a64.FMUL_2D, 0, va, vm)),
+        10 | 11 => {
+            e(mut j, a64.r2(a64.DUP_D1, 0, vb))
+            e(mut j, a64.r3(a64.FADD_2D, 0, va, 0))
+            if op == 11 {
+                e(mut j, a64.r3(a64.ZIP1_2D, 0, vm, 0))
+            } else {
+                if vm != 3 { e(mut j, a64.mov_v(3, vm)) }
+                e(mut j, a64.r2(a64.INS_D0_D0, 3, 0))
+                e(mut j, a64.mov_v(0, 3))
             }
         }
-        _ => return false,
+        23 => {
+            e(mut j, a64.r2(a64.FCMGE0_2D, 0, va))
+            e(mut j, a64.r3(a64.BSL, 0, vm, vb))
+            put_pair(mut j, d, 0)
+            return
+        }
+        _ => {
+            e(mut j, if op == 28 || op == 30 { a64.r2(a64.FNEG_2D, 0, vb) } else { a64.mov_v(0, vb) })
+            e(mut j, a64.r3(a64.FMLA_2D, 0, va, vm))
+            if op >= 30 { e(mut j, a64.r2(a64.FNEG_2D, 0, 0)) }
+            // As in `scalar_arith`, a result halfway between two singles needs more care.
+            e(mut j, a64.shl_2d(1, 0, 35))
+            e(mut j, 0x6F04_E402) // movi v2.2d, #0xff00000000000000
+            e(mut j, a64.shl_2d(2, 2, 7))
+            e(mut j, 0x6EE2_8C21) // cmeq v1.2d, v1.2d, v2.2d
+            e(mut j, 0x6EA1_A421) // umaxp v1.4s, v1.4s, v1.4s
+            e(mut j, a64.r2(a64.FMOV_XD, 0, 1))
+            site = hole(mut j, a64.cbnz(0) | a64.X)
+        }
     }
-    j.forms[d.to_u64()] = FS
+    e(mut j, a64.r2(a64.FCVTN, fdst(d), 0))
+    put_singles(mut j, d, fdst(d), FS)
+    if site != 0 { j.far.push(.Interp { site, back: j.p, pc, inst: i, forms, after: FS }) }
+}
+
+/// Moves, sign changes and shuffles of opcode 4, which don't round.
+fn pair_move(mut j: Jit, x: u32, d: u32, a: u32, b: u32, hd: u32) -> bool needs { std.Unsafe } {
+    let shuffle = x == 528 || x == 560 || x == 592 || x == 624
+    if !shuffle && x != 40 && x != 72 && x != 264 { return false }
+    if is_single(j, b) && (!shuffle || is_single(j, a)) {
+        let ha = HF[a.to_u64()]
+        let hb = HF[b.to_u64()]
+        match x {
+            72 => e(mut j, a64.mov_v(hd, hb)),
+            40 => e(mut j, a64.r2(a64.FNEG_2S, hd, hb)),
+            264 => e(mut j, a64.r2(a64.FABS_2S, hd, hb)),
+            528 => e(mut j, a64.r3(a64.ZIP1_2S, hd, ha, hb)),
+            624 => e(mut j, a64.r3(a64.ZIP2_2S, hd, ha, hb)),
+            592 => e(mut j, a64.ext4(hd, ha, hb)),
+            _ => {
+                e(mut j, a64.r2(a64.DUP_S1, 0, hb))
+                e(mut j, a64.r3(a64.ZIP1_2S, hd, ha, 0))
+            }
+        }
+        put_singles(mut j, d, hd, if shuffle { FS } else { j.forms[b.to_u64()] })
+        return true
+    }
+    let vb = qsrc(mut j, b, 2)
+    let va = if shuffle { qsrc(mut j, a, 1) } else { 1 }
+    match x {
+        72 => {
+            put_pair(mut j, d, vb)
+            return true
+        }
+        40 => e(mut j, a64.r2(a64.FNEG_2D, hd, vb)),
+        264 => e(mut j, a64.r2(a64.FABS_2D, hd, vb)),
+        528 => e(mut j, a64.r3(a64.ZIP1_2D, hd, va, vb)),
+        624 => e(mut j, a64.r3(a64.ZIP2_2D, hd, va, vb)),
+        592 => e(mut j, a64.r3(a64.EXT8, hd, va, vb)),
+        _ => {
+            e(mut j, a64.mov_v(0, vb))
+            e(mut j, a64.r2(a64.INS_D0_D0, 0, va))
+            put_pair(mut j, d, 0)
+            return true
+        }
+    }
+    put_pair(mut j, d, hd)
     true
 }
 
@@ -787,9 +1015,7 @@ fn scalar_misc(mut j: Jit, i: u32) -> bool needs { std.Unsafe } {
     let d = i >> 21 & 31
     let a = i >> 16 & 31
     let b = i >> 11 & 31
-    if HF[b.to_u64()] == NOREG { return false }
     if x == 0 || x == 32 {
-        if HF[a.to_u64()] == NOREG { return false }
         if is_single(j, a) && is_single(j, b) {
             e(mut j, a64.r3(a64.FCMP_S, 0, HF[a.to_u64()], HF[b.to_u64()]))
         } else {
@@ -809,8 +1035,8 @@ fn scalar_misc(mut j: Jit, i: u32) -> bool needs { std.Unsafe } {
         j.fpflags = true
         return true
     }
-    if (i & 1) != 0 || HF[d.to_u64()] == NOREG { return false }
-    let hd = HF[d.to_u64()]
+    if (i & 1) != 0 { return false }
+    let hd = fdst(d)
     match x {
         72 | 40 | 264 => {
             if is_single(j, b) && is_single(j, d) {
@@ -827,6 +1053,7 @@ fn scalar_misc(mut j: Jit, i: u32) -> bool needs { std.Unsafe } {
             let vb = dsrc(mut j, b, 1)
             let t = ddst(mut j, d)
             e(mut j, a64.r2(if x == 72 { a64.FMOV_D } else if x == 40 { a64.FNEG_D } else { a64.FABS_D }, t, vb))
+            ddone(mut j, d, t)
             true
         }
         12 => {
@@ -837,10 +1064,35 @@ fn scalar_misc(mut j: Jit, i: u32) -> bool needs { std.Unsafe } {
                     e(mut j, a64.r2(a64.DUP_S0, hd, HF[b.to_u64()]))
                 }
             } else {
-                e(mut j, a64.r2(a64.FCVT_SD, 0, HF[b.to_u64()]))
+                let vb = dsrc(mut j, b, 1)
+                e(mut j, a64.r2(a64.FCVT_SD, 0, vb))
                 e(mut j, a64.r2(a64.DUP_S0, hd, 0))
             }
-            j.forms[d.to_u64()] = FSD
+            put_singles(mut j, d, hd, FSD)
+            true
+        }
+        14 | 15 => {
+            let vb = dsrc(mut j, b, 1)
+            let t = ddst(mut j, d)
+            if x == 14 {
+                e(mut j, 0x1E67_C000 | vb << 5 | 2) // frinti d2, vb: rounds as FPCR says
+                e(mut j, a64.r2(a64.FCVTZS_WD, 0, 2))
+            } else {
+                e(mut j, a64.r2(a64.FCVTZS_WD, 0, vb))
+            }
+            // A NaN becomes the smallest integer. Bit 32 tells a negative zero.
+            e(mut j, a64.movz(2, 0x8000) | 1 << 21)
+            e(mut j, a64.r3(a64.FCMP_D, 0, vb, vb))
+            e(mut j, a64.csel(0, 0, 2, a64.VC))
+            e(mut j, a64.r2(a64.FMOV_XD, 2, vb))
+            e(mut j, a64.lsr_x(2, 2, 63))
+            e(mut j, a64.imm12(a64.SUBSI, a64.ZR, 0, 0))
+            e(mut j, a64.csel(2, 2, a64.ZR, a64.EQ))
+            e(mut j, a64.bfi_x(0, 2, 32, 1))
+            e(mut j, 0xB24D_3000) // orr x0, x0, #0xfff8000000000000
+            e(mut j, a64.r2(a64.FMOV_DX, t, 0))
+            ddone(mut j, d, t)
+            j.flags = NOREG
             true
         }
         _ => false,
@@ -860,6 +1112,61 @@ fn set_ca(mut j: Jit, cond: u32) needs { std.Unsafe } {
     e(mut j, a64.cset(1, cond))
     e(mut j, a64.str(1, ST, O_CA))
     j.flags = NOREG
+}
+
+/// w`d` = CR bit `b`.
+fn cr_get(mut j: Jit, b: u32, d: u32) needs { std.Unsafe } {
+    e(mut j, a64.ldr_x(d, ST, O_CR + (b >> 2).to_u64() * 8))
+    match b & 3 {
+        0 => e(mut j, 0xD340_0000 | 62 << 16 | 62 << 10 | d << 5 | d), // ubfx
+        3 => e(mut j, 0xD340_0000 | 59 << 16 | 59 << 10 | d << 5 | d),
+        k => {
+            e(mut j, a64.imm12(if k == 1 { a64.SUBSI | a64.X } else { a64.SUBSI }, a64.ZR, d, 0))
+            e(mut j, a64.cset(d, if k == 1 { a64.GT } else { a64.EQ }))
+        }
+    }
+}
+/// CR field `f` = the four bits in w0, in the form of `cr_pack`. Uses x1 and x2.
+fn pack_cr(mut j: Jit, f: u32) needs { std.Unsafe } {
+    e(mut j, a64.EORI | 31 << 16 | 1 << 10) // eor w0, w0, #6
+    e(mut j, a64.ubfm(1, 0, 1, 1))
+    e(mut j, 0xB260_0021) // orr x1, x1, #0x100000000
+    e(mut j, a64.lsr_x(2, 0, 3))
+    e(mut j, a64.bfi_x(1, 2, 62, 1))
+    e(mut j, a64.lsr_x(2, 0, 2))
+    e(mut j, a64.bfi_x(1, 2, 63, 1))
+    e(mut j, a64.bfi_x(1, 0, 59, 1))
+    e(mut j, a64.str_x(1, ST, O_CR + f.to_u64() * 8))
+}
+/// The logic of opcode 19: CR bit `t` = `a` op `b`.
+fn cr_logic(mut j: Jit, x: u32, t: u32, a: u32, b: u32) -> bool needs { std.Unsafe } {
+    let (op, not) = match x {
+        257 => (a64.AND, false),
+        129 => (a64.BIC, false),
+        289 => (a64.EOR, true),
+        225 => (a64.AND, true),
+        33 => (a64.ORR, true),
+        449 => (a64.ORR, false),
+        417 => (a64.ORN, false),
+        193 => (a64.EOR, false),
+        _ => return false,
+    }
+    cr_get(mut j, a, 0)
+    cr_get(mut j, b, 1)
+    e(mut j, a64.r3(op, 30, 0, 1))
+    if not { e(mut j, a64.r3(a64.ORN, 30, a64.ZR, 30)) }
+    // The other three bits stay.
+    imm(mut j, 0, 0)
+    for k in 0..4u32 {
+        if k != (t & 3) {
+            cr_get(mut j, (t & 28) + k, 1)
+            e(mut j, a64.r3(a64.ORR | (3 - k) << 10, 0, 0, 1))
+        }
+    }
+    e(mut j, a64.bfm(0, 30, 32 - (3 - (t & 3)) & 31, 0))
+    pack_cr(mut j, t >> 2)
+    j.flags = NOREG
+    true
 }
 
 /// rA = rotl(rS, sh) & mask(mb, me)
@@ -1011,6 +1318,54 @@ fn op31(mut j: Jit, pc: u32, i: u32) -> bool needs { std.Unsafe } {
             done(mut j, ra, d)
             if rc { record(mut j, d) }
         }
+        792 => {
+            let s = src(mut j, rd, 0)
+            let y = src(mut j, rb, 1)
+            let d = dst(ra, 0)
+            e(mut j, a64.r2(a64.SXTW, 0, s))
+            e(mut j, a64.r3(0x9AC0_2800, 2, 0, y)) // asr x2, x0, y: the count is modulo 64 on both sides
+            e(mut j, a64.r3(a64.LSLV, 1, 2, y))
+            e(mut j, a64.r3(a64.SUBS | a64.X, a64.ZR, 1, 0))
+            e(mut j, a64.cset(1, a64.NE))
+            e(mut j, a64.r3(a64.AND | 1 << 22 | 31 << 10, 1, 1, 0)) // and w1, w1, w0, lsr #31
+            e(mut j, a64.str(1, ST, O_CA))
+            j.flags = NOREG
+            e(mut j, a64.mov(d, 2))
+            done(mut j, ra, d)
+            if rc { record(mut j, d) }
+        }
+        19 => {
+            go(mut j, a64.BL, j.s_mfcr)
+            j.flags = NOREG
+            let d = dst(rd, 0)
+            if d != 0 { e(mut j, a64.mov(d, 0)) }
+            done(mut j, rd, d)
+        }
+        144 => {
+            let s = src(mut j, rd, 30)
+            if s != 30 { e(mut j, a64.mov(30, s)) }
+            for f in 0..8u32 {
+                if (i >> (19 - f) & 1) != 0 {
+                    e(mut j, a64.ubfm(0, 30, 28 - f * 4, 31 - f * 4))
+                    pack_cr(mut j, f)
+                }
+            }
+            j.flags = NOREG
+        }
+        1014 => {
+            // The interpreter has something to say about it if there is no data cache.
+            let sites: Vec<u64> = []
+            e(mut j, a64.ldr(0, ST, O_SPR + 1008 * 4))
+            sites.push(hole(mut j, a64.tbz(0, 14)))
+            address(mut j, i, true, false)
+            logic_imm(mut j, a64.ANDI, a64.AND, 1, 1, 0xFFFF_FFE0)
+            for k in 0..4u32 {
+                if k != 0 { e(mut j, a64.imm12(a64.ADDI, 1, 1, 8)) }
+                sites.push(mark_site(mut j))
+                e(mut j, a64.r3(0xF820_4800, a64.ZR, MEM, 1))
+            }
+            j.far.push(.Interps { sites, back: j.p, pc, inst: i, forms: j.forms, after: FP })
+        }
         824 => {
             let s = src(mut j, rd, 0)
             let d = dst(ra, 0)
@@ -1052,6 +1407,14 @@ fn op31(mut j: Jit, pc: u32, i: u32) -> bool needs { std.Unsafe } {
                 supervisor(mut j, pc, i)
                 let d = dst(rd, 0)
                 e(mut j, a64.ldr(d, ST, O_SPR + n.to_u64() * 4))
+                done(mut j, rd, d)
+                return true
+            }
+            if op == 339 && n == 1 {
+                e(mut j, a64.ldr(0, ST, O_XER))
+                e(mut j, a64.ldr(1, ST, O_CA))
+                let d = dst(rd, 0)
+                e(mut j, a64.r3(a64.ORR | 29 << 10, d, 0, 1))
                 done(mut j, rd, d)
                 return true
             }
@@ -1352,7 +1715,12 @@ fn emit(mut j: Jit, pc: u32, i: u32, n: u32) -> bool needs { std.Unsafe } {
                     return true
                 }
                 16 | 528 => return end_with_interp(mut j, pc, i, n),
-                _ => fallback(mut j, pc, i, FP),
+                0 => {
+                    e(mut j, a64.ldr_x(0, ST, O_CR + (i >> 18 & 7).to_u64() * 8))
+                    e(mut j, a64.str_x(0, ST, O_CR + (i >> 23 & 7).to_u64() * 8))
+                    j.flags = NOREG
+                }
+                x => if !cr_logic(mut j, x, rd, ra, i >> 11 & 31) { fallback(mut j, pc, i, FP) },
             }
         }
         20 => {
@@ -1421,6 +1789,14 @@ fn emit(mut j: Jit, pc: u32, i: u32, n: u32) -> bool needs { std.Unsafe } {
                 e(mut j, a64.str(s, ST, O_SPR + (ra | (i >> 11 & 31) << 5).to_u64() * 4))
                 exit_to(mut j, pc + 4, n) // a guess about a GQR may be wrong from here on
                 return true
+            } else if x == 467 && (i >> 11 & 0x3FF) == 32 {
+                let s = src(mut j, rd, 0)
+                e(mut j, a64.ubfm(1, s, 29, 29))
+                e(mut j, a64.str(1, ST, O_CA))
+                logic_imm(mut j, a64.ANDI, a64.AND, 0, s, 0xDFFF_FFFF)
+                e(mut j, a64.str(0, ST, O_XER))
+                exit_to(mut j, pc + 4, n)
+                return true
             } else if x == 4 {
                 return end_with_interp(mut j, pc, i, n)
             } else if !op31(mut j, pc, i) {
@@ -1436,14 +1812,24 @@ fn emit(mut j: Jit, pc: u32, i: u32, n: u32) -> bool needs { std.Unsafe } {
         }
         48 | 49 | 50 | 51 | 52 | 53 | 54 | 55 => float_access(mut j, pc, i, op - 48 >> 1, false, (op & 1) != 0),
         56 | 57 | 60 | 61 => quant_access(mut j, pc, i, n),
-        4 => if !paired(mut j, i) { fallback(mut j, pc, i, result_form(i)) },
+        4 => if !paired(mut j, pc, i) { fallback(mut j, pc, i, result_form(i)) },
         59 => if !scalar_arith(mut j, pc, i, true) { fallback(mut j, pc, i, result_form(i)) },
         63 => {
             let x5 = i >> 1 & 31
             let ok = if x5 >= 18 { scalar_arith(mut j, pc, i, false) } else { scalar_misc(mut j, i) }
             if !ok { fallback(mut j, pc, i, result_form(i)) }
         }
-        23 => fallback(mut j, pc, i, FP),
+        23 => {
+            let s = src(mut j, rd, 0)
+            let y = src(mut j, i >> 11 & 31, 1)
+            let d = dst(ra, 0)
+            let m = rot_mask(i >> 6 & 31, i >> 1 & 31)
+            e(mut j, a64.r3(a64.SUB, 1, a64.ZR, y))
+            e(mut j, a64.r3(a64.RORV, d, s, 1))
+            if m != 0xFFFF_FFFF { logic_imm(mut j, a64.ANDI, a64.AND, d, d, m) }
+            done(mut j, ra, d)
+            if (i & 1) != 0 { record(mut j, d) }
+        }
         _ => {
             if op >= 32 && op < 46 {
                 if int_access(i) is .Some(a) { access(mut j, pc, i, false, a) }
@@ -1544,10 +1930,10 @@ fn emit_far(mut j: Jit, f: Far) needs { std.Unsafe } {
             fallback(mut j, pc, inst, after)
             go(mut j, a64.B, back)
         }
-        .Interps { sites, back, pc, inst, forms } => {
+        .Interps { sites, back, pc, inst, forms, after } => {
             for site in sites { patch(site, j.p) }
             j.forms = forms
-            fallback(mut j, pc, inst, FP)
+            fallback(mut j, pc, inst, after)
             go(mut j, a64.B, back)
         }
         .Leave { site, n, forms } => {
@@ -1729,6 +2115,13 @@ fn build_stubs(mut j: Jit) needs { std.Unsafe, Host } {
     j.s_interp = callback_stub(mut j, 0, [a64.mov(2, 0), a64.mov(3, 1)])
     j.s_load = callback_stub_value(mut j)
     j.s_store = callback_stub(mut j, 2, [a64.mov(3, 2), a64.mov(4, 0), a64.mov(2, 1)])
+    j.s_mfcr = j.p
+    imm(mut j, 0, 0)
+    for b in 0..32u32 {
+        cr_get(mut j, b, 1)
+        e(mut j, a64.r3(a64.ORR | (31 - b) << 10, 0, 0, 1))
+    }
+    e(mut j, a64.RET)
     j.start = j.p
     Host.code_writable(0)
     Host.code_flush(j.base, j.p - j.base)
@@ -1746,7 +2139,7 @@ pub fn Jit.new(c: Cpu) -> Jit needs { std.Unsafe, Host, Sym } fails { BootError 
     put64(c, O_CB + 8, std.ffi.CFn.raw(Sym.load()))
     put64(c, O_CB + 16, std.ffi.CFn.raw(Sym.store()))
     let j = Jit {
-        c, base, p: base, start: 0, enter: 0, leave: 0, link_exit: 0, dispatch: 0, s_interp: 0, s_load: 0, s_store: 0,
+        c, base, p: base, start: 0, enter: 0, leave: 0, link_exit: 0, dispatch: 0, s_interp: 0, s_load: 0, s_store: 0, s_mfcr: 0,
         links: [], blocks: Map.new(), variants: Map.new(), far: [], first: 0, real: 0, text: 0, mmu: false, ending: false, forms: [0; 32], flags: NOREG, fpflags: false,
         fpu_ok: false, gqr: [NOREG; 8], compiled: 0, idle: SpIdle.new()
     }
