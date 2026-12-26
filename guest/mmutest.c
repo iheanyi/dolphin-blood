@@ -11,6 +11,7 @@ static void exi_imm(u32 v, int n) { EXI[4] = v; EXI[3] = ((n - 1) << 4) | (1 << 
 static void uart(const char *s) {
   EXI[0] = (2 << 7) | (3 << 4);
   exi_imm(0xA0010000, 4);
+  for (; s[0] && s[1] && s[2] && s[3]; s += 4) exi_imm((u32)(u8)s[0] << 24 | (u8)s[1] << 16 | (u8)s[2] << 8 | (u8)s[3], 4);
   for (; *s; s++) exi_imm((u32)(u8)*s << 24, 1);
   exi_imm((u32)'\r' << 24, 1);
   EXI[0] = 0;
@@ -50,6 +51,7 @@ void handler(void) {
   u32 v[5] = {vec, srr0, srr1, vec == 0x300 || vec == 0x600 ? dar : 0, vec == 0x300 ? dsisr : 0};
   for (int k = 0; k < 5; k++) history = (history ^ v[k]) * 16777619;
   if (leave_user) FRAME[1] &= ~0x4000;
+  if (vec == 0xF00) mtspr(952, 0);
   if (pager && (vec == 0x300 || vec == 0x400) && pager(vec == 0x300 ? dar : srr0, vec == 0x300 && (dsisr & 0x02000000))) return;
   if (resume) { FRAME[0] = resume; resume = 0; return; }
   if (vec < 0x900 && vec != 0x500) FRAME[0] += 4;
@@ -111,7 +113,9 @@ static const op_fn ops[] = {o_lwz, o_lhz, o_lha, o_lbz, o_lwzu, o_lhau, o_lbzu, 
 #define OPS (sizeof ops / sizeof *ops)
 
 static u32 sum(u32 at, u32 n) { u32 h = 0x811C9DC5; for (u32 k = 0; k < n; k += 4) h = (h ^ MEM32(at + k)) * 16777619; return h; }
-static void fill(u32 at, u32 n, u32 v) { for (u32 k = 0; k < n; k += 4) MEM32(at + k) = v + k * 0x01010101; }
+// Not a NaN or a denormal if it is loaded as a single.
+#define NUM(v) (((v) & 0xBFFFFFFF) | 0x20000000)
+static void fill(u32 at, u32 n, u32 v) { for (u32 k = 0; k < n; k += 4) MEM32(at + k) = NUM(v + k * 0x01010101); }
 
 // ---- Page tables: 64 KiB at 0xF00000, frames from 0xA00000 ----
 #define TABLE 0x80F00000
@@ -128,7 +132,7 @@ static void paging(void) { for (u32 k = 0; k < 0x10000; k += 4) MEM32(TABLE + k)
 // A site that sees every kind of memory.
 static __attribute__((noinline)) u32 walk(u32 ea, u32 n, u32 step) {
   u32 h = 0;
-  for (u32 k = 0; k < n; k++) { u32 a = ea + k * step; h = h * 33 + MEM32(a); MEM32(a) = h; h += *(volatile u8 *)(a + 5); *(volatile u16 *)(a + 10) = h; }
+  for (u32 k = 0; k < n; k++) { u32 a = ea + k * step; h = h * 33 + MEM32(a); MEM32(a) = NUM(h); h += *(volatile u8 *)(a + 5); *(volatile u16 *)(a + 10) = h; }
   return h;
 }
 
@@ -159,7 +163,7 @@ static void stress(u32 base, u32 sid, u32 rounds, int faults) {
   vbase = base; vsid = sid; next_frame = pages_in = 0;
   paging();
   for (int k = 0; k < VFRAMES; k++) frame_of[k] = 0;
-  for (u32 k = 0; k < VPAGES * 0x1000; k += 4) MEM32(0x80B00000 + k) = k * 0x9E3779B1;
+  for (u32 k = 0; k < VPAGES * 0x1000; k += 4) MEM32(0x80B00000 + k) = NUM(k * 0x9E3779B1);
   if (faults) pager = page_in; else for (u32 k = 0; k < VPAGES; k++) map(sid, base + k * 0x1000, 0xB00000 + k * 0x1000, 0, k % 5 == 0, 0);
   clear();
   u32 h = 0;

@@ -77,11 +77,15 @@ compare('disc', ref('disc.txt.gz'), run(dol('disctest.iso')), slack=20)
 late = {f'd{k:04x}' for k in [*range(0x122E, 0x1232), *range(0x1234, 0x1238), *range(0x1242, 0x1246), *range(0x1247, 0x124A), 0x1306, 0x2001, 0x2002, 0x2004, 0x2005, 0x200D, 0x200E, *range(0x2011, 0x2027, 3)]}
 for name, args in ('off', []), ('on', ['--mmu']):
     jit, interp = bench(ref(f'mmu_{name}_jit.txt.gz')), bench(ref(f'mmu_{name}_int.txt.gz'))
+    runs = []
     for how in [], ['--interp']:
         got = bench(run('--fields', 100, *args, *how, dol('mmutest.dol')))
+        runs.append(got)
         bad = sorted(k for k in interp if got.get(k) not in (interp[k], jit.get(k)))
         report(f'MMU {name}' + (', interpreter' if how else ''), len(interp) == 1121 and set(bad) <= late,
                f"{len(interp)} results, {sum(got.get(k) == v for k, v in interp.items())} as Dolphin's interpreter, {len(bad)} as neither {[k for k in bad if k not in late][:6]}")
+    t = run(*args, '--lockstep', 15000000, dol('mmutest.dol'))
+    report(f'MMU {name}, translator against interpreter', runs[0] == runs[1] and 'lockstep ok' in t, t.strip().splitlines()[-1][:120])
 a, b = lines(ref('gx.txt.gz')), lines(run(dol('gxtest.dol')))
 bad = sorted(k for k in a if a[k] != b.get(k))
 report('graphics', len(a) == 12500 and len(bad) <= 2, f'{len(a)} hashes, {len(bad)} differ {bad[:6]} (2 known)')

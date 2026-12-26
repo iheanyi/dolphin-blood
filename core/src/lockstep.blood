@@ -93,5 +93,6 @@ pub fn lockstep(mut j: Jit, b: Cpu, blocks: u64) -> bool needs { std.Unsafe, Hos
         if differs(a, b, pc, used) { return false }
         if done % 0x40000 == 0 && ram_differs(a, b) { return false }
     }
+    std.sys.Stdio.eprintln("compared $done blocks, up to pc ${hex(get(a, O_PC).to_u64())}")
     !ram_differs(a, b)
 }
