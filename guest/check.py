@@ -70,6 +70,9 @@ for region in 'ntsc', 'pal':
     # Three results depend on the time of day, and one timing on when the machine started.
     compare(f'devices, {region}', ref(f'io_{region}.txt.gz'), got, known=('d0164', 'd0165', 'd0166'), slack=1)
 # Seek times depend on where the last read ended to the nearest sector, hence the slack.
+# The discs aren't in the repository, only the programs on them.
+for args in [('disctest.dol', 'disctest.iso'), ('swaptest.dol', 'swap0.iso', 'E', '0'), ('swaptest.dol', 'swap1.iso', 'E', '1'), ('cheattest.dol', 'cheattest.iso', 'E')] + [('boottest.dol', f'boot{r}.iso', r) for r in 'EJP']:
+    subprocess.run([sys.executable, 'mkdisc.py', 'apploader.bin', *args], cwd=here, check=True, stdout=subprocess.DEVNULL)
 compare('disc', ref('disc.txt.gz'), run(dol('disctest.iso')), slack=20)
 purged = os.path.join(tmp, 'purge.wia')
 open(purged, 'wb').write(mkwia.build(open(dol('disctest.iso'), 'rb').read()))

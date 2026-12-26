@@ -30,12 +30,12 @@ static void stubs(void) {
     asm volatile("dcbst 0,%0; sync; icbi 0,%0; sync; isync" : : "r"(STUB + k * 8));
   }
 }
-// Waits while calling the functions, so that they are compiled when a code changes them.
+// Waits while calling all the functions, so that they are compiled when a code changes them.
 __attribute__((noinline)) static void fields(int n) {
   u32 sum = 0;
   while (n--) {
-    while (LINE < 100) sum = call(n & 3, sum);
-    while (LINE >= 100) sum = call(n & 3, sum);
+    while (LINE < 100) for (int k = 0; k < 4; k++) sum = call(k, sum);
+    while (LINE >= 100) for (int k = 0; k < 4; k++) sum = call(k, sum);
   }
   BUF[0x1000] = sum;
 }

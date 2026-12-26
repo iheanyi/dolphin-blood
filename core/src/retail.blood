@@ -40,7 +40,7 @@ const RT_GAMES: [(u32, str); 16] = [
 ]
 
 /// The RT_ flags of the game `id`, its six-character code.
-pub fn game_flags_of(id: str) -> u32 {
+pub fn rt_game_flags_of(id: str) -> u32 {
     let b = std.bytes.of_str(id)
     if b.len() != 6 { return 0 }
     let flags: u32 = 0
@@ -63,8 +63,8 @@ pub fn game_flags_of(id: str) -> u32 {
 }
 
 /// The code of the game in memory, such as "GALE01"; empty for a program that isn't a disc's.
-pub fn game_id(c: Cpu) -> str needs { std.Unsafe } {
+pub fn rt_game_id(c: Cpu) -> str needs { std.Unsafe } {
     if !has_disc(c) { return "" }
     std.text.from_utf8_lossy(bytes_at(host(c, 0x8000_0000), 6))
 }
-pub fn game_flags(c: Cpu) -> u32 needs { std.Unsafe } { game_flags_of(game_id(c)) }
+pub fn rt_game_flags(c: Cpu) -> u32 needs { std.Unsafe } { rt_game_flags_of(rt_game_id(c)) }

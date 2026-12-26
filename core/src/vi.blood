@@ -38,7 +38,7 @@ fn vi_reset(c: Cpu, pal: bool) needs { std.Unsafe } {
 }
 
 /// Plugs in a component cable, with which many games offer progressive scan, often only if B is held as they start.
-pub fn set_component(c: Cpu, on: bool) needs { std.Unsafe } { w16(c, 0x206E, r16(c, 0x206E) & ~1u32 | (if on { 1 } else { 0 })) }
+pub fn rt_set_component(c: Cpu, on: bool) needs { std.Unsafe } { w16(c, 0x206E, r16(c, 0x206E) & ~1u32 | (if on { 1 } else { 0 })) }
 
 /// Cycles per half line. The width is in samples of a 27 or 54 MHz clock.
 @overflow(wrap)

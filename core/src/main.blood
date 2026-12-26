@@ -62,7 +62,7 @@ pub fn power_on(pal: bool) -> Cpu needs { std.Unsafe, Host, Pool } fails { BootE
     for v in [0x300u32, 0x800, 0xC00] { wr32(c, 0x8000_0000 | v, 0x4C00_0064) }
     wr32(c, 0x8000_00CC, if pal { 1 } else { 0 })
     hw_reset(c, pal)
-    set_clock(c, get(c, X_CLOCK))
+    rt_set_clock(c, get(c, X_CLOCK))
     c
 }
 
@@ -355,27 +355,29 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             // Drawing threads: as many as suit this computer unless told; 0 draws on the machine's own.
             if (threads ?? 1) != 0 { gpu_threads(c, threads ?? 0) }
             if sram != "" { load_sram(c, std.sys.Fs.read(sram) catch { _ => std.bytes.of_str("") }) }
-            if clock != 0 { set_clock(c, clock) }
-            set_language(c, language)
-            set_component(c, component)
+            if clock != 0 { rt_set_clock(c, clock) }
+            rt_set_language(c, language)
+            rt_set_component(c, component)
             set_pad(c, 0, held.0, held.1, 0)
             for n in 0..2u64 {
                 if cards[n] != "" && !use_card(c, n.to_u32(), cards[n]) { std.sys.Stdio.eprintln("could not use the memory card ${cards[n]}") }
             }
             for f in imports {
-                if !add_save(c, 0, std.sys.Fs.read(f) catch { _ => std.bytes.of_str("") }) { std.sys.Stdio.eprintln("could not add the save $f to the card") }
+                if !rt_add_save(c, 0, std.sys.Fs.read(f) catch { _ => std.bytes.of_str("") }) { std.sys.Stdio.eprintln("could not add the save $f to the card") }
             }
-            if other != "" && !disc_other(c, other) { std.sys.Stdio.eprintln("could not use the disc $other") }
+            if other != "" && !rt_disc_other(c, other) { std.sys.Stdio.eprintln("could not use the disc $other") }
             if resume != "" && !load_state(c, std.sys.Fs.read(resume) catch { _ => std.bytes.of_str("") }) {
                 std.sys.Stdio.eprintln("could not load the state $resume")
                 return 1
             }
+            let codes = rt_cheats_read(if cheats == "" { "" } else { std.text.from_utf8_lossy(std.sys.Fs.read(cheats) catch { _ => std.bytes.of_str("") }) })
             if interp {
                 let sound: Vec<u8> = []
                 let heard: u32 = 0
                 let f: u32 = 0
                 while !stopped(c) && (fields == 0 || f < fields) {
                     f += 1
+                    rt_cheats_run(c, mut codes)
                     run_interp(c, f)
                     heard = take_sound(c, A_FRAMES, A_RING, heard, mut sound)
                 }
@@ -420,13 +422,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                     let music: Vec<u8> = []
                     let played: u32 = 0
                     let f = get(c, H_FRAMES)
-                    let codes = cheats_read(if cheats == "" { "" } else { std.text.from_utf8_lossy(std.sys.Fs.read(cheats) catch { _ => std.bytes.of_str("") }) })
                     while !stopped(c) && (fields == 0 || f < fields) {
                         let now = held.0
                         for q in presses { if f >= q.0 && f < q.0 + q.1 { now = q.2 } }
                         set_pad(c, 0, now, held.1, 0)
                         f += 1
-                        cheats_run(c, mut codes)
+                        rt_cheats_run(c, mut codes)
                         run_jit(mut j, f)
                         heard = take_sound(c, A_FRAMES, A_RING, heard, mut sound)
                         played = take_sound(c, D_FRAMES, D_RING, played, mut music)
@@ -440,8 +441,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                 std.sys.Stdio.eprintln("${j.compiled} blocks, ${(j.p - j.base) / 1024} KiB of code")
             }
             if sram != "" { std.sys.Fs.write(sram, save_sram(c)) catch { _ => std.sys.Stdio.eprintln("could not write $sram") } }
-            if exports != "" { for f in 0..CARD_FILES {
-                let gci = get_save(c, 0, f)
+            if exports != "" { for f in 0..RT_CARD_FILES {
+                let gci = rt_get_save(c, 0, f)
                 if gci.len() != 0 { std.sys.Fs.write("$exports$f.gci", gci) catch { _ => std.sys.Stdio.eprintln("could not write $exports$f.gci") } }
             } }
             gpu_finish(c)

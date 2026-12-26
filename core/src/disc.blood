@@ -62,11 +62,11 @@ pub fn di_reset(c: Cpu) needs { std.Unsafe } {
     w32(c, 0x6000, 0)
     w32(c, 0x6004, if has_disc(c) { 4 } else { 1 }) // closing the lid leaves an interrupt pending
     w32(c, 0x6024, 1)
-    di_size(c)
+    rt_di_size(c)
 }
 
 /// Works out where reads fail because the disc ends.
-fn di_size(c: Cpu) needs { std.Unsafe } {
+fn rt_di_size(c: Cpu) needs { std.Unsafe } {
     let size = get64(c, B_SIZE)
     let end = if size <= MINI_DVD || get64(c, B_EXACT) == 0 { MINI_DVD } else if size <= 4_699_979_776 { 4_699_979_776u64 } else { 8_511_160_320 }
     put64(c, D_END, end)
@@ -74,7 +74,7 @@ fn di_size(c: Cpu) needs { std.Unsafe } {
 
 /// Restarts the drive itself, which forgets the disc's ID, its streaming setup and its read-ahead. The
 /// registers here and any transfer under way stay as they are. `spin` starts the motor again.
-pub fn di_restart(c: Cpu, spin: bool) needs { std.Unsafe } {
+pub fn rt_di_restart(c: Cpu, spin: bool) needs { std.Unsafe } {
     for f in [D_STREAM, D_LASTTRACK, D_DTK, D_TRACKLEN, D_NEXTLEN, D_DTKLEN, D_BLOCKS, D_ERR] { put(c, f, 0) }
     for f in [D_AUDIOAT, D_TRACK, D_NEXT, D_BUFSTART, D_BUFEND, D_BUFT0, D_BUFT1] { put64(c, f, 0) }
     put(c, D_STATE, if !has_disc(c) { DS_OPEN } else if spin { DS_NOID } else { DS_CHANGED })
@@ -187,7 +187,7 @@ fn di_command(c: Cpu) needs { std.Unsafe, Pool } {
         0xE3 => {
             if state == DS_READY || state == DS_FRESH || state == DS_NOID { put(c, D_STATE, DS_STOPPED) }
             // Bit 17 opens the lid, unless bit 20 stops the drive for good.
-            disc_stopped(c, (cmd >> 17 & 1) != 0 && (cmd >> 20 & 1) == 0)
+            rt_disc_stopped(c, (cmd >> 17 & 1) != 0 && (cmd >> 20 & 1) == 0)
             TC
         }
         0xE4 => if !di_ready(c) { DE } else if state == DS_READY { di_fail(c, 0x52402) } else {
@@ -337,7 +337,7 @@ fn di_read(c: Cpu, at: u64, want: u32) -> u32 needs { std.Unsafe, Pool } {
     put(c, D_READTO, r32(c, 0x6014))
     put(c, D_READLEFT, len.to_u32())
     put64(c, D_READAT, at)
-    blob_ahead(c, at, len)
+    rt_blob_ahead(c, at, len)
     end_slice(c)
     0
 }
@@ -370,7 +370,7 @@ fn di_chunk(c: Cpu) needs { std.Unsafe, Pool } {
     put64(c, D_READAT, at + part.to_u64())
     put(c, D_READTO, to + part)
     put(c, D_READLEFT, left - part)
-    blob_ahead(c, at + part.to_u64(), (left - part).to_u64())
+    rt_blob_ahead(c, at + part.to_u64(), (left - part).to_u64())
     if last {
         di_finish(c, if ok { TC } else { DE })
     } else if ok {
@@ -448,7 +448,7 @@ fn dtk_step(c: Cpu) needs { std.Unsafe, Pool } {
             n += 1
         }
         put(c, D_DTKLEN, n * 32)
-        blob_ahead(c, get64(c, D_DTKAT), 0x4000)
+        rt_blob_ahead(c, get64(c, D_DTKAT), 0x4000)
     }
     put(c, D_BLOCKS, n)
     put64(c, D_TDTK, get64(c, D_TDTK) + (n * 28).to_u64() * ai_period(c))
@@ -458,7 +458,7 @@ fn dtk_step(c: Cpu) needs { std.Unsafe, Pool } {
 @overflow(wrap)
 pub fn di_poll(c: Cpu, now: u64) -> u64 needs { std.Unsafe, Pool } {
     let next = now + MAX_SLICE
-    let swap = swap_poll(c, now)
+    let swap = rt_swap_poll(c, now)
     if swap != 0 { next = std.num.min(next, now + swap) }
     let t = get64(c, D_TCMD)
     if t != 0 {

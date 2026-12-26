@@ -50,7 +50,7 @@ const PIPELINE: [(u64, u64); 11] = [
 /// Starts `n` workers, or a number that suits this computer if `n` is 0.
 @overflow(wrap)
 pub fn gpu_threads(c: Cpu, n: u32) needs { std.Unsafe, Host, Pool, PoolSym } {
-    read_thread(c)
+    rt_read_thread(c)
     let count = if n != 0 { std.num.min(n, MOST) } else { limit(Pool.cpus().to_i32() - 3, 0, 7).to_u32() }
     if count == 0 { return }
     let q = Host.zeroed(Q_BLOCKS + BLOCK * count.to_u64())

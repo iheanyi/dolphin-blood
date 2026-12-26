@@ -15,12 +15,12 @@ const B_COUNT: u64 = DISC + 48
 const B_RAW: u64 = DISC + 56 // WIA/RVZ raw data entries
 const B_RAWS: u64 = DISC + 64
 const B_CACHE: u64 = DISC + 72 // decoded blocks, see `retail_disc.blood`
-const B_SLOTS: u64 = DISC + 80 // how many
+const RT_B_SLOTS: u64 = DISC + 80 // how many
 const B_PACK: u64 = DISC + 88 // WIA/RVZ compression method
 const B_PROPS: u64 = DISC + 96 // and its LZMA properties byte
 const B_EXACT: u64 = DISC + 104 // the image records the disc's true size
-const B_CLOCK: u64 = DISC + 112 // counts uses of the cache
-const B_ASKED: u64 = DISC + 120 // end of what the reader was asked to page in
+const RT_B_CLOCK: u64 = DISC + 112 // counts uses of the cache
+const RT_B_ASKED: u64 = DISC + 120 // end of what the reader was asked to page in
 
 const K_ISO: u64 = 1
 const K_CISO: u64 = 2
@@ -69,7 +69,7 @@ pub fn blob_open(c: Cpu, p: u64, len: u64) -> bool needs { std.Unsafe, Host } {
     if !is_disc(p, len) { return false }
     put64(c, B_LEN, len)
     put64(c, B_SIZE, len)
-    for k in [B_CLOCK, B_ASKED] { put64(c, k, 0) }
+    for k in [RT_B_CLOCK, RT_B_ASKED] { put64(c, k, 0) }
     put64(c, B_EXACT, 1)
     let kind = match ld32(p) {
         0x4F53_4943 => K_CISO,
@@ -117,7 +117,7 @@ fn gcz_open(c: Cpu, p: u64, len: u64) -> bool needs { std.Unsafe, Host } {
     put64(c, B_SIZE, ld64(p + 16))
     put64(c, B_BLOCK, size)
     put64(c, B_COUNT, n)
-    cache_open(c, size)
+    rt_cache_open(c, size)
 }
 
 @overflow(wrap)
@@ -143,7 +143,7 @@ fn wia_open(c: Cpu, p: u64, len: u64) -> bool needs { std.Unsafe, Host } {
     put64(c, B_COUNT, groups)
     let a = Host.zeroed(raws * 24 + 8)
     let b = Host.zeroed(groups * each + 8)
-    if a == 0 || b == 0 || !cache_open(c, chunk) { return false }
+    if a == 0 || b == 0 || !rt_cache_open(c, chunk) { return false }
     put64(c, B_RAW, a)
     put64(c, B_TABLE, b)
     let r = wia_unpack(c, b64(h + 0xB8), b32(h + 0xC0).to_u64(), raws * 24, pack, 0, 0)
@@ -215,7 +215,7 @@ pub fn blob_read(c: Cpu, off: u64, n: u64, dst: u64) -> bool needs { std.Unsafe,
                         return false
                     }
                 } else {
-                    let from = block_get(c, k, off + done)
+                    let from = rt_block_get(c, k, off + done)
                     if from == 0 { return false }
                     mem_copy(dst + done, from + at, part)
                 }
@@ -264,7 +264,7 @@ fn wia_read(c: Cpu, off: u64, n: u64, dst: u64) -> bool needs { std.Unsafe, Pool
             at += part
             continue
         }
-        let g = wia_find(c, at)
+        let g = rt_wia_find(c, at)
         if g.end <= at { return false }
         let part = std.num.min(g.end, end) - at
         let inside = at - g.start
@@ -274,7 +274,7 @@ fn wia_read(c: Cpu, off: u64, n: u64, dst: u64) -> bool needs { std.Unsafe, Pool
             if g.len < g.end - g.start || g.from + g.len > get64(c, B_LEN) { return false }
             mem_copy(to, get64(c, B_FILE) + g.from + inside, part)
         } else {
-            let p = block_get(c, g.id, at)
+            let p = rt_block_get(c, g.id, at)
             if p == 0 { return false }
             mem_copy(to, p + inside, part)
         }
@@ -288,7 +288,7 @@ fn wia_read(c: Cpu, off: u64, n: u64, dst: u64) -> bool needs { std.Unsafe, Pool
 
 /// The group that holds disc offset `at`; `end` is 0 if there is none.
 @overflow(wrap)
-fn wia_find(c: Cpu, at: u64) -> Group needs { std.Unsafe } {
+fn rt_wia_find(c: Cpu, at: u64) -> Group needs { std.Unsafe } {
     let none = Group { id: 0, start: 0, end: 0, base: 0, from: 0, len: 0, pack: 0, packed: 0, plain: true }
     let rvz = get64(c, B_KIND) == K_RVZ
     let chunk = get64(c, B_BLOCK)
@@ -319,8 +319,8 @@ fn wia_find(c: Cpu, at: u64) -> Group needs { std.Unsafe } {
 
 /// Decodes the group that holds disc offset `at` to `dst`.
 @overflow(wrap)
-fn wia_block(c: Cpu, at: u64, dst: u64) -> bool needs { std.Unsafe } {
-    let g = wia_find(c, at)
+fn rt_wia_block(c: Cpu, at: u64, dst: u64) -> bool needs { std.Unsafe } {
+    let g = rt_wia_find(c, at)
     let full = g.end - g.start
     let v = wia_unpack(c, g.from, g.len, full, g.pack, g.packed, g.base)
     if v.len() != full { return false }

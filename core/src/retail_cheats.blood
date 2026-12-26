@@ -8,19 +8,19 @@
 ///     $Name of the code
 ///
 /// and the same under [ActionReplay] and [ActionReplay_Enabled]. Encrypted Action Replay codes, the ones with
-/// dashes, aren't read. The front end keeps the `Cheats` and calls `cheats_run` once per field.
+/// dashes, aren't read. The front end keeps the `RtCheats` and calls `rt_cheats_run` once per field.
 namespace gekko
 
-const GECKO_AT: u32 = 0x8000_1800 // the handler, then the codes, up to GECKO_END
-const GECKO_END: u32 = 0x8000_3000
-const GECKO_MARK: u32 = 0xD01F_1BAD
+const RT_GECKO_AT: u32 = 0x8000_1800 // the handler, then the codes, up to RT_GECKO_END
+const RT_GECKO_END: u32 = 0x8000_3000
+const RT_GECKO_MARK: u32 = 0xD01F_1BAD
 
-pub struct Cheat { name: str, gecko: bool, on: bool, lines: Vec<(u32, u32)> }
-pub struct Cheats { list: Vec<Cheat>, installed: bool }
+pub struct RtCheat { name: str, gecko: bool, on: bool, lines: Vec<(u32, u32)> }
+pub struct RtCheats { list: Vec<RtCheat>, installed: bool }
 
 /// Reads the codes in `text`, with those switched on that it says are.
-pub fn cheats_read(text: str) -> Cheats {
-    let ch = Cheats { list: [], installed: false }
+pub fn rt_cheats_read(text: str) -> RtCheats {
+    let ch = RtCheats { list: [], installed: false }
     let enabled: Vec<(str, bool)> = []
     let section = ""
     for raw in text.split("\n") {
@@ -33,21 +33,21 @@ pub fn cheats_read(text: str) -> Cheats {
         let gecko = section == "[Gecko]" || section == "[Gecko_Enabled]"
         if section == "[Gecko]" || section == "[ActionReplay]" {
             if l.starts_with("$") || l.starts_with("+$") {
-                ch.list.push(Cheat { name: cheat_name(l, gecko), gecko, on: l.starts_with("+"), lines: [] })
+                ch.list.push(RtCheat { name: rt_cheat_name(l, gecko), gecko, on: l.starts_with("+"), lines: [] })
             } else if ch.list.len() != 0 {
                 let w: Vec<str> = []
                 for p in l.split(" ") { if p.len() != 0 { w.push(p.clone()) } }
                 if w.len() >= 2 && w[0].len() == 8 && w[1].len() == 8 { ch.list[ch.list.len() - 1].lines.push((base16(w[0]), base16(w[1]))) }
             }
         } else if (section == "[Gecko_Enabled]" || section == "[ActionReplay_Enabled]") && l.starts_with("$") {
-            enabled.push((cheat_name(l, gecko), gecko))
+            enabled.push((rt_cheat_name(l, gecko), gecko))
         }
     }
     for e in enabled { for k in 0..ch.list.len() { if ch.list[k].name == e.0 && ch.list[k].gecko == e.1 { ch.list[k].on = true } } }
     ch
 }
 /// The name after the `$`, without the author that Gecko codes give in brackets.
-fn cheat_name(l: str, gecko: bool) -> str {
+fn rt_cheat_name(l: str, gecko: bool) -> str {
     let out: Vec<u8> = []
     let from = false
     for b in std.bytes.of_str(l) {
@@ -60,54 +60,54 @@ fn cheat_name(l: str, gecko: bool) -> str {
 
 /// Host address of guest RAM at `a`, or 0.
 @overflow(wrap)
-fn cheat_ram(c: Cpu, a: u32, n: u32) -> u64 needs { std.Unsafe } {
+fn rt_cheat_ram(c: Cpu, a: u32, n: u32) -> u64 needs { std.Unsafe } {
     let top = a >> 28
     if (top != 8 && top != 12) || (a & 0x0FFF_FFFF) > RAM_SIZE - n { 0 } else { host(c, a) }
 }
 @overflow(wrap)
-fn cheat_get(c: Cpu, a: u32, n: u32) -> u32 needs { std.Unsafe } {
-    let p = cheat_ram(c, a, n)
+fn rt_cheat_get(c: Cpu, a: u32, n: u32) -> u32 needs { std.Unsafe } {
+    let p = rt_cheat_ram(c, a, n)
     if p == 0 { return 0 }
     match n {
         1 => ld8(p).to_u32(),
-        2 => be16_at(p),
+        2 => rt_be16_at(p),
         _ => ld32(p).swap_bytes(),
     }
 }
 @overflow(wrap)
-fn cheat_put(c: Cpu, a: u32, n: u32, v: u32) needs { std.Unsafe } {
-    let p = cheat_ram(c, a, n)
+fn rt_cheat_put(c: Cpu, a: u32, n: u32, v: u32) needs { std.Unsafe } {
+    let p = rt_cheat_ram(c, a, n)
     if p == 0 { return }
-    let was = cheat_get(c, a & ~3u32, 4)
+    let was = rt_cheat_get(c, a & ~3u32, 4)
     match n {
         1 => st8(p, v.to_u8()),
         2 => be16_to(p, v),
         _ => st32(p, v.swap_bytes()),
     }
-    if cheat_get(c, a & ~3u32, 4) != was { cheat_changed(c, a & ~3u32) }
+    if rt_cheat_get(c, a & ~3u32, 4) != was { rt_cheat_changed(c, a & ~3u32) }
 }
 /// Memory at `a` has a new value: compiled code is dropped if some came from there.
 @overflow(wrap)
-fn cheat_changed(c: Cpu, a: u32) needs { std.Unsafe } { if ld8(mmu_line(c, a & 0x0FFF_FFFF)) != 0 { mmu_flush(c) } }
+fn rt_cheat_changed(c: Cpu, a: u32) needs { std.Unsafe } { if ld8(mmu_line(c, a & 0x0FFF_FFFF)) != 0 { mmu_flush(c) } }
 
 /// Runs the codes that are on. Between slices only.
-pub fn cheats_run(c: Cpu, mut ch: Cheats) needs { std.Unsafe, Host, Pool } {
+pub fn rt_cheats_run(c: Cpu, mut ch: RtCheats) needs { std.Unsafe, Host, Pool } {
     let any = false
     for x in ch.list { if x.on && x.lines.len() != 0 { any = true } }
-    if !any || stopped(c) || !cheat_moment(c) { return }
-    for k in 0..ch.list.len() { if ch.list[k].on && !ch.list[k].gecko && !replay_run(c, ch, k) { ch.list[k].on = false } }
-    gecko_run(c, mut ch)
+    if !any || stopped(c) || !rt_cheat_moment(c) { return }
+    for k in 0..ch.list.len() { if ch.list[k].on && !ch.list[k].gecko && !rt_replay_run(c, ch, k) { ch.list[k].on = false } }
+    rt_gecko_run(c, mut ch)
 }
 
 /// Gets the game out of an exception handler, if it is in one: codes need its normal address translation and
 /// a stack. False if that took too long.
 @overflow(wrap)
-fn cheat_moment(c: Cpu) -> bool needs { std.Unsafe, Pool } {
+fn rt_cheat_moment(c: Cpu) -> bool needs { std.Unsafe, Pool } {
     for _ in 0..100000u32 {
         if (get(c, O_MSR) & 0x30) == 0x30 {
             let sp = gpr(c, 1)
-            let up = cheat_get(c, sp, 4)
-            if cheat_ram(c, sp, 4) != 0 && up > sp && cheat_get(c, cheat_get(c, up + 4, 4), 4) != 0 { return true }
+            let up = rt_cheat_get(c, sp, 4)
+            if rt_cheat_ram(c, sp, 4) != 0 && up > sp && rt_cheat_get(c, rt_cheat_get(c, up + 4, 4), 4) != 0 { return true }
         }
         if get(c, O_DOWN).to_i32() <= 0 { next_slice(c) }
         step(c)
@@ -119,32 +119,28 @@ fn cheat_moment(c: Cpu) -> bool needs { std.Unsafe, Pool } {
 
 /// Puts the handler and the codes in the game's memory, unless they are there.
 @overflow(wrap)
-fn gecko_install(c: Cpu, mut ch: Cheats) -> bool needs { std.Unsafe, Pool } {
+fn rt_gecko_install(c: Cpu, mut ch: RtCheats) -> bool needs { std.Unsafe, Pool } {
     let words: Vec<(u32, u32)> = []
-    let at = GECKO_AT + GECKO_HANDLER.len().to_u32() * 4 - 8
+    let at = RT_GECKO_AT + RT_GECKO_HANDLER.len().to_u32() * 4 - 8
     for x in ch.list {
         // One that doesn't fit is left out whole.
-        if x.on && x.gecko && at + 8 + (words.len() + x.lines.len()).to_u32() * 8 <= GECKO_END - 16 { for l in x.lines { words.push(l) } }
+        if x.on && x.gecko && at + 8 + (words.len() + x.lines.len()).to_u32() * 8 <= RT_GECKO_END - 16 { for l in x.lines { words.push(l) } }
     }
     if words.len() == 0 { return false }
     words.push((0xF000_0000, 0))
-    let same = ch.installed && cheat_get(c, GECKO_AT, 4) == GECKO_MARK
-    for k in 0..words.len() { if cheat_get(c, at + 8 + k.to_u32() * 8, 4) != words[k].0 { same = false } }
+    let same = ch.installed && rt_cheat_get(c, RT_GECKO_AT, 4) == RT_GECKO_MARK
+    for k in 0..words.len() { if rt_cheat_get(c, at + 8 + k.to_u32() * 8, 4) != words[k].0 { same = false } }
     if same { return true }
-    for k in 0..GECKO_HANDLER.len() {
-        let w = GECKO_HANDLER[k]
-        // It comes set up for one console or the other; the hardware is at 0xCC here.
-        wr32(c, GECKO_AT + k.to_u32() * 4, if w == 0x3F00_CD00 { 0x3F00_CC00 } else { w })
-    }
-    wr32(c, GECKO_AT, GECKO_MARK)
+    for k in 0..RT_GECKO_HANDLER.len() { wr32(c, RT_GECKO_AT + k.to_u32() * 4, RT_GECKO_HANDLER[k]) }
+    wr32(c, RT_GECKO_AT, RT_GECKO_MARK)
     wr32(c, at, 0x00D0_C0DE)
     wr32(c, at + 4, 0x00D0_C0DE)
     for k in 0..words.len() {
         wr32(c, at + 8 + k.to_u32() * 8, words[k].0)
         wr32(c, at + 12 + k.to_u32() * 8, words[k].1)
     }
-    wr32(c, GECKO_END - 4, 0)
-    st8(host(c, GECKO_AT + 7), 1)
+    wr32(c, RT_GECKO_END - 4, 0)
+    st8(host(c, RT_GECKO_AT + 7), 1)
     ch.installed = true
     mmu_flush(c)
     true
@@ -152,8 +148,8 @@ fn gecko_install(c: Cpu, mut ch: Cheats) -> bool needs { std.Unsafe, Pool } {
 
 /// Calls the handler in the game, on its stack, then puts every register back.
 @overflow(wrap)
-fn gecko_run(c: Cpu, mut ch: Cheats) needs { std.Unsafe, Host, Pool } {
-    if !gecko_install(c, mut ch) { return }
+fn rt_gecko_run(c: Cpu, mut ch: RtCheats) needs { std.Unsafe, Host, Pool } {
+    if !rt_gecko_install(c, mut ch) { return }
     let kept = bytes_at(c.st, O_DOWN)
     let msr = get(c, O_MSR)
     let fpcr = get(c, O_FPCR)
@@ -165,17 +161,17 @@ fn gecko_run(c: Cpu, mut ch: Cheats) needs { std.Unsafe, Host, Pool } {
         for l in x.lines {
             let kind = l.0 >> 25
             let a = 0x8000_0000 | l.0 & 0x01FF_FFFC
-            if (kind < 4 || kind == 0x61 || kind == 0x63) && cheat_ram(c, a, 4) != 0 { places.push((a, cheat_get(c, a, 4))) }
+            if (kind < 4 || kind == 0x61 || kind == 0x63) && rt_cheat_ram(c, a, 4) != 0 { places.push((a, rt_cheat_get(c, a, 4))) }
         }
     }
     set_gpr(c, 1, gpr(c, 1) - 0x200 & ~15u32)
     wr32(c, gpr(c, 1), gpr(c, 1) + 0x100)
-    put(c, O_LR, GECKO_END - 4)
-    put(c, O_PC, GECKO_AT + 0xA8)
+    put(c, O_LR, RT_GECKO_END - 4)
+    put(c, O_PC, RT_GECKO_AT + 0xA8)
     // Without interrupts, so that the game doesn't switch threads in the middle.
     set_msr(c, msr & ~0x8000u32 | 0x2000)
     let n: u32 = 0
-    while get(c, O_PC) != GECKO_END - 4 && n < 2_000_000 {
+    while get(c, O_PC) != RT_GECKO_END - 4 && n < 2_000_000 {
         step(c)
         n += 1
     }
@@ -184,7 +180,7 @@ fn gecko_run(c: Cpu, mut ch: Cheats) needs { std.Unsafe, Host, Pool } {
     put(c, O_FPCR, fpcr)
     // The handler flushes the cache for every branch it writes, even over the same branch.
     put(c, O_FLUSH, flush)
-    for p in places { if cheat_get(c, p.0, 4) != p.1 { cheat_changed(c, p.0) } }
+    for p in places { if rt_cheat_get(c, p.0, 4) != p.1 { rt_cheat_changed(c, p.0) } }
     end_slice(c)
 }
 
@@ -192,7 +188,7 @@ fn gecko_run(c: Cpu, mut ch: Cheats) needs { std.Unsafe, Host, Pool } {
 
 /// Runs code `k`; false if it has something in it that isn't supported.
 @overflow(wrap)
-fn replay_run(c: Cpu, ch: Cheats, k: u64) -> bool needs { std.Unsafe } {
+fn rt_replay_run(c: Cpu, ch: RtCheats, k: u64) -> bool needs { std.Unsafe } {
     let skip: u32 = 0 // lines left to skip
     let until = false // skipping to the "end if" line
     let slide: u32 = 0 // the first line of a two-line code
@@ -218,18 +214,18 @@ fn replay_run(c: Cpu, ch: Cheats, k: u64) -> bool needs { std.Unsafe } {
                 let dst = to & ~0x0600_0000u32
                 let src = a
                 if data >> 24 != 0 {
-                    dst = cheat_get(c, dst, 4)
-                    src = cheat_get(c, src, 4)
+                    dst = rt_cheat_get(c, dst, 4)
+                    src = rt_cheat_get(c, src, 4)
                 }
-                for q in 0..data & 0xFF { cheat_put(c, dst + q, 1, cheat_get(c, src + q, 1)) }
+                for q in 0..data & 0xFF { rt_cheat_put(c, dst + q, 1, rt_cheat_get(c, src + q, 1)) }
             } else {
                 // Fills, with the value and the address both moving.
                 let step_n: u32 = if (to >> 25 & 3) == 0 { 1 } else if (to >> 25 & 3) == 1 { 2 } else { 4 }
                 let at = 0x8000_0000 | to & 0x01FF_FFFF
                 let v = w
                 for _ in 0..data >> 16 & 0xFF {
-                    cheat_put(c, at, step_n, v)
-                    at += sext16(data) * step_n
+                    rt_cheat_put(c, at, step_n, v)
+                    at += rt_sext16(data) * step_n
                     v += (data.to_i32() >> 24).to_u32()
                 }
             }
@@ -249,7 +245,7 @@ fn replay_run(c: Cpu, ch: Cheats, k: u64) -> bool needs { std.Unsafe } {
         let kind = w >> 27 & 7
         let sub = w >> 30
         if kind != 0 {
-            let x = cheat_get(c, a, n)
+            let x = rt_cheat_get(c, a, n)
             let y = if n == 4 { data } else { data & (1 << n * 8) - 1 }
             let holds = match kind {
                 1 => x == y,
@@ -269,21 +265,21 @@ fn replay_run(c: Cpu, ch: Cheats, k: u64) -> bool needs { std.Unsafe } {
             0 => {
                 let times = if n == 1 { data >> 8 } else if n == 2 { data >> 16 } else { 0 }
                 if times > RAM_SIZE { return false }
-                for q in 0..times + 1 { cheat_put(c, a + q * n, n, data) }
+                for q in 0..times + 1 { rt_cheat_put(c, a + q * n, n, data) }
             }
             1 => {
-                let to = cheat_get(c, a, 4)
+                let to = rt_cheat_get(c, a, 4)
                 let off = if n == 1 { data >> 8 } else if n == 2 { data >> 16 << 1 } else { 0 }
-                cheat_put(c, to + off, n, data)
+                rt_cheat_put(c, to + off, n, data)
             }
             2 => {
-                let x = cheat_get(c, a, n)
+                let x = rt_cheat_get(c, a, n)
                 let v = if size == 3 { std.f32.to_bits(std.f32.from_bits(x) + data.to_f32()) } else { x + data }
-                cheat_put(c, a, n, v)
+                rt_cheat_put(c, a, n, v)
             }
             _ => return false,
         }
     }
     true
 }
-@overflow(wrap) fn sext16(v: u32) -> u32 { ((v << 16).to_i32() >> 16).to_u32() }
+@overflow(wrap) fn rt_sext16(v: u32) -> u32 { ((v << 16).to_i32() >> 16).to_u32() }

@@ -20,10 +20,10 @@ pub fn load_file(c: Cpu, path: str) needs { std.Unsafe, Host, Pool } fails { Boo
 /// and a few games can't use large ones, so theirs are kept apart, as in `card-a.jp.raw`.
 pub fn use_card(c: Cpu, k: u32, path: str) -> bool needs { std.Unsafe, Host } {
     let japan = (r16(c, 0x206E) & 2) != 0
-    let flags = game_flags(c)
+    let flags = rt_game_flags(c)
     let size: u64 = if (flags & RT_CARD_59) != 0 { 0x8_0000 } else if (flags & RT_CARD_251) != 0 { 0x20_0000 } else { 0x100_0000 }
     let kind = "${if japan { ".jp" } else { "" }}${if size == 0x100_0000 { "" } else { ".${size / 0x2000 - 5}" }}"
-    let p = Host.card_map(std.bytes.of_str(card_path(path, kind)), size)
+    let p = Host.card_map(std.bytes.of_str(rt_card_path(path, kind)), size)
     let n = Host.file_size()
     // 4 to 128 megabits, in powers of two.
     if p == 0 || n < 0x8_0000 || n > 0x100_0000 || (n & (n - 1)) != 0 { return false }
@@ -32,7 +32,7 @@ pub fn use_card(c: Cpu, k: u32, path: str) -> bool needs { std.Unsafe, Host } {
     true
 }
 /// `path` with `kind` before its extension.
-fn card_path(path: str, kind: str) -> str {
+fn rt_card_path(path: str, kind: str) -> str {
     let b = std.bytes.of_str(path)
     let at = b.len()
     for k in 0..b.len() { if b[k] == 46 { at = k } else if b[k] == 47 { at = b.len() } }
@@ -46,7 +46,7 @@ fn card_path(path: str, kind: str) -> str {
 /// Sets the clock to `seconds` since 2000, before a game starts. The time base starts from there too, and
 /// the boot ROM leaves the same at 0x800030D8.
 @overflow(wrap)
-pub fn set_clock(c: Cpu, seconds: u32) needs { std.Unsafe } {
+pub fn rt_set_clock(c: Cpu, seconds: u32) needs { std.Unsafe } {
     put(c, X_CLOCK, seconds)
     let ticks = seconds.to_u64() * 40_500_000
     put64(c, O_TBADJ, ticks - cycles(c) / 12)

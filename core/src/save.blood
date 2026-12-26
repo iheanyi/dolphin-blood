@@ -50,7 +50,7 @@ fn load_pages(b: [u8], from: u64, p: u64, n: u64) -> Option<u64> needs { std.Uns
     .Some(k)
 }
 
-const NO_DISC: u64 = 0x8000_0000_0000_0000 // the lid was open; the rest names the disc last in
+const RT_NO_DISC: u64 = 0x8000_0000_0000_0000 // the lid was open; the rest names the disc last in
 
 /// Which disc is in, so a state isn't loaded into another game.
 fn disc_name(c: Cpu) -> u64 needs { std.Unsafe, Pool } {
@@ -60,26 +60,26 @@ fn disc_name(c: Cpu) -> u64 needs { std.Unsafe, Pool } {
     let p = c.st + DISC + 0x100 - 8 // unused tail of the disc header area
     let ok = blob_read(c, 0, 8, p)
     put64(c, B_FILE, file)
-    if ok { ld64(p) & ~NO_DISC | (if file == 0 { NO_DISC } else { 0 }) } else { 0 }
+    if ok { ld64(p) & ~RT_NO_DISC | (if file == 0 { RT_NO_DISC } else { 0 }) } else { 0 }
 }
 
 /// Puts the disc that `name` stands for in the drive, or takes it out, without the game noticing. False if
 /// it is neither the disc in use nor the game's other one.
-fn disc_set(c: Cpu, name: u64) -> bool needs { std.Unsafe, Pool } {
+fn rt_disc_set(c: Cpu, name: u64) -> bool needs { std.Unsafe, Pool } {
     let have = disc_name(c)
     if have == name { return true }
     if name == 0 || have == 0 { return false }
-    reader_idle(c)
-    if (have & NO_DISC) != 0 { put64(c, B_FILE, get64(c, RT_OUT)) }
-    if (disc_name(c) ^ name) & ~NO_DISC != 0 {
-        if get64(c, RT_NEXT) != 0 { disc_flip(c) }
-        if (disc_name(c) ^ name) & ~NO_DISC != 0 {
-            if get64(c, RT_NEXT) != 0 { disc_flip(c) }
-            if (have & NO_DISC) != 0 { put64(c, B_FILE, 0) }
+    rt_reader_idle(c)
+    if (have & RT_NO_DISC) != 0 { put64(c, B_FILE, get64(c, RT_OUT)) }
+    if (disc_name(c) ^ name) & ~RT_NO_DISC != 0 {
+        if get64(c, RT_NEXT) != 0 { rt_disc_flip(c) }
+        if (disc_name(c) ^ name) & ~RT_NO_DISC != 0 {
+            if get64(c, RT_NEXT) != 0 { rt_disc_flip(c) }
+            if (have & RT_NO_DISC) != 0 { put64(c, B_FILE, 0) }
             return false
         }
     }
-    if (name & NO_DISC) != 0 {
+    if (name & RT_NO_DISC) != 0 {
         put64(c, RT_OUT, get64(c, B_FILE))
         put64(c, B_FILE, 0)
     }
@@ -110,8 +110,8 @@ pub fn load_state(c: Cpu, b: [u8]) -> bool needs { std.Unsafe, Pool } {
     for k in 0..24u64 { head[k / 8] |= b[k].to_u64() << (k % 8 * 8) }
     if head[0] != SAVE_MAGIC || head[1] != SAVE_VERSION { return false }
     gpu_finish(c)
-    if !disc_set(c, head[2]) { return false }
-    reader_idle(c)
+    if !rt_disc_set(c, head[2]) { return false }
+    rt_reader_idle(c)
     let kept: Vec<u8> = []
     for h in HOST_PARTS { for v in bytes_at(c.st + h.0, h.1) { kept.push(v) } }
     let k = load_pages(b, 24, c.st, STATE_SIZE)

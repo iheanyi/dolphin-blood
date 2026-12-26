@@ -97,7 +97,7 @@ pub fn load_sram(c: Cpu, b: [u8]) needs { std.Unsafe } {
 }
 /// The console's language: 0 English, 1 German, 2 French, 3 Spanish, 4 Italian, 5 Dutch. European games start in
 /// it. Call after `load_sram`, before a game starts.
-pub fn set_language(c: Cpu, n: u32) needs { std.Unsafe } {
+pub fn rt_set_language(c: Cpu, n: u32) needs { std.Unsafe } {
     st8(c.st + X_SRAM + 0x16, std.num.min(n, 5).to_u8())
     sram_checksum(c)
 }

@@ -90,20 +90,20 @@ fn set_cp32(c: Cpu, lo: u32, v: u32) needs { std.Unsafe } {
 // The processor and the GPU take turns: the GPU works through the FIFO in slots, as it does in Dolphin
 // on one core, so a game sees the FIFO fill up and drain. Games throttle themselves with the
 // watermark interrupts and watch the read pointer.
-const RT: u64 = O_HW + 0x1_1A00
-const RT_TICKS: u64 = RT // i32, 0 or below: cycles the GPU has overrun its slots by
-const RT_MARKS: u64 = RT + 4 // latched status bits: 1 above the high watermark, 2 below the low, 0x10 breakpoint
-const RT_BUSY: u64 = RT + 8 // cycles taken by the commands decoded so far in this burst
-const RT_SLOT: u64 = RT + 12 // length of the slot that ends at RT_AT
-const RT_AT: u64 = RT + 16 // u64 cycle of the GPU's next slot, 0 when it has nothing to do
-const GPU_SLOT: u32 = 1000
+const RT_BASE: u64 = O_HW + 0x1_1A00
+const RT_TICKS: u64 = RT_BASE // i32, 0 or below: cycles the GPU has overrun its slots by
+const RT_MARKS: u64 = RT_BASE + 4 // latched status bits: 1 above the high watermark, 2 below the low, 0x10 breakpoint
+const RT_BUSY: u64 = RT_BASE + 8 // cycles taken by the commands decoded so far in this burst
+const RT_SLOT: u64 = RT_BASE + 12 // length of the slot that ends at RT_AT
+const RT_AT: u64 = RT_BASE + 16 // u64 cycle of the GPU's next slot, 0 when it has nothing to do
+const RT_GPU_SLOT: u32 = 1000
 
 @inline(always) @overflow(wrap)
-fn spend(c: Cpu, n: u32) needs { std.Unsafe } { put(c, RT_BUSY, get(c, RT_BUSY) + n) }
+fn rt_spend(c: Cpu, n: u32) needs { std.Unsafe } { put(c, RT_BUSY, get(c, RT_BUSY) + n) }
 
 /// Shortens the current slice so that it ends within `n` cycles.
 @overflow(wrap)
-fn slice_within(c: Cpu, n: u32) needs { std.Unsafe } {
+fn rt_slice_within(c: Cpu, n: u32) needs { std.Unsafe } {
     let left = get(c, O_DOWN).to_i32()
     if left > n.to_i32() {
         put(c, O_SLICE, get(c, O_SLICE) - (left.to_u32() - n))
@@ -113,16 +113,16 @@ fn slice_within(c: Cpu, n: u32) needs { std.Unsafe } {
 
 /// Gives the GPU a slot soon, unless one is coming.
 @overflow(wrap)
-fn gpu_wake(c: Cpu) needs { std.Unsafe } {
+fn rt_gpu_wake(c: Cpu) needs { std.Unsafe } {
     if get64(c, RT_AT) != 0 { return }
-    put64(c, RT_AT, cycles(c) + GPU_SLOT.to_u64())
-    put(c, RT_SLOT, GPU_SLOT)
-    slice_within(c, GPU_SLOT)
+    put64(c, RT_AT, cycles(c) + RT_GPU_SLOT.to_u64())
+    put(c, RT_SLOT, RT_GPU_SLOT)
+    rt_slice_within(c, RT_GPU_SLOT)
 }
 
 @overflow(wrap)
 fn burst(c: Cpu) needs { std.Unsafe, Pool } {
-    fifo_marks(c)
+    rt_fifo_marks(c)
     let ctrl = r16(c, 0x0002)
     if (ctrl & 0x10) != 0 {
         let wp = cp32(c, 0x34)
@@ -137,15 +137,15 @@ fn burst(c: Cpu) needs { std.Unsafe, Pool } {
         if (get(c, RT_MARKS) & 1) != 0 { end_slice(c) }
         set_cp32(c, 0x30, cp32(c, 0x30) + 32)
     }
-    gpu_wake(c)
+    rt_gpu_wake(c)
 }
 
 fn at_breakpoint(c: Cpu) -> bool needs { std.Unsafe } { (r16(c, 0x0002) & 0x2) != 0 && cp32(c, 0x38) == cp32(c, 0x3C) }
 
-/// Gives the GPU `slot` cycles for whatever is in the FIFO, under control register `ctrl`. Returns the
+/// Gives the GPU `rt_slot` cycles for whatever is in the FIFO, under control register `ctrl`. Returns the
 /// cycles until it needs its next slot, or 0 if it ran out of work first.
 @overflow(wrap)
-fn gpu_run(c: Cpu, slot: u32, ctrl: u32) -> u32 needs { std.Unsafe, Pool } {
+fn rt_gpu_run(c: Cpu, slot: u32, ctrl: u32) -> u32 needs { std.Unsafe, Pool } {
     let ticks = slot.to_i32() + get(c, RT_TICKS).to_i32()
     while (ctrl & 1) != 0 && ticks >= 0 && cp32(c, 0x30) != 0 && !at_breakpoint(c) {
         let rp = cp32(c, 0x38)
@@ -170,25 +170,25 @@ fn gpu_run(c: Cpu, slot: u32, ctrl: u32) -> u32 needs { std.Unsafe, Pool } {
         set_cp32(c, 0x30, cp32(c, 0x30) - 32)
     }
     put(c, RT_MARKS, get(c, RT_MARKS) & ~0x10u32 | (if at_breakpoint(c) { 0x10u32 } else { 0 }))
-    fifo_marks(c)
+    rt_fifo_marks(c)
     put(c, RT_TICKS, std.num.min(ticks, 0).to_u32())
-    if ticks >= 0 { 0 } else { (0 - ticks).to_u32() + GPU_SLOT }
+    if ticks >= 0 { 0 } else { (0 - ticks).to_u32() + RT_GPU_SLOT }
 }
 
 /// Runs the GPU if its slot is due; returns the cycles until the next one, or 0 when it is idle.
 @overflow(wrap)
-pub fn gpu_poll(c: Cpu, now: u64) -> u64 needs { std.Unsafe, Pool } {
+pub fn rt_gpu_poll(c: Cpu, now: u64) -> u64 needs { std.Unsafe, Pool } {
     let at = get64(c, RT_AT)
     if at == 0 { return 0 }
     if now < at { return at - now }
-    let next = gpu_run(c, get(c, RT_SLOT) + (now - at).to_u32(), r16(c, 0x0002)).to_u64()
+    let next = rt_gpu_run(c, get(c, RT_SLOT) + (now - at).to_u32(), r16(c, 0x0002)).to_u64()
     put64(c, RT_AT, if next == 0 { 0 } else { now + next })
     put(c, RT_SLOT, next.to_u32())
     next
 }
 
 /// Compares the FIFO's fill with the watermarks and raises or drops the CP interrupt.
-fn fifo_marks(c: Cpu) needs { std.Unsafe } {
+fn rt_fifo_marks(c: Cpu) needs { std.Unsafe } {
     let dist = cp32(c, 0x30)
     let s = get(c, RT_MARKS) & 0x10
     if dist > cp32(c, 0x28) { s |= 1 }
@@ -199,7 +199,7 @@ fn fifo_marks(c: Cpu) needs { std.Unsafe } {
     if on != ((get(c, H_CAUSE) & INT_CP) != 0) {
         set_cause(c, INT_CP, on)
         end_slice(c)
-        gpu_wake(c)
+        rt_gpu_wake(c)
     }
 }
 
@@ -215,12 +215,12 @@ fn cp_status(c: Cpu) -> u32 needs { std.Unsafe } {
 pub fn gx_read(c: Cpu, o: u32) -> Option<u32> needs { std.Unsafe, Pool } {
     match o {
         0x0000 => {
-            let _ = gpu_run(c, GPU_SLOT, r16(c, 0x0002))
+            let _ = rt_gpu_run(c, RT_GPU_SLOT, r16(c, 0x0002))
             .Some(cp_status(c))
         }
         // The high halves of the read pointer and the distance; a game waiting on them must see progress.
         0x0032 | 0x003A => {
-            let _ = gpu_run(c, GPU_SLOT, r16(c, 0x0002))
+            let _ = rt_gpu_run(c, RT_GPU_SLOT, r16(c, 0x0002))
             .None
         }
         0x0004 => .Some(0),
@@ -262,30 +262,30 @@ pub fn gx_write(c: Cpu, o: u32, v: u32, n: u32) needs { std.Unsafe, Pool } {
         return
     }
     if o >= 0x20 && o < 0x40 {
-        if o == 0x32 || o == 0x3A { let _ = gpu_run(c, GPU_SLOT, r16(c, 0x0002)) }
+        if o == 0x32 || o == 0x3A { let _ = rt_gpu_run(c, RT_GPU_SLOT, r16(c, 0x0002)) }
         // Pointers are 32-byte aligned physical addresses.
         w16(c, o, v & (if (o & 2) != 0 { 0x03FF } else { 0xFFE0 }))
-        if o == 0x32 { gpu_wake(c) }
+        if o == 0x32 { rt_gpu_wake(c) }
         return
     }
     match o {
         2 => {
-            cp_control(c, v & 0x3F)
-            gpu_wake(c)
+            rt_cp_control(c, v & 0x3F)
+            rt_gpu_wake(c)
         }
-        4 => gpu_wake(c),
+        4 => rt_gpu_wake(c),
         6 => w16(c, o, v & 7),
         10 => w16(c, o, v & 0xFF),
         _ => (),
     }
 }
 
-fn cp_control(c: Cpu, v: u32) needs { std.Unsafe, Pool } {
+fn rt_cp_control(c: Cpu, v: u32) needs { std.Unsafe, Pool } {
     let old = r16(c, 2)
     // The GPU gets to catch up before reading stops, with interrupts already off.
     if (old & 1) != 0 && (v & 1) == 0 {
         w16(c, 2, v & ~2u32 | old & 2)
-        let _ = gpu_run(c, GPU_SLOT, old)
+        let _ = rt_gpu_run(c, RT_GPU_SLOT, old)
     }
     w16(c, 2, v)
 }
@@ -293,7 +293,7 @@ fn cp_control(c: Cpu, v: u32) needs { std.Unsafe, Pool } {
 /// GXAbortFrame: forgets commands that are only half here and unhooks the FIFO.
 pub fn fifo_abort(c: Cpu) needs { std.Unsafe, Pool } {
     put(c, G_GATHER, 0)
-    cp_control(c, 0x10)
+    rt_cp_control(c, 0x10)
     w16(c, 6, 0)
     w16(c, 10, 0)
     set_cp32(c, 0x2C, 0)
@@ -346,13 +346,13 @@ fn decode(c: Cpu, p: u64, len: u32) -> u32 needs { std.Unsafe, Pool } {
         let left = len - at
         let op = ld8(q).to_u32()
         if op == 0 {
-            spend(c, 6)
+            rt_spend(c, 6)
             at += 1
             continue
         }
         if op == 0x61 {
             if left < 5 { break }
-            spend(c, 12)
+            rt_spend(c, 12)
             load_bp(c, ld8(q + 1).to_u32(), be32p(q + 1) & 0xFF_FFFF)
             at += 5
             continue
@@ -362,7 +362,7 @@ fn decode(c: Cpu, p: u64, len: u32) -> u32 needs { std.Unsafe, Pool } {
             let n = be16(q + 1)
             let size = vertex_size(c, op & 7)
             if left - 3 < n * size { break }
-            spend(c, n * 12 + 6)
+            rt_spend(c, n * 12 + 6)
             if n != 0 { draw(c, op >> 3 & 7, op & 7, q + 3, n, size) }
             at += 3 + n * size
             continue
@@ -370,7 +370,7 @@ fn decode(c: Cpu, p: u64, len: u32) -> u32 needs { std.Unsafe, Pool } {
         match op {
             0x08 => {
                 if left < 6 { break }
-                spend(c, 12)
+                rt_spend(c, 12)
                 put(c, G_CP + ld8(q + 1).to_u64() * 4, be32p(q + 2))
                 at += 6
             }
@@ -379,7 +379,7 @@ fn decode(c: Cpu, p: u64, len: u32) -> u32 needs { std.Unsafe, Pool } {
                 let w = be32p(q + 1)
                 let n = (w >> 16 & 15) + 1
                 if left < 5 + n * 4 { break }
-                spend(c, 18 + n * 6)
+                rt_spend(c, 18 + n * 6)
                 load_xf(c, w & 0xFFFF, n, q + 5)
                 at += 5 + n * 4
             }
@@ -387,13 +387,13 @@ fn decode(c: Cpu, p: u64, len: u32) -> u32 needs { std.Unsafe, Pool } {
                 if left < 5 { break }
                 let w = be32p(q + 1)
                 let arr = op / 8 + 8
-                spend(c, 6)
+                rt_spend(c, 6)
                 load_xf(c, w & 0xFFF, (w >> 12 & 15) + 1, phys(c, cp(c, 0xA0 + arr) + (w >> 16) * cp(c, 0xB0 + arr)))
                 at += 5
             }
             0x40 => {
                 if left < 9 { break }
-                spend(c, 6)
+                rt_spend(c, 6)
                 if get(c, G_INDL) == 0 {
                     put(c, G_INDL, 1)
                     let _ = decode(c, phys(c, be32p(q + 1) & ~31u32), be32p(q + 5) & 0x01FF_FFE0)
@@ -403,7 +403,7 @@ fn decode(c: Cpu, p: u64, len: u32) -> u32 needs { std.Unsafe, Pool } {
             }
             // Cache invalidation, metrics and the unknown opcodes hardware ignores.
             _ => {
-                spend(c, if op == 0x48 || op == 0x44 { 6 } else { 1 })
+                rt_spend(c, if op == 0x48 || op == 0x44 { 6 } else { 1 })
                 if op != 0x48 && op != 0x44 { note(c, BAD_GX, op, get(c, G_INDL)) }
                 at += 1
             }
