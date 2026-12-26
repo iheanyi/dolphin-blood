@@ -1,0 +1,636 @@
+/// Guest addresses: BATs, page tables and the TLB, what happens where nothing is mapped, and which
+/// memory holds translated code. Ported from Dolphin's MMU.cpp.
+///
+/// Three things make accesses fast. The interpreter looks up a table with an entry per 128 KiB of
+/// address space. Translated code adds the address to one of the two views `host_arena` made, which
+/// fault where the slow path here has to decide. Code that faulted once uses tables with an entry per
+/// 4 KiB page instead, filled by the slow path.
+///
+/// Dolphin has an option for games that need the MMU (`--mmu` here, and a list of games). Translation
+/// always works; without the option a failed access reads 0 or is dropped instead of raising a DSI
+/// exception, and 0x40000000 and 0x70000000 show some extra memory.
+namespace gekko
+
+/// From one view of guest memory to the next, as in `host.c`.
+const MMU_VIEW: u64 = 0x1_0010_0000
+
+// Host tables, from the address in O_MMU.
+const MMU_DBAT: u64 = 0 // u32 x 32768: address of the block | MMU_ bits
+const MMU_IBAT: u64 = 0x2_0000
+const MMU_REAL: u64 = 0x4_0000 // the same with translation off
+const MMU_LINES: u64 = 0x6_0000 // a byte per 32-byte line of memory: does it hold translated code?
+const MMU_LINE_COUNT: u64 = 0x20_2000
+const MMU_SOFT: u64 = 0x40_0000 // u64 per page: host address - guest address, or 0. Reads, writes, word writes, none
+const MMU_SOFT_SIZE: u64 = 0x80_0000
+const MMU_HOST_SIZE: u64 = MMU_SOFT + 4 * MMU_SOFT_SIZE
+
+const MMU_MAPPED: u32 = 1
+const MMU_RAM: u32 = 2 // ordinary memory at that offset in the emulator's own view
+const MMU_WI: u32 = 4 // written through or not cached, which odd-sized writes can tell
+
+// Saved state.
+const MMU_S: u64 = O_HW + 0x1_5000
+/// {tag x 2 (page | 1 << 31), physical page x 2, VSID x 2, second PTE word x 2, last way used} for the
+/// 64 sets of the data TLB, then the instruction TLB.
+const MMU_TLB: u64 = MMU_S
+const MMU_SET: u64 = 40
+const MMU_PAGES: u64 = MMU_S + 0x1400 // count, then {page, physical page} of paged code that was translated
+const MMU_PAGES_MAX: u32 = 256
+const MMU_PMC_AT: u64 = MMU_S + 0x2000 // u64 time up to which the performance counters have counted
+const O_PMI: u64 = MMU_S + 0x2008 // nonzero while a counter asks for an interrupt
+
+// What a translation is for.
+const MMU_READ: u32 = 0
+const MMU_WRITE: u32 = 1
+const MMU_FETCH: u32 = 2
+const MMU_PEEK: u32 = 3 // a look at a data address that leaves no trace
+const MMU_PEEK_CODE: u32 = 4
+
+@derive(Copy) struct MmuTo { ok: bool, pa: u32, wi: bool, paged: bool, direct: bool }
+
+/// Host address of physical address `pa`, or 0 if no memory is there.
+@inline(always) @overflow(wrap)
+fn mmu_host(c: Cpu, pa: u32) -> u64 needs { std.Unsafe } {
+    if pa < 0x0800_0000 { return c.mem + (pa & 0x01FF_FFFF).to_u64() }
+    if pa >> 18 == 0x3800 || (pa >> 25 == 0x3F && get(c, O_MMUON) == 0) { return c.mem + pa.to_u64() }
+    0
+}
+/// Where physical address `pa`, which has memory, is in the file behind the views.
+fn mmu_file(pa: u32) -> u32 {
+    if pa < 0x0800_0000 { pa & 0x01FF_FFFF } else if pa >> 25 == 0x3F { 0x0200_0000 | (pa & 0x01FF_FFFF) } else { 0x0400_0000 | (pa & 0x3_FFFF) }
+}
+
+// ---- BATs --------------------------------------------------------------------------------------
+
+/// The table entry for a 128 KiB block at `pa`.
+fn mmu_entry(c: Cpu, pa: u32, wi: bool) -> u32 needs { std.Unsafe } {
+    let e = pa | MMU_MAPPED | (if wi { MMU_WI } else { 0 })
+    let h = mmu_host(c, pa)
+    if h == 0 { return e }
+    (h - c.mem).to_u32() | (e & 7) | MMU_RAM
+}
+@overflow(wrap)
+fn mmu_bats(c: Cpu, table: u64, first: u32) needs { std.Unsafe } {
+    let t = get64(c, O_MMU) + table
+    for k in 0..0x4000u64 { st64(t + k * 8, 0) }
+    for b in 0..4u32 {
+        let up = spr(c, first + b * 2)
+        let lo = spr(c, first + b * 2 + 1)
+        if (up & 3) == 0 { continue }
+        let bl = up >> 2 & 0x7FF
+        for j in 0..bl + 1 {
+            if (j & bl) != j { continue }
+            st32(t + (up >> 17 | j).to_u64() * 4, mmu_entry(c, (lo >> 17 | j) << 17, (lo & 0x60) != 0))
+        }
+    }
+    if get(c, O_MMUON) != 0 { return }
+    for k in 0..0x800u32 {
+        let e = mmu_entry(c, 0x7E00_0000 | (k << 17 & 0x01FF_FFFF), false)
+        st32(t + (0x2000 + k).to_u64() * 4, e)
+        st32(t + (0x3800 + k).to_u64() * 4, e)
+    }
+}
+
+/// Makes the translated view agree with the data BAT table: runs of blocks that follow each other
+/// become one mapping.
+@overflow(wrap)
+fn mmu_show(c: Cpu) needs { std.Unsafe, Pool } {
+    let t = get64(c, O_MMU) + MMU_DBAT
+    let _ = Pool.view_map(c.mem, 0, 0, 0, 0)
+    let k: u32 = 0
+    while k < 0x8000 {
+        let e = ld32(t + k.to_u64() * 4)
+        if (e & MMU_RAM) == 0 {
+            k += 1
+            continue
+        }
+        let at = mmu_file(e & 0xFFFE_0000)
+        let n: u32 = 1
+        while k + n < 0x8000 {
+            let m = ld32(t + (k + n).to_u64() * 4)
+            if (m & 7) != (e & 7) || mmu_file(m & 0xFFFE_0000) != at + (n << 17) { break }
+            n += 1
+        }
+        let _ = Pool.view_map(c.mem, k << 17, at, n.to_u64() << 17, if (e & MMU_WI) != 0 { 0 } else { 1 })
+        k += n
+    }
+}
+fn mmu_dbats(c: Cpu) needs { std.Unsafe, Pool } {
+    mmu_bats(c, MMU_DBAT, 536)
+    mmu_show(c)
+    let _ = Pool.zero_again(get64(c, O_MMU) + MMU_SOFT, 3 * MMU_SOFT_SIZE)
+}
+fn mmu_ibats(c: Cpu) needs { std.Unsafe } {
+    mmu_bats(c, MMU_IBAT, 528)
+    mmu_flush(c)
+}
+
+// ---- Machine set-up ----------------------------------------------------------------------------
+
+/// Gives the machine its host tables. Call once the special registers have their first values.
+@overflow(wrap)
+pub fn mmu_init(c: Cpu) -> bool needs { std.Unsafe, Host, Pool } {
+    let p = Host.zeroed(MMU_HOST_SIZE)
+    if p == 0 { return false }
+    // The chip's number, the same as Dolphin's.
+    set_spr(c, 924, 0x0D96_E200)
+    set_spr(c, 925, 0x1840_C00D)
+    set_spr(c, 926, 0x82BB_08E8)
+    put64(c, O_MMU, p)
+    put64(c, O_MEM, c.mem)
+    put64(c, O_LINES, p + MMU_LINES)
+    mmu_refresh(c)
+    true
+}
+/// Rebuilds everything that follows from the registers, after they changed behind our back.
+@overflow(wrap)
+pub fn mmu_refresh(c: Cpu) needs { std.Unsafe, Pool } {
+    for k in 0..0x8000u32 { st32(get64(c, O_MMU) + MMU_REAL + k.to_u64() * 4, mmu_entry(c, k << 17, false)) }
+    mmu_dbats(c)
+    mmu_ibats(c)
+    mmu_mode(c)
+}
+/// Turns Dolphin's MMU option on or off.
+pub fn mmu_enable(c: Cpu, on: bool) needs { std.Unsafe, Pool } {
+    put(c, O_MMUON, if on { 1 } else { 0 })
+    mmu_refresh(c)
+}
+
+/// Games that Dolphin's settings turn the MMU on for: the first three letters of the disc's name.
+const MMU_GAMES: [str; 33] = [
+    "D85", "D86", "DLS", "G3F", "G3X", "G99", "GFH", "GH9", "GIS", "GK2", "GK5", "GLR", "GLZ", "GOS", "GQC", "GS2", "GSW", "GSX",
+    "GUM", "GUT", "GWJ", "GWX", "GWY", "GXU", "GXX", "HC2", "HC4", "HCL", "PM4", "R4Z", "RWG", "SNT", "GJXP51",
+]
+/// Turns the MMU on if the disc whose name is in memory needs it.
+pub fn mmu_pick(c: Cpu) needs { std.Unsafe, Pool } {
+    for g in MMU_GAMES {
+        let b = std.bytes.of_str(g)
+        let same = true
+        for k in 0..b.len() { if ld8(c.mem + k) != b[k] { same = false } }
+        if same {
+            mmu_enable(c, true)
+            return
+        }
+    }
+}
+
+/// Points the interpreter and translated code at the tables for the current MSR[IR] and MSR[DR].
+@overflow(wrap)
+fn mmu_mode(c: Cpu) needs { std.Unsafe } {
+    let msr = get(c, O_MSR)
+    let p = get64(c, O_MMU)
+    let dr = (msr & 0x10) != 0
+    let ir = (msr & 0x20) != 0
+    put64(c, O_BASE, c.mem + (if dr { 2 * MMU_VIEW } else { MMU_VIEW }))
+    put64(c, O_DMAP, p + (if dr { MMU_DBAT } else { MMU_REAL }))
+    put64(c, O_IMAP, p + (if ir { MMU_IBAT } else { MMU_REAL }))
+    for k in 0..3u64 { put64(c, O_SOFT + k * 8, p + MMU_SOFT + (if dr { k } else { 3 }) * MMU_SOFT_SIZE) }
+    put64(c, O_TABLE, if get64(c, O_TABLES) == 0 { 0 } else { get64(c, O_TABLES) + (if ir { 0 } else { TABLE_SIZE }) })
+}
+pub fn set_msr(c: Cpu, v: u32) needs { std.Unsafe } {
+    let old = get(c, O_MSR)
+    put(c, O_MSR, v)
+    if ((old ^ v) & 0x30) != 0 { mmu_mode(c) }
+}
+
+// ---- Page tables -------------------------------------------------------------------------------
+
+/// Address of page `page`'s set in the data (0) or instruction (1) TLB.
+@inline(always) @overflow(wrap) fn mmu_set(c: Cpu, side: u64, page: u32) -> u64 { c.st + MMU_TLB + (side * 64 + (page & 63).to_u64()) * MMU_SET }
+
+/// Forgets the fast-table entries of whatever way `k` of data set `s` maps.
+@overflow(wrap)
+fn mmu_unsoft(c: Cpu, s: u64, k: u64) needs { std.Unsafe } {
+    let tag = ld32(s + k * 4)
+    if tag == 0 { return }
+    for n in 0..3u64 { st64(get64(c, O_MMU) + MMU_SOFT + n * MMU_SOFT_SIZE + (tag & 0xF_FFFF).to_u64() * 8, 0) }
+}
+
+/// Like Dolphin, it takes no notice of a page being uncached.
+@overflow(wrap)
+fn mmu_page(c: Cpu, ea: u32, how: u32) -> MmuTo needs { std.Unsafe } {
+    let none = MmuTo { ok: false, pa: 0, wi: false, paged: true, direct: false }
+    let seg = spr(c, 960 + (ea >> 28))
+    let vsid = seg & 0xFF_FFFF
+    let page = ea >> 12
+    let code = how == MMU_FETCH || how == MMU_PEEK_CODE
+    let peek = how == MMU_PEEK || how == MMU_PEEK_CODE
+    let s = mmu_set(c, if code { 1 } else { 0 }, page)
+    let changed = false
+    for k in 0..2u64 {
+        if ld32(s + k * 4) != (page | 0x8000_0000) || ld32(s + 16 + k * 4) != vsid { continue }
+        let pte = ld32(s + 24 + k * 4)
+        if how == MMU_WRITE && (pte & 0x80) == 0 {
+            // The first write to a page has to set its changed bit in memory.
+            st32(s + 24 + k * 4, pte | 0x80)
+            changed = true
+            break
+        }
+        if !peek { st32(s + 32, k.to_u32()) }
+        return MmuTo { ok: true, pa: ld32(s + 8 + k * 4) | (ea & 0xFFF), wi: false, paged: true, direct: false }
+    }
+    if seg >> 31 != 0 { return MmuTo { ok: false, pa: 0, wi: false, paged: true, direct: true } }
+    if code && (seg & 0x1000_0000) != 0 { return none }
+    let sdr = spr(c, 25)
+    let mask = (sdr & 0x1FF) << 16 | 0xFFC0
+    let hash = vsid ^ (page & 0xFFFF)
+    let want = 0x8000_0000 | vsid << 7 | (page >> 10 & 0x3F)
+    for h in 0..2u32 {
+        let at = ((hash << 6) & mask) | (sdr & 0xFFFF_0000)
+        for k in 0..8u32 {
+            let p = mmu_host(c, at + k * 8)
+            if p == 0 || ld32(p).swap_bytes() != want { continue }
+            let old = ld32(p + 4).swap_bytes()
+            let pte = old | (if peek { 0 } else if how == MMU_WRITE { 0x180 } else { 0x100 })
+            if pte != old { st32(p + 4, pte.swap_bytes()) }
+            if !changed && !peek {
+                let way: u64 = if ld32(s + 32) == 0 && ld32(s) != 0 { 1 } else { 0 }
+                if !code { mmu_unsoft(c, s, way) }
+                st32(s + 32, way.to_u32())
+                st32(s + way * 4, page | 0x8000_0000)
+                st32(s + 8 + way * 4, pte & 0xFFFF_F000)
+                st32(s + 16 + way * 4, vsid)
+                st32(s + 24 + way * 4, pte)
+            }
+            return MmuTo { ok: true, pa: (pte & 0xFFFF_F000) | (ea & 0xFFF), wi: false, paged: true, direct: false }
+        }
+        hash = ~hash
+        want |= 0x40
+    }
+    none
+}
+
+/// Where address `ea` leads under the current MSR.
+@overflow(wrap)
+fn mmu_translate(c: Cpu, ea: u32, how: u32) -> MmuTo needs { std.Unsafe } {
+    let code = how == MMU_FETCH || how == MMU_PEEK_CODE
+    let e = ld32(get64(c, if code { O_IMAP } else { O_DMAP }) + (ea >> 17).to_u64() * 4)
+    if (e & MMU_MAPPED) != 0 { return MmuTo { ok: true, pa: (e & 0xFFFE_0000) | (ea & 0x1_FFFF), wi: (e & MMU_WI) != 0, paged: false, direct: false } }
+    mmu_page(c, ea, how)
+}
+
+/// tlbie: drops both ways of the set that `ea` falls in, for data and instructions.
+@overflow(wrap)
+fn mmu_tlbie(c: Cpu, ea: u32) needs { std.Unsafe } {
+    let s = mmu_set(c, 0, ea >> 12)
+    for k in 0..2u64 { mmu_unsoft(c, s, k) }
+    st64(s, 0)
+    st64(mmu_set(c, 1, ea >> 12), 0)
+    mmu_recheck(c)
+}
+/// After a segment register or SDR1 changed.
+@overflow(wrap)
+fn mmu_segments(c: Cpu) needs { std.Unsafe } {
+    for n in 0..64u32 { for k in 0..2u64 { mmu_unsoft(c, mmu_set(c, 0, n), k) } }
+    mmu_recheck(c)
+}
+
+// ---- Failed accesses ---------------------------------------------------------------------------
+
+/// Notes an access to nowhere, once per page.
+fn mmu_note(c: Cpu, ea: u32, write: bool) needs { std.Unsafe } {
+    note(c, BAD_ACCESS, ea & 0xFFFF_F000, (ea & 0xFFF) | (if write { 0x1000 } else { 0 }))
+}
+/// A translation that failed: a DSI exception in MMU mode, otherwise nothing.
+fn mmu_dsi(c: Cpu, ea: u32, write: bool) needs { std.Unsafe } {
+    if get(c, O_MMUON) == 0 {
+        mmu_note(c, ea, write)
+        return
+    }
+    set_spr(c, 18, if write { 0x4200_0000 } else { 0x4000_0000 })
+    set_spr(c, 19, ea)
+    put(c, O_EXC, 2)
+}
+/// Raises the exception that `mmu_dsi` asked for. An access in several parts tries them all first, so
+/// the last one that failed sets DAR.
+fn mmu_deliver(c: Cpu) needs { std.Unsafe } {
+    if get(c, O_EXC) == 2 { raise(c, 0x300, get(c, O_PC), 0) }
+}
+/// A physical address without memory. Hardware reports it through the processor interface.
+fn mmu_lost(c: Cpu, ea: u32, write: bool) needs { std.Unsafe } {
+    mmu_note(c, ea, write)
+    set_cause(c, 1, true)
+}
+
+// ---- Accesses ----------------------------------------------------------------------------------
+
+/// Lets translated code reach `ea`'s page directly from now on. `h` is where `ea` is on the host.
+@inline @overflow(wrap)
+fn mmu_soften(c: Cpu, ea: u32, h: u64, write: bool, wi: bool) needs { std.Unsafe } {
+    let off = (ea >> 12).to_u64() * 8
+    if (get(c, O_MSR) & 0x10) == 0 { return }
+    let v = h - ea.to_u64()
+    if !write {
+        st64(get64(c, O_SOFT) + off, v)
+        return
+    }
+    st64(get64(c, O_SOFT + 16) + off, v)
+    if !wi { st64(get64(c, O_SOFT + 8) + off, v) }
+}
+
+@inline(always) fn mmu_ld(p: u64, n: u32) -> u32 needs { std.Unsafe } {
+    match n {
+        1 => ld8(p).to_u32(),
+        2 => ld16(p).swap_bytes().to_u32(),
+        _ => ld32(p).swap_bytes(),
+    }
+}
+/// Stores the low `n` bytes of `v`, highest first.
+@inline(always) @overflow(wrap) fn mmu_st(p: u64, v: u32, n: u32) needs { std.Unsafe } {
+    match n {
+        1 => st8(p, v.to_u8()),
+        2 => st16(p, v.to_u16().swap_bytes()),
+        4 => st32(p, v.swap_bytes()),
+        _ => for k in 0..n { st8(p + k.to_u64(), (v >> ((n - 1 - k) * 8)).to_u8()) },
+    }
+}
+
+/// Reads `n` bytes (1, 2 or 4) for the guest. After a DSI exception O_EXC is set and the result is 0.
+@inline(always) @overflow(wrap)
+pub fn mmu_read(c: Cpu, ea: u32, n: u32) -> u32 needs { std.Unsafe, Pool } {
+    let e = ld32(get64(c, O_DMAP) + (ea >> 17).to_u64() * 4)
+    let o = ea & 0x1_FFFF
+    if (e & MMU_RAM) != 0 && o + n <= 0x2_0000 { return mmu_ld(c.mem + ((e & 0xFFFE_0000) | o).to_u64(), n) }
+    mmu_read_slow(c, ea, n)
+}
+fn mmu_read_slow(c: Cpu, ea: u32, n: u32) -> u32 needs { std.Unsafe, Pool } {
+    let v = mmu_read_part(c, ea, n)
+    mmu_deliver(c)
+    v
+}
+@inline(always) @overflow(wrap)
+pub fn mmu_write(c: Cpu, ea: u32, v: u32, n: u32) needs { std.Unsafe, Pool } {
+    let e = ld32(get64(c, O_DMAP) + (ea >> 17).to_u64() * 4)
+    let o = ea & 0x1_FFFF
+    if (e & (MMU_RAM | MMU_WI)) == MMU_RAM && o + n <= 0x2_0000 {
+        mmu_st(c.mem + ((e & 0xFFFE_0000) | o).to_u64(), v, n)
+        return
+    }
+    mmu_write_slow(c, ea, v, n)
+}
+fn mmu_write_slow(c: Cpu, ea: u32, v: u32, n: u32) needs { std.Unsafe, Pool } {
+    mmu_write_part(c, ea, v, n)
+    mmu_deliver(c)
+}
+@inline(always) @overflow(wrap)
+pub fn mmu_read64(c: Cpu, ea: u32) -> u64 needs { std.Unsafe, Pool } {
+    let e = ld32(get64(c, O_DMAP) + (ea >> 17).to_u64() * 4)
+    let o = ea & 0x1_FFFF
+    if (e & MMU_RAM) != 0 && o + 8 <= 0x2_0000 { return ld64(c.mem + ((e & 0xFFFE_0000) | o).to_u64()).swap_bytes() }
+    mmu_read64_slow(c, ea)
+}
+/// `mmu_read` for translated code, which mostly comes here for devices.
+@inline(always) @overflow(wrap)
+fn mmu_load(c: Cpu, ea: u32, n: u32) -> u32 needs { std.Unsafe, Pool } {
+    let e = ld32(get64(c, O_DMAP) + (ea >> 17).to_u64() * 4)
+    if (e & 0xF800_0001) == 0x0800_0001 && (ea & n - 1) == 0 { return mmio_read(c, (e & 0xFFFE_0000) | (ea & 0x1_FFFF) | 0xC000_0000, n) }
+    mmu_read(c, ea, n)
+}
+@inline(always) @overflow(wrap)
+fn mmu_store(c: Cpu, ea: u32, v: u32, n: u32) needs { std.Unsafe, Pool } {
+    let e = ld32(get64(c, O_DMAP) + (ea >> 17).to_u64() * 4)
+    if (e & 0xF800_0001) == 0x0800_0001 && (ea & n - 1) == 0 {
+        mmu_device(c, (e & 0xFFFE_0000) | (ea & 0x1_FFFF) | 0xC000_0000, v, n)
+    } else {
+        mmu_write(c, ea, v, n)
+    }
+}
+@overflow(wrap)
+fn mmu_read64_slow(c: Cpu, ea: u32) -> u64 needs { std.Unsafe, Pool } {
+    let v: u64 = 0
+    if (ea & 0xFFF) > 0xFF8 {
+        for k in 0..8u32 { v = v << 8 | mmu_read_part(c, ea + k, 1).to_u64() }
+    } else {
+        // This is one access, which fails once.
+        v = mmu_read_part(c, ea, 4).to_u64() << 32
+        if get(c, O_EXC) != 2 { v |= mmu_read_part(c, ea + 4, 4).to_u64() }
+    }
+    mmu_deliver(c)
+    v
+}
+/// Two writes, even within a page.
+@overflow(wrap)
+pub fn mmu_write64(c: Cpu, ea: u32, v: u64) needs { std.Unsafe, Pool } {
+    let e = ld32(get64(c, O_DMAP) + (ea >> 17).to_u64() * 4)
+    let o = ea & 0x1_FFFF
+    if (e & (MMU_RAM | MMU_WI)) == MMU_RAM && o + 8 <= 0x2_0000 {
+        st64(c.mem + ((e & 0xFFFE_0000) | o).to_u64(), v.swap_bytes())
+        return
+    }
+    mmu_write_part(c, ea, (v >> 32).to_u32(), 4)
+    mmu_write_part(c, ea + 4, v.to_u32(), 4)
+    mmu_deliver(c)
+}
+
+@overflow(wrap)
+fn mmu_read_part(c: Cpu, ea: u32, n: u32) -> u32 needs { std.Unsafe, Pool } {
+    if (ea & 0xFFF) + n > 0x1000 {
+        let v: u32 = 0
+        for k in 0..n { v = v << 8 | mmu_read_part(c, ea + k, 1) }
+        return v
+    }
+    let t = mmu_translate(c, ea, MMU_READ)
+    if !t.ok {
+        mmu_dsi(c, ea, false)
+        return 0
+    }
+    if (t.pa & 0xF800_0000) == 0x0800_0000 { return mmio_read(c, t.pa | 0xC000_0000, n) }
+    let h = mmu_host(c, t.pa)
+    if h == 0 {
+        mmu_lost(c, ea, false)
+        return 0
+    }
+    mmu_soften(c, ea, h, false, false)
+    mmu_ld(h, n)
+}
+
+@overflow(wrap)
+fn mmu_write_part(c: Cpu, ea: u32, v: u32, n: u32) needs { std.Unsafe, Pool } {
+    if (ea & 0xFFF) + n > 0x1000 {
+        let second = (ea & 0xFFF) + n - 0x1000
+        mmu_write_part(c, ea, v >> (second * 8), n - second)
+        mmu_write_part(c, ea + n - second, v, second)
+        return
+    }
+    let t = mmu_translate(c, ea, MMU_WRITE)
+    if !t.ok {
+        mmu_dsi(c, ea, true)
+        return
+    }
+    if (t.pa & 0xF800_0000) == 0x0800_0000 {
+        mmu_device(c, t.pa | 0xC000_0000, v, n)
+        return
+    }
+    let h = mmu_host(c, t.pa)
+    if t.wi && (n < 4 || (ea & 3) != 0) && t.pa >> 28 != 0xE {
+        // The bus carries 8 bytes and only knows which halves of them to write, so the rest of each half
+        // gets copies of the data.
+        set_cause(c, 1, true)
+        let w = v.rotate_right(((ea & 3) + n) * 8 & 31)
+        let at = ea & 0xFFFF_FFF8
+        while at != (ea + n + 7 & 0xFFFF_FFF8) {
+            mmu_write_part(c, at, w, 4)
+            mmu_write_part(c, at + 4, w, 4)
+            at += 8
+        }
+        return
+    }
+    if h == 0 {
+        mmu_lost(c, ea, true)
+        return
+    }
+    mmu_soften(c, ea, h, true, t.wi)
+    mmu_st(h, v, n)
+}
+/// Device write of the low `n` bytes of `v`.
+@overflow(wrap)
+fn mmu_device(c: Cpu, ea: u32, v: u32, n: u32) needs { std.Unsafe, Pool } {
+    match n {
+        1 => mmio_write(c, ea, v & 0xFF, 1),
+        2 => mmio_write(c, ea, v & 0xFFFF, 2),
+        4 => mmio_write(c, ea, v, 4),
+        _ => {
+            for k in 0..n {
+                // The gather pipe takes bytes at any address; other registers are bytes in a row.
+                mmio_write(c, ea + k, v >> ((n - 1 - k) * 8) & 0xFF, 1)
+            }
+        }
+    }
+}
+
+/// dcbz: zeroes a cache line.
+@overflow(wrap)
+fn mmu_zero_line(c: Cpu, ea: u32) needs { std.Unsafe, Pool } {
+    let at = ea & 0xFFFF_FFE0
+    let t = mmu_translate(c, at, MMU_WRITE)
+    if !t.ok {
+        if !t.direct { mmu_dsi(c, at, true) }
+        mmu_deliver(c)
+        return
+    }
+    let h = mmu_host(c, t.pa)
+    if h == 0 {
+        if (t.pa & 0xF800_0000) != 0x0800_0000 {
+            mmu_lost(c, at, true)
+            return
+        }
+        for k in 0..8u32 { mmio_write(c, (t.pa | 0xC000_0000) + k * 4, 0, 4) }
+        return
+    }
+    for k in 0..4u64 { st64(h + k * 8, 0) }
+}
+
+/// Locked-cache DMA (DMAU/DMAL), which takes no time: whole 32-byte lines at physical addresses.
+@overflow(wrap)
+fn mmu_dma(c: Cpu, up: u32, lo: u32) needs { std.Unsafe, Pool } {
+    let lines = (up & 31) << 2 | (lo >> 2 & 3)
+    if lines == 0 { lines = 128 }
+    let load = (lo & 0x10) != 0
+    let ram = up & 0xFFFF_FFE0
+    let device = (ram & 0x1F00_0000) == 0x0800_0000 || (ram & 0x1F00_0000) == 0x0C00_0000
+    for k in 0..lines * 8 {
+        let l1 = c.mem + 0xE000_0000 + ((lo & 0xFFFF_FFE0) + k * 4 & 0x3_FFFF).to_u64()
+        let pa = (ram & 0x3FFF_FFFF) + k * 4
+        if device {
+            let ea = (pa & 0x0FFF_FFFF) | 0xC000_0000
+            if load { st32(l1, mmio_read(c, ea, 4).swap_bytes()) } else { mmio_write(c, ea, ld32(l1).swap_bytes(), 4) }
+            continue
+        }
+        if pa >= 0x0200_0000 {
+            mmu_lost(c, pa, !load)
+            return
+        }
+        let h = c.mem + pa.to_u64()
+        if load { st32(l1, ld32(h)) } else { st32(h, ld32(l1)) }
+    }
+}
+
+// ---- Code --------------------------------------------------------------------------------------
+
+/// Makes the JIT drop its code as soon as this block ends.
+fn mmu_flush(c: Cpu) needs { std.Unsafe } {
+    put(c, O_FLUSH, 1)
+    end_slice(c)
+}
+
+/// The instruction at `pc`, which raises an ISI exception if it can't be reached; then O_EXC is set.
+@inline(always) @overflow(wrap)
+fn mmu_fetch(c: Cpu, pc: u32) -> u32 needs { std.Unsafe } {
+    let e = ld32(get64(c, O_IMAP) + (pc >> 17).to_u64() * 4)
+    if (e & MMU_RAM) != 0 { return ld32(c.mem + ((e & 0xFFFE_0000) | (pc & 0x1_FFFF)).to_u64()).swap_bytes() }
+    let h = mmu_code(c, pc)
+    if h == 0 { 0 } else { ld32(h).swap_bytes() }
+}
+/// Host address of the code at `pc`; 0 after an ISI exception or if there is no memory.
+fn mmu_code(c: Cpu, pc: u32) -> u64 needs { std.Unsafe } {
+    let t = mmu_translate(c, pc, MMU_FETCH)
+    if t.ok { return mmu_host(c, t.pa) }
+    if get(c, O_MMUON) == 0 { mmu_note(c, pc, false) }
+    raise(c, 0x400, pc, 0x4000_0000)
+    0
+}
+
+@inline(always) @overflow(wrap) fn mmu_line(c: Cpu, pa: u32) -> u64 needs { std.Unsafe } { get64(c, O_LINES) + (mmu_file(pa) >> 5).to_u64() }
+/// Remembers that the line at `pc` was translated. The JIT's own check for dcbf only looks at the
+/// low bits of the address, so those are marked too.
+@overflow(wrap)
+fn mmu_mark(c: Cpu, pc: u32) needs { std.Unsafe } {
+    let t = mmu_translate(c, pc, MMU_PEEK_CODE)
+    if !t.ok || mmu_host(c, t.pa) == 0 { return }
+    st8(mmu_line(c, t.pa), 1)
+    if !t.paged { return }
+    st8(mmu_line(c, pc & 0x01FF_FFFF), 1)
+    let n = get(c, MMU_PAGES)
+    for k in 0..std.num.min(n, MMU_PAGES_MAX) { if get(c, MMU_PAGES + 8 + k.to_u64() * 8) == pc >> 12 { return } }
+    if n < MMU_PAGES_MAX {
+        put(c, MMU_PAGES + 8 + n.to_u64() * 8, pc >> 12)
+        put(c, MMU_PAGES + 12 + n.to_u64() * 8, t.pa >> 12)
+    }
+    if n <= MMU_PAGES_MAX { put(c, MMU_PAGES, n + 1) }
+}
+/// Forgets all of it, when the JIT has dropped its code.
+fn mmu_unmark(c: Cpu) needs { std.Unsafe } {
+    for k in 0..MMU_LINE_COUNT / 8 { st64(get64(c, O_LINES) + k * 8, 0) }
+    put(c, MMU_PAGES, 0)
+}
+/// Drops translated code if a page it came from now leads elsewhere.
+@overflow(wrap)
+fn mmu_recheck(c: Cpu) needs { std.Unsafe } {
+    let n = get(c, MMU_PAGES)
+    if n == 0 { return }
+    if n > MMU_PAGES_MAX {
+        mmu_flush(c)
+        return
+    }
+    for k in 0..n.to_u64() {
+        // Code was translated with MSR[IR] on, which may be off now.
+        let t = mmu_page(c, get(c, MMU_PAGES + 8 + k * 8) << 12, MMU_PEEK_CODE)
+        if !t.ok || t.pa >> 12 != get(c, MMU_PAGES + 12 + k * 8) {
+            mmu_flush(c)
+            return
+        }
+    }
+}
+/// icbi, and dcbf because some games rely on it: the line at `ea` may have new code.
+fn mmu_changed(c: Cpu, ea: u32, how: u32) needs { std.Unsafe } {
+    let t = mmu_translate(c, ea, how)
+    if t.ok && mmu_host(c, t.pa) != 0 && ld8(mmu_line(c, t.pa)) != 0 { mmu_flush(c) }
+}
+
+// ---- Performance counters ----------------------------------------------------------------------
+
+/// Brings the performance counters up to date. Like Dolphin's they can count cycles; its counts of
+/// loads and stores and of float instructions are missing.
+@overflow(wrap)
+pub fn mmu_count(c: Cpu) needs { std.Unsafe } {
+    let m0 = spr(c, 952)
+    let m1 = spr(c, 956)
+    if (m0 | m1) == 0 { return }
+    let now = cycles(c)
+    let gone = (now - get64(c, MMU_PMC_AT)).to_u32()
+    put64(c, MMU_PMC_AT, now)
+    let on = [(m0 >> 6 & 127, 953u32), (m0 & 63, 954), (m1 >> 27, 957), (m1 >> 22 & 31, 958)]
+    for k in on { if k.0 == 1 { set_spr(c, k.1, spr(c, k.1) + gone) } }
+    let rest = (spr(c, 954) | spr(c, 957) | spr(c, 958)) >> 31 != 0
+    if (m0 & 0x8000) != 0 && spr(c, 953) >> 31 != 0 || (m0 & 0x4000) != 0 && rest { put(c, O_PMI, 1) }
+}

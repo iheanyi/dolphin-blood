@@ -57,6 +57,7 @@ fn boot_disc(c: Cpu) needs { std.Unsafe, Host, Pool } fails { BootError } {
     put(c, G_XF + (0x500 + 0x3F * 4 + 2) * 4, one)
     if !blob_read(c, 0, 0x20, c.mem) { fail .BadDisc }
     di_booted(c, ld8(c.mem + 8) != 0)
+    mmu_pick(c)
     if !blob_read(c, 0x458, 4, c.mem + 0x20) { fail .BadDisc }
     let zone = rd32(c, 0x8000_0020)
     wr32(c, 0x8000_0020, 0x0D15_EA5E)
