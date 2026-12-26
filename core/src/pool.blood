@@ -34,6 +34,16 @@ pub extern service Pool {
     fn gl_show_end() = "gl_show_end";
     fn gl_show_read(to: u64, w: i32, h: i32) = "gl_show_read";
     fn gl_compare(color: u64, depth: u64, six: u32, x: i32, y: i32, w: i32, h: i32, note: u32, about: u64) = "gl_compare";
+    // Vulkan, see vk.blood: finding its functions and calling them.
+    fn vk_open_library(name: u64, how: i32) -> u64 = "dlopen";
+    fn vk_symbol(library: u64, name: u64) -> u64 = "dlsym";
+    fn vk_env(name: u64) -> u64 = "getenv";
+    fn vk_print(p: u64, n: u64) = "host_log";
+    fn vk_log(text: [u8]) = "host_log_line";
+    fn vk_write_file(path: [u8], bytes: [u8]) -> i32 = "host_file_write";
+    fn vk_threads(run: u64, a: u64, b: u64, count: u32) -> i32 = "host_pool_start";
+    @indirect fn vk_call(f: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u64, h: u64, i: u64) -> u64;
+    @indirect fn vk_call_barrier(f: u64, cb: u64, src: u32, dst: u32, flags: u32, n: u32, p: u64, bn: u32, bp: u64, im: u32, ip: u64);
 }
 pub extern service PoolSym { @c_symbol("gekko_work") fn work() -> std.ffi.CFn<fn(u64, u64, u32, u32)>; }
 
@@ -167,7 +177,7 @@ pub fn gpu_wait(c: Cpu) needs { std.Unsafe, Pool } {
 
 @c_fn("gekko_work") @overflow(wrap)
 fn on_work(q: u64, mem: u64, index: u32, count: u32) {
-    provide { std.Unsafe, Pool } {
+    provide { std.Unsafe } { provide { Pool } {
         let w = Cpu { st: q + Q_BLOCKS + index.to_u64() * BLOCK, mem }
         let head = q + Q_HEAD + index.to_u64() * 128
         let n: u64 = 0
@@ -195,5 +205,5 @@ fn on_work(q: u64, mem: u64, index: u32, count: u32) {
                 Pool.store(head, n)
             }
         }
-    }
+    } }
 }

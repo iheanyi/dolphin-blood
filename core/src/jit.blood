@@ -51,18 +51,18 @@ pub extern service Sym {
 
 @c_fn("gekko_interp") @overflow(wrap)
 fn on_interp(st: u64, mem: u64, pc: u32, inst: u32) {
-    provide { std.Unsafe, Pool } {
+    provide { std.Unsafe } { provide { Pool } {
         let c = Cpu { st, mem }
         put(c, O_PC, pc)
         put(c, O_NPC, pc + 4)
         exec_checked(c, inst)
-    }
+    } }
 }
 @c_fn("gekko_load")
-fn on_load(st: u64, mem: u64, ea: u32, n: u32) -> u32 { provide { std.Unsafe, Pool } { mmio_read(Cpu { st, mem }, ea, n) } }
+fn on_load(st: u64, mem: u64, ea: u32, n: u32) -> u32 { provide { std.Unsafe } { provide { Pool } { mmio_read(Cpu { st, mem }, ea, n) } } }
 @c_fn("gekko_store")
 fn on_store(st: u64, mem: u64, ea: u32, n: u32, v: u32) {
-    provide { std.Unsafe, Pool } { mmio_write(Cpu { st, mem }, ea, if n == 1 { v & 0xFF } else if n == 2 { v & 0xFFFF } else { v }, n) }
+    provide { std.Unsafe } { provide { Pool } { mmio_write(Cpu { st, mem }, ea, if n == 1 { v & 0xFF } else if n == 2 { v & 0xFFFF } else { v }, n) } }
 }
 
 /// Work emitted after the block body, off the hot path.
