@@ -9,7 +9,7 @@ Package {
             "MTLCreateSystemDefaultDevice", "objc_autoreleasePoolPush", "objc_autoreleasePoolPop", "objc_retain",
             "objc_release", "objc_getClass", "write", "CFStringCreateWithBytes", "malloc", "free",
             "fopen", "fread", "fwrite", "fflush", "rewind", "fclose", "supportsFamily:", "newCommandQueue",
-            "newBufferWithLength:options:", "contents", "new", "name",
+            "newBufferWithLength:options:", "contents", "new",
             "UTF8String", "localizedDescription", "colorAttachments", "objectAtIndexedSubscript:", "depthAttachment",
             "setTexture:", "setStoreAction:", "setLoadAction:", "setClearColor:", "setClearDepth:",
             "setVisibilityResultBuffer:", "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",

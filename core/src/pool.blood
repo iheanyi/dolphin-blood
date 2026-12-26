@@ -60,7 +60,6 @@ pub extern service Pool {
     @target(os: "macos") @objc("newBufferWithLength:options:") fn mtl_new_buffer(o: MtlId, n: u64, how: u64) -> u64
     @target(os: "macos") @objc("contents") fn mtl_contents(o: MtlId) -> u64
     @target(os: "macos") @objc("new") fn mtl_new(o: MtlId) -> u64
-    @target(os: "macos") @objc("name") fn mtl_name(o: MtlId) -> u64
     @target(os: "macos") @objc("UTF8String") fn mtl_utf8(o: MtlId) -> u64
     @target(os: "macos") @objc("localizedDescription") fn mtl_describe(o: MtlId) -> u64
     @target(os: "macos") @objc("colorAttachments") fn mtl_colors(o: MtlId) -> u64
