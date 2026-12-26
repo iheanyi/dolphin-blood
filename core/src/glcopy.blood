@@ -226,7 +226,7 @@ pub fn gl_present(c: Cpu, w: i32, h: i32) -> bool needs { std.Unsafe, Pool } {
     let g = get64(c, GL_AT)
     let (at, wide, high, stride) = display(c)
     if wide == 0 || high == 0 || at + stride * high > RAM_SIZE { return false }
-    if vk_or_show_start(get64(c, GL_AT), w, h) == 0 { return false }
+    if vk_or_show_start(g, w, h) == 0 { return false }
     // Memory first, since a game may show a picture it made without the GPU, or only partly with it.
     let some = false
     let whole = false
@@ -237,13 +237,13 @@ pub fn gl_present(c: Cpu, w: i32, h: i32) -> bool needs { std.Unsafe, Pool } {
             if ld32(e + CP_AT) == at && ld32(e + CP_H) >= high { whole = true }
         }
     }
-    if !whole { vk_or_show_memory(get64(c, GL_AT), c.mem + at.to_u64(), wide, high, stride, 0) }
+    if !whole { vk_or_show_memory(g, c.mem + at.to_u64(), wide, high, stride, 0) }
     if !some { return true }
     for n in 0..COPIES {
         let e = gl_kept(c, n)
         if !gl_shows(c, e, at, high, stride) { continue }
         let top = ((ld32(e + CP_AT) - at) / stride).to_i32()
-        vk_or_show(get64(c, GL_AT), C_WAYS.to_u32() + n, top, top + ld32(e + CP_H).to_i32(), high.to_i32())
+        vk_or_show(g, C_WAYS.to_u32() + n, top, top + ld32(e + CP_H).to_i32(), high.to_i32())
     }
     true
 }
@@ -252,7 +252,7 @@ fn gl_shows(c: Cpu, e: u64, at: u32, high: u32, stride: u32) -> bool needs { std
     let from = ld32(e + CP_AT)
     ld32(e + CP_LEN) != 0 && ld32(e + CP_FMT) == SCREEN && ld32(e + CP_STRIDE) == stride && from >= at && from < at + high * stride && gl_valid(c, e)
 }
-/// Shows what `gl_present` drew on Android.
+/// Shows what `gl_present` drew, on Android and with Metal.
 pub fn gl_shown(c: Cpu) needs { std.Unsafe, Pool } { vk_or_show_end(get64(c, GL_AT)) }
 /// Draws to `window`, an ANativeWindow, from now on; 0 for none.
 pub fn gl_to_window(c: Cpu, window: u64) needs { std.Unsafe, Pool } { vk_or_window(get64(c, GL_AT), window) }

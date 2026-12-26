@@ -76,6 +76,7 @@ const VKR_HOLES: u64 = 0x248
 const VKR_SHOWING: u64 = 0x24C // drawing to 1 the window, 2 its stand-in
 const VKR_AT: u64 = 0x250 // the picture's rectangle in it
 const VKR_SHOW: u64 = 0x260 // pipelines for the window
+const VKR_SHOWS: u64 = 0x268 // pictures presented
 const VKR_WORDS: u64 = 0x280
 const VKR_PUSH: u64 = 0x2C0
 const VKR_POOL: u64 = 0x2F0
@@ -822,7 +823,10 @@ fn vk_play(v: u64, t: u64, n: u64) needs { std.Unsafe, Pool } {
     let _ = vk_put(t, [1000001001, 0, 1, frame + 24, 1, r + VKR_CHAIN, r + VKR_NEXT, 0])
     let shown = vk_run(v, VKF_PRESENT, ld64(v + VKO_QUEUE), t, 0, 0, 0, 0, 0, 0).to_i32()
     // The window changed: new images next time. "Not quite right" (positive) will do, as Android says it of every rotated screen.
-    if shown < 0 || n % 32 == 0 && vk_resized(v, t) { vk_no_chain(v) }
+    if shown == SURFACE_LOST { Pool.store(v + VKO_STALE, 1) }
+    let count = ld32(r + VKR_SHOWS) + 1
+    st32(r + VKR_SHOWS, count)
+    if shown < 0 || count % 32 == 0 && vk_resized(v, t) { vk_no_chain(v) }
 }
 /// Has the window another size than its images? Android may only stretch them.
 fn vk_resized(v: u64, t: u64) -> bool needs { std.Unsafe, Pool } {
@@ -874,6 +878,7 @@ fn vk_play_clear(v: u64, t: u64, p: u64, end: u64) needs { std.Unsafe, Pool } {
 
 // ---- The window -----------------------------------------------------------------------------------
 
+const SURFACE_LOST: i32 = -1000000000
 fn vk_no_chain(v: u64) needs { std.Unsafe, Pool } {
     let r = v + VKO_REC
     if ld64(r + VKR_CHAIN) == 0 { return }
@@ -896,7 +901,10 @@ fn vk_chain(v: u64, t: u64) -> bool needs { std.Unsafe, Pool } {
     if surface == 0 { return false }
     if ld64(r + VKR_CHAIN) != 0 { return true }
     let c = t + 0x100
-    if vk_run(v, VKF_CAPABILITIES, gpu, surface, c, 0, 0, 0, 0, 0) != 0 { return false }
+    if vk_run(v, VKF_CAPABILITIES, gpu, surface, c, 0, 0, 0, 0, 0) != 0 {
+        Pool.store(v + VKO_STALE, 1)
+        return false
+    }
     let w = ld32(c + 8)
     let h = ld32(c + 12)
     if w == 0 || h == 0 { return false }
@@ -915,7 +923,10 @@ fn vk_chain(v: u64, t: u64) -> bool needs { std.Unsafe, Pool } {
     let blend: u32 = if (ld32(c + 44) & 1) != 0 { 1 } else { 8 }
     let info = vk_put(t + 0x10, [1000001000, 0, 0, surface, vk_two(count, ld32(v + VKO_FORMAT)), vk_two(ld32(v + VKO_FORMAT + 4), w), vk_two(h, 1), vk_two(16, 0), 0, 0, vk_two(turn, blend), vk_two(mode, 1), 0])
     st64(r + VKR_CHAIN, vk_make(v, VKF_SWAPCHAIN, info))
-    if ld64(r + VKR_CHAIN) == 0 { return false }
+    if ld64(r + VKR_CHAIN) == 0 {
+        Pool.store(v + VKO_STALE, 1)
+        return false
+    }
     st32(t, 8)
     let _ = vk_run(v, VKF_SWAP_IMAGES, ld64(v + VKO_DEVICE), ld64(r + VKR_CHAIN), t, t + 0x200, 0, 0, 0, 0)
     let n = std.num.min(ld32(t), 8)
@@ -952,6 +963,7 @@ fn vk_start_show(v: u64, t: u64, wide: u32, high: u32) needs { std.Unsafe, Pool 
             }
             if e == 1 || e == 2 { return }
             vk_no_chain(v)
+            if e == SURFACE_LOST { Pool.store(v + VKO_STALE, 1) }
         }
         if ld32(r + VKR_GOT) == 0 { return }
         w = ld32(r + VKR_WIDE)

@@ -41,6 +41,7 @@ const VKO_WINDOW: u64 = 192
 const VKO_SURFACE: u64 = 200
 const VKO_FORMAT: u64 = 208 // of the window
 const VKO_MAKING: u64 = 216 // u64 raised for every job
+const VKO_STALE: u64 = 0x150 // u64: the surface is lost, though the window may look the same
 const VKO_QUIT: u64 = 224
 const VKO_COUNTED: u64 = 232 // u64 x 3
 const VKO_MAIN: u64 = 256 // "main"
