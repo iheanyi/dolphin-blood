@@ -10,7 +10,7 @@
 #include <string.h>
 #include <time.h>
 
-extern int32_t gekko_run(const uint8_t *path, size_t, const uint8_t *saves, size_t, const uint8_t *name, size_t, int32_t pal);
+extern int32_t gekko_run(const uint8_t *path, size_t, const uint8_t *saves, size_t, const uint8_t *name, size_t, int32_t pal, int32_t renderer, int32_t scale);
 
 static JavaVM *vm;
 static jobject screen;  // the GameActivity
@@ -93,6 +93,13 @@ void front_present(uint64_t pixels, uint32_t w, uint32_t h, uint32_t stride) {
   pthread_mutex_unlock(&lock);
 }
 
+// The window for the hardware renderer, or 0. It stays until `front_window_done`.
+uint64_t front_window(void) {
+  pthread_mutex_lock(&lock);
+  return (uint64_t)window;
+}
+void front_window_done(void) { pthread_mutex_unlock(&lock); }
+
 struct source { AAudioStream *s; uint32_t rate; };
 static struct source sources[2];
 void front_sound(uint32_t k, uint64_t frames, uint32_t n, uint32_t rate) {
@@ -145,11 +152,11 @@ int32_t front_pace(uint64_t ns) {
 
 // ---- Called by Java --------------------------------------------------------------------------------
 
-struct job { char *path, *saves, *name; int pal; };
+struct job { char *path, *saves, *name; int pal, renderer, scale; };
 static void *run_job(void *p) {
   struct job *j = p;
   env_here();
-  gekko_run((uint8_t *)j->path, strlen(j->path), (uint8_t *)j->saves, strlen(j->saves), (uint8_t *)j->name, strlen(j->name), j->pal);
+  gekko_run((uint8_t *)j->path, strlen(j->path), (uint8_t *)j->saves, strlen(j->saves), (uint8_t *)j->name, strlen(j->name), j->pal, j->renderer, j->scale);
   (*vm)->DetachCurrentThread(vm);
   return 0;
 }
@@ -159,14 +166,15 @@ static char *text(JNIEnv *e, jstring s) {
   (*e)->ReleaseStringUTFChars(e, s, c);
   return r;
 }
-static void j_start(JNIEnv *e, jobject self, jstring path, jstring saves, jstring name, jboolean pal) {
+// `renderer` is 0 for software, 1 for OpenGL and 2 for OpenGL that never waits for the GPU's pictures.
+static void j_start(JNIEnv *e, jobject self, jstring path, jstring saves, jstring name, jboolean pal, jint renderer, jint scale) {
   if (running) return;
   screen = (*e)->NewGlobalRef(e, self);
   jclass k = (*e)->GetObjectClass(e, self);
   m_say = (*e)->GetMethodID(e, k, "say", "(Ljava/lang/String;)V");
   m_rumble = (*e)->GetMethodID(e, k, "rumble", "(IZ)V");
   struct job *j = malloc(sizeof *j);
-  *j = (struct job){text(e, path), text(e, saves), text(e, name), pal};
+  *j = (struct job){text(e, path), text(e, saves), text(e, name), pal, renderer, scale};
   pthread_attr_t a;
   pthread_attr_init(&a);
   pthread_attr_setstacksize(&a, 8 << 20);
@@ -212,7 +220,7 @@ int32_t front_on_load(uint64_t v) {
   JNIEnv *e;
   if ((*vm)->GetEnv(vm, (void **)&e, JNI_VERSION_1_6) != JNI_OK) return -1;
   static const JNINativeMethod m[] = {
-      {"start", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Z)V", j_start}, {"stop", "()V", j_stop},
+      {"start", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZII)V", j_start}, {"stop", "()V", j_stop},
       {"surface", "(Landroid/view/Surface;)V", j_surface}, {"pad", "(IZII)V", j_pad},
       {"ask", "(I)V", j_ask}, {"pause", "(Z)V", j_pause}, {"fast", "(Z)V", j_fast}};
   jclass k = (*e)->FindClass(e, "org/dolphinblood/GameActivity");

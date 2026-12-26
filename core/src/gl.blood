@@ -101,7 +101,7 @@ const GLB_RAW: u32 = 1 << 19 // the source factor is OpenGL's
 
 @inline(always) pub fn gl_on(c: Cpu) -> bool needs { std.Unsafe } { get64(c, GL_AT) != 0 }
 /// Whether only the GPU draws.
-@inline(always) fn gl_alone(c: Cpu) -> bool needs { std.Unsafe } {
+@inline(always) pub fn gl_alone(c: Cpu) -> bool needs { std.Unsafe } {
     let g = get64(c, GL_AT)
     g != 0 && ld32(g + GL_CHECK) == 0
 }

@@ -236,7 +236,7 @@ pub fn gl_present(c: Cpu, w: i32, h: i32) -> bool needs { std.Unsafe, Pool } {
             if ld32(e + CP_AT) == at && ld32(e + CP_H) >= high { whole = true }
         }
     }
-    if !whole { Pool.gl_show_memory(c.mem + at.to_u64(), wide, high, stride) }
+    if !whole { Pool.gl_show_memory(c.mem + at.to_u64(), wide, high, stride, 0) }
     if !some { return true }
     for n in 0..COPIES {
         let e = gl_kept(c, n)
@@ -255,5 +255,26 @@ fn gl_shows(c: Cpu, e: u64, at: u32, high: u32, stride: u32) -> bool needs { std
 pub fn gl_shown() needs { Pool } { Pool.gl_show_end() }
 /// Draws to `window`, an ANativeWindow, from now on; 0 for none.
 pub fn gl_to_window(window: u64) needs { Pool } { Pool.gl_window(window) }
-/// Saves what `gl_present` drew as a BMP file.
-pub fn gl_save_shot(file: str, w: i32, h: i32) -> bool needs { Pool } { Pool.gl_shot(std.bytes.of_str(file), w, h) != 0 }
+/// Draws `at`, an RGBA picture of `wide` by `high`, instead of the console's.
+pub fn gl_present_rgba(at: u64, wide: u32, high: u32, w: i32, h: i32) -> bool needs { Pool } {
+    if Pool.gl_show_start(w, h) == 0 { return false }
+    Pool.gl_show_memory(at, wide, high, wide * 4, 1)
+    true
+}
+/// What was just drawn for the window, as a BMP file.
+@overflow(wrap)
+pub fn gl_shot(c: Cpu, w: u32, h: u32) -> Vec<u8> needs { std.Unsafe, Host, Pool } {
+    let p = Host.zeroed((w * h * 4).to_u64())
+    let out: Vec<u8> = []
+    if p == 0 { return out }
+    Pool.gl_show_read(p, w.to_i32(), h.to_i32())
+    let size = w * h * 4
+    out.push(66)
+    out.push(77)
+    for v in [size + 54, 0, 54, 40, w, h, 0x0020_0001, 0, size, 0, 0, 0, 0] { le32(mut out, v) }
+    for k in 0..(w * h).to_u64() {
+        let v = ld32(p + k * 4)
+        le32(mut out, v & 0xFF00_FF00 | v >> 16 & 255 | (v & 255) << 16)
+    }
+    out
+}

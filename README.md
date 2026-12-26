@@ -18,7 +18,7 @@ It is not a complete port of Dolphin: Dolphin is about 500,000 lines and this is
 | Discs | ISO/GCM, CISO, GCZ, WIA, RVZ | 349 results equal; 301 of 320 timings within 10 ticks |
 | Video, serial, expansion interfaces, memory cards | yes | 879 of 882 results equal; the other three hash the time of day |
 | Save states | yes, own format | - |
-| Mac app | window, sound, four gamepads, keyboard | - |
+| Mac app | window, sound, four gamepads, keyboard, loading screen (`--no-splash` skips it) | - |
 | Android app | touch controls, gamepads, sound, save states | - |
 
 ## What does not

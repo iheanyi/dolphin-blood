@@ -25,7 +25,7 @@ import android.widget.Toast;
 public class GameActivity extends Activity implements SurfaceHolder.Callback {
     static { System.loadLibrary("gekko"); }
 
-    native void start(String path, String saves, String name, boolean pal);
+    native void start(String path, String saves, String name, boolean pal, int renderer, int scale);
     native void stop();
     native void surface(Surface s);
     native void pad(int port, boolean there, int hi, int lo);
@@ -69,7 +69,9 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             return;
         }
         String name = getIntent().getStringExtra("name");
-        start("fd:" + file.getFd(), getFilesDir() + "/saves", name.replace('/', '_'), false);
+        start("fd:" + file.getFd(), getFilesDir() + "/saves", name.replace('/', '_'), false,
+              // 0 draws without the GPU, 1 with it, 2 with it and faster.
+              getIntent().getIntExtra("renderer", 2), getIntent().getIntExtra("scale", 2));
     }
 
     @Override public void onWindowFocusChanged(boolean has) {

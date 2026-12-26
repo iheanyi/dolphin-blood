@@ -80,6 +80,7 @@ static void (*xProgramParameteri)(GLuint, GLenum, GLint);
 #define CAP_COUNT 64   // queries count pixels instead of only noticing them
 #define CAP_BARRIER 128 // CAP_FETCH by way of a texture, one triangle at a time
 static uint32_t caps;
+static int hidden;  // the context is one made here
 
 typedef void *(*loader)(const char *);
 static void *(*egl_proc)(const char *);
@@ -152,9 +153,9 @@ void gl_window(uint64_t window) {
   if (!edpy || ewin == (void *)window) return;
   void *next = window ? eCreateWindowSurface(edpy, econf, (void *)window, 0) : 0;
   void *was = ewin ? esurf : 0;
-  static void *hidden;
-  if (!hidden) hidden = esurf;
-  esurf = next ? next : hidden;
+  static void *nowhere;
+  if (!nowhere) nowhere = esurf;
+  esurf = next ? next : nowhere;
   ewin = next ? (void *)window : 0;
   eMakeCurrent(edpy, esurf, esurf, ectx);
   if (was) eDestroySurface(edpy, was);
@@ -219,6 +220,7 @@ static struct program *programs;
 static uint32_t program_count, program_room;
 static char cache_dir[1024], failure[4096];
 
+static int quietly;  // trying what a driver can do
 static GLuint compile(GLenum kind, const char *src, GLint n) {
   GLuint s = xCreateShader(kind);
   GLint ok;
@@ -226,6 +228,7 @@ static GLuint compile(GLenum kind, const char *src, GLint n) {
   xCompileShader(s);
   xGetShaderiv(s, GL_COMPILE_STATUS, &ok);
   if (ok) return s;
+  if (quietly) return xDeleteShader(s), 0;
   xGetShaderInfoLog(s, sizeof failure, 0, failure);
   fprintf(stderr, "gl: shader failed\n%s\n%.*s\n", failure, (int)n, src);
   xDeleteShader(s);
@@ -306,6 +309,29 @@ static GLuint link_program(const char *vs, size_t vn, const char *fs, size_t fn)
   return p;
 }
 
+// Whether the driver takes a fragment shader with an extension it says it has.
+static int takes(const char *extension, const char *rest) {
+  char fs[512];
+  static const char vs[] = "#version 300 es\nvoid main(){gl_Position=vec4(0.0,0.0,0.0,1.0);}\n";
+  snprintf(fs, sizeof fs, "#version 300 es\n#extension %s : require\nprecision highp float;\n%s\n", extension, rest);
+  if (!has(extension)) return 0;
+  quietly = 1;
+  GLuint v = compile(GL_VERTEX_SHADER, vs, sizeof vs - 1), f = compile(GL_FRAGMENT_SHADER, fs, (GLint)strlen(fs));
+  quietly = 0;
+  GLint ok = 0;
+  if (v && f) {
+    GLuint p = xCreateProgram();
+    xAttachShader(p, v), xAttachShader(p, f);
+    xLinkProgram(p);
+    xGetProgramiv(p, GL_LINK_STATUS, &ok);
+    xDeleteProgram(p);
+  }
+  if (v) xDeleteShader(v);
+  if (f) xDeleteShader(f);
+  if (!ok) fprintf(stderr, "gl: %s is announced but refused\n", extension);
+  return ok;
+}
+
 // Returns the program's number, from 1, or 0 if the driver refuses it.
 uint32_t gl_program(const uint8_t *vs, size_t vn, const uint8_t *fs, size_t fn) {
   GLuint p = link_program((const char *)vs, vn, (const char *)fs, fn);
@@ -358,6 +384,7 @@ static void cover(GLuint fbo, int x, int y, int w, int h, int fw, int fh) {
 // Starts the renderer: how 0 makes its own hidden context, 1 uses the calling thread's current one.
 // Returns the capabilities, or 0 if there is no usable OpenGL.
 uint32_t gl_open(uint32_t how, uint32_t times, const uint8_t *dir, size_t dir_len) {
+  hidden = how == 0;
 #if defined(__APPLE__)
   const char *angle = getenv("GEKKO_GLES");
   if (angle && how == 0) {
@@ -389,8 +416,8 @@ uint32_t gl_open(uint32_t how, uint32_t times, const uint8_t *dir, size_t dir_le
   GLint n = 0;
   if (strstr((const char *)xGetString(GL_VERSION), "OpenGL ES")) caps |= CAP_ES;
   if (caps & CAP_ES) {
-    if (has("GL_EXT_shader_framebuffer_fetch")) caps |= CAP_FETCH;
-    if (has("GL_EXT_blend_func_extended")) caps |= CAP_DUAL;
+    if (takes("GL_EXT_shader_framebuffer_fetch", "layout(location=0) inout vec4 o;void main(){o=o*0.5;}")) caps |= CAP_FETCH;
+    if (takes("GL_EXT_blend_func_extended", "layout(location=0,index=0) out vec4 o;layout(location=0,index=1) out vec4 p;void main(){o=vec4(0.0);p=vec4(1.0);}")) caps |= CAP_DUAL;
     if (has("GL_EXT_depth_clamp")) caps |= CAP_CLAMP;
     if (has("GL_NV_occlusion_query_samples")) caps |= CAP_COUNT;
     if (getenv("GEKKO_PLAIN")) caps &= ~(uint32_t)(CAP_FETCH | CAP_DUAL | CAP_CLAMP);
@@ -466,10 +493,11 @@ uint32_t gl_open(uint32_t how, uint32_t times, const uint8_t *dir, size_t dir_le
                        "u=min(floor(u/64.0),255.0);if(c.y!=1.0)u=floor(pow(u/255.0,vec3(c.y))*255.0+0.001);o=vec4(u/255.0,1.0);");
   // Pictures on the window: c is the rectangle's left and top edge and size, upside down when a.x is 1.
   p_show = make_pass("vec2 q=(gl_FragCoord.xy-c.xy)/c.zw;if(a.x==1)q.y=1.0-q.y;o=vec4(texture(s0,q).rgb,1.0);");
-  p_yuyv = make_pass("vec2 q=(gl_FragCoord.xy-c.xy)/c.zw;if(a.x==1)q.y=1.0-q.y;ivec2 z=textureSize(s0,0);\n"
-                     "ivec2 t=min(ivec2(q*vec2(z.x*2,z.y)),ivec2(z.x*2,z.y)-1);vec4 v=texelFetch(s0,ivec2(t.x>>1,t.y),0)*255.0;\n"
-                     "float y=1.164*((t.x&1)==0?v.r-16.0:v.b-16.0),u=v.g-128.0,w=v.a-128.0;\n"
-                     "o=vec4(clamp(vec3(y+1.596*w,y-0.391*u-0.813*w,y+2.018*u)/255.0,0.0,1.0),1.0);");
+  p_yuyv = make_pass("vec2 q=(gl_FragCoord.xy-c.xy)/c.zw;if(a.x==1)q.y=1.0-q.y;ivec2 z=textureSize(s0,0)*ivec2(2,1);\n"
+                     "q=q*vec2(z)-0.5;ivec2 f=ivec2(floor(q));q-=vec2(f);vec3 d=vec3(0);\n"
+                     "for(int k=0;k<4;k++){ivec2 e=ivec2(k&1,k>>1),t=clamp(f+e,ivec2(0),z-1);vec4 v=texelFetch(s0,ivec2(t.x>>1,t.y),0)*255.0;\n"
+                     "float y=1.164*((t.x&1)==0?v.r-16.0:v.b-16.0),u=v.g-128.0,w=v.a-128.0;vec2 m=mix(1.0-q,q,vec2(e));\n"
+                     "d+=m.x*m.y*clamp(vec3(y+1.596*w,y-0.391*u-0.813*w,y+2.018*u)/255.0,0.0,1.0);}o=vec4(d,1.0);");
   xGenFramebuffers(1, &copy_fbo);
   xEnable(GL_SCISSOR_TEST);
   if (caps & CAP_CLAMP) xEnable(DEPTH_CLAMP);
@@ -778,17 +806,19 @@ void gl_grab(uint32_t n, uint64_t to) {
 // ---- The window ---------------------------------------------------------------------------------------
 
 static int win_x, win_y, win_w, win_h;
+static GLuint win_fbo;  // stands in for the window of a hidden context
 // Starts a picture for the window, 4:3 in the middle of `w` by `h`; 0 asks the window for its size.
 int32_t gl_show_start(int32_t w, int32_t h) {
 #if !defined(__APPLE__)
-  if (!ewin) return 0;
+  if (hidden && !ewin && w == 0) return 0;
   if (w == 0) eQuerySurface(edpy, esurf, 0x3057, &w), eQuerySurface(edpy, esurf, 0x3056, &h);
 #endif
   if (w <= 0 || h <= 0) return 0;
+  if (hidden && !ewin && !win_fbo) win_fbo = framebuffer(texture(GL_RGBA8, w, h, GL_RGBA, GL_UNSIGNED_BYTE), 0), forget();
   win_w = w * 3 > h * 4 ? h * 4 / 3 : w, win_h = w * 3 > h * 4 ? h : w * 3 / 4;
   win_x = (w - win_w) / 2, win_y = (h - win_h) / 2;
   quiet();
-  xBindFramebuffer(GL_FRAMEBUFFER, 0);
+  xBindFramebuffer(GL_FRAMEBUFFER, win_fbo);
   xViewport(0, 0, w, h);
   xScissor(0, 0, w, h);
   static const float black[4] = {0, 0, 0, 1};
@@ -800,7 +830,6 @@ static void show(struct pass *p, int top, int bottom, int of) {
   use(p->id);
   xUniform4i(p->a, 1, 0, 0, 0);
   xUniform4f(p->c, (float)win_x, (float)(win_y + win_h - y1), (float)win_w, (float)(y1 - y0));
-  xBindFramebuffer(GL_FRAMEBUFFER, 0);
   xScissor(win_x, win_y + win_h - y1, win_w, y1 - y0);
   xDrawArrays(GL_TRIANGLES, 0, 3);
 }
@@ -809,42 +838,26 @@ void gl_show(uint32_t n, int32_t top, int32_t bottom, int32_t of) {
   bind(0, images[n].id, smooth_sampler);
   show(&p_show, top, bottom, of);
 }
-// Shows a picture from the console's memory.
-void gl_show_memory(uint64_t at, uint32_t w, uint32_t h, uint32_t stride) {
+// Shows a picture from memory: YUYV as the console keeps it, or RGBA if `rgba`.
+void gl_show_memory(uint64_t at, uint32_t w, uint32_t h, uint32_t stride, uint32_t rgba) {
   static uint32_t have_w, have_h;
+  if (!rgba) w /= 2;
   if (!ram_tex) xGenTextures(1, &ram_tex);
-  bind(0, ram_tex, plain_sampler);
+  bind(0, ram_tex, rgba ? smooth_sampler : plain_sampler);
   xActiveTexture(GL_TEXTURE0);
   xPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)stride / 4);
   if (have_w != w || have_h != h) {
     xTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
-    xTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)w / 2, (GLsizei)h, 0, GL_RGBA, GL_UNSIGNED_BYTE, (const void *)at);
-  } else xTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)w / 2, (GLsizei)h, GL_RGBA, GL_UNSIGNED_BYTE, (const void *)at);
+    xTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)w, (GLsizei)h, 0, GL_RGBA, GL_UNSIGNED_BYTE, (const void *)at);
+  } else xTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)w, (GLsizei)h, GL_RGBA, GL_UNSIGNED_BYTE, (const void *)at);
   have_w = w, have_h = h;
   xPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-  show(&p_yuyv, 0, 1, 1);
+  show(rgba ? &p_show : &p_yuyv, 0, 1, 1);
 }
 // Puts the picture on an Android window. Elsewhere the front end does it.
 void gl_show_end(void) { if (ewin) eSwapBuffers(edpy, esurf); }
-// Saves what the window will show as a BMP file.
-int32_t gl_shot(const uint8_t *name, size_t n, int32_t w, int32_t h) {
-  char file[1024];
-  size_t row = ((size_t)w * 3 + 3) & ~(size_t)3, size = 54 + row * (size_t)h;
-  uint8_t *b = calloc(1, size), *rgba = malloc((size_t)w * (size_t)h * 4);
-  if (n >= sizeof file || !b || !rgba) return free(b), free(rgba), 0;
-  memcpy(file, name, n), file[n] = 0;
-  xReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
-  const uint32_t head[] = {(uint32_t)size, 0, 54, 40, (uint32_t)w, (uint32_t)h, 24u << 16 | 1};
-  b[0] = 'B', b[1] = 'M';
-  memcpy(b + 2, head, sizeof head);
-  for (int y = 0; y < h; y++)
-    for (int x = 0; x < w; x++)
-      for (int k = 0; k < 3; k++) b[54 + (size_t)y * row + (size_t)x * 3 + (size_t)k] = rgba[((size_t)y * (size_t)w + (size_t)x) * 4 + 2 - (size_t)k];
-  FILE *f = fopen(file, "wb");
-  int ok = f && fwrite(b, 1, size, f) == size;
-  if (f) ok = fclose(f) == 0 && ok;
-  return free(b), free(rgba), ok;
-}
+// Reads what the window will show, RGBA with the bottom row first.
+void gl_show_read(uint64_t to, int32_t w, int32_t h) { xReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, (void *)to); }
 
 // ---- Bounding box -----------------------------------------------------------------------------------
 
