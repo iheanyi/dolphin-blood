@@ -27,6 +27,14 @@ pub fn use_card(c: Cpu, k: u32, path: str) -> bool needs { std.Unsafe, Host } {
     true
 }
 
+/// Sets the clock to `seconds` since 2000, before a game starts. The SDK's OSGetTime adds the time base to
+/// what the boot ROM leaves at 0x800030D8.
+@overflow(wrap)
+pub fn set_clock(c: Cpu, seconds: u32) needs { std.Unsafe } {
+    put(c, X_CLOCK, seconds)
+    st64(host(c, 0x8000_30D8), (seconds.to_u64() * 40_500_000).swap_bytes())
+}
+
 /// Calls guest code with r3-r5 set and returns its r3.
 @overflow(wrap)
 fn call_guest(c: Cpu, pc: u32, a: u32, b: u32, d: u32) -> u32 needs { std.Unsafe, Host, Pool } fails { BootError } {

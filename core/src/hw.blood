@@ -58,6 +58,7 @@ pub fn hw_reset(c: Cpu, pal: bool) needs { std.Unsafe, Host } {
     exi_reset(c, pal)
     gx_reset(c)
     audio_reset(c)
+    put(c, A_AICR, 0x42) // disc audio at 48 kHz, DSP audio at 32 kHz
     di_reset(c)
     // Dolphin counts one whole slice before the first instruction.
     put64(c, O_CYCLES, 20000)

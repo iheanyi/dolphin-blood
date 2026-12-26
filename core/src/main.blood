@@ -48,27 +48,28 @@ pub fn power_on(pal: bool) -> Cpu needs { std.Unsafe, Host, Pool } fails { BootE
     set_spr(c, 537, 2)
     set_spr(c, 538, 0xC000_1FFF)
     set_spr(c, 539, 0x2A)
-    set_gpr(c, 1, 0x816F_FFF0)
     set_cr_masked(c, 0, 0xFF)
     // Low memory globals left by the boot ROM.
     wr32(c, 0x8000_0020, 0x0D15_EA5E)
-    wr32(c, 0x8000_0024, 1)
     wr32(c, 0x8000_0028, RAM_SIZE)
     wr32(c, 0x8000_002C, 0x1000_0006)
-    wr32(c, 0x8000_0034, 0x817F_EC60)
     wr32(c, 0x8000_00D0, 0x0100_0000)
-    wr32(c, 0x8000_00F0, RAM_SIZE)
     wr32(c, 0x8000_00F8, 162_000_000)
     wr32(c, 0x8000_00FC, 486_000_000)
     for v in [0x300u32, 0x800, 0xC00] { wr32(c, 0x8000_0000 | v, 0x4C00_0064) }
     wr32(c, 0x8000_00CC, if pal { 1 } else { 0 })
     hw_reset(c, pal)
+    set_clock(c, get(c, X_CLOCK))
     c
 }
 
 /// Copies a DOL's sections into memory and points PC at its entry.
 pub fn load_dol(c: Cpu, b: [u8]) needs { std.Unsafe, Host } fails { BootError } {
     if b.len() < 0x100 { fail .BadDol }
+    // Programs get a handler that returns for every exception until they install their own.
+    for v in [0x100u32, 0x200, 0x300, 0x400, 0x500, 0x600, 0x700, 0x800, 0x900, 0xC00, 0xD00, 0xF00, 0x1300, 0x1400, 0x1700] {
+        st32(host(c, 0x8000_0000 | v), 0x4C00_0064u32.swap_bytes())
+    }
     for s in 0..18u64 {
         let off = be32(b, s * 4).to_u64()
         let addr = be32(b, 0x48 + s * 4)
@@ -245,7 +246,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             // Drawing threads: as many as suit this computer unless told; 0 draws on the machine's own.
             if (threads ?? 1) != 0 { gpu_threads(c, threads ?? 0) }
             if sram != "" { load_sram(c, std.sys.Fs.read(sram) catch { _ => std.bytes.of_str("") }) }
-            if clock != 0 { put(c, X_CLOCK, clock) }
+            if clock != 0 { set_clock(c, clock) }
             set_pad(c, 0, held.0, held.1, 0)
             for n in 0..2u64 {
                 if cards[n] != "" && !use_card(c, n.to_u32(), cards[n]) { std.sys.Stdio.eprintln("could not use the memory card ${cards[n]}") }

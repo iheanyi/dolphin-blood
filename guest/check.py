@@ -64,6 +64,8 @@ for region in 'ntsc', 'pal':
 # Seek times depend on where the last read ended to the nearest sector, hence the slack.
 compare('disc', ref('disc.txt.gz'), run(dol('disctest.iso')), slack=20)
 
+for f in 'boottest.dol', 'bootE.iso', 'bootJ.iso', 'bootP.iso':
+    compare('start of ' + f, ref(f[:-4] + '.txt.gz'), run('--fields', 400, dol(f)))
 compare('graphics FIFO', ref('fifo.txt.gz'), run('--fields', 600, dol('fifotest.dol')), slack=8)
 
 a, b = lines(ref('gx.txt.gz')), lines(run(dol('gxtest.dol')))
