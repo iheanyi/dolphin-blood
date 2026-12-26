@@ -706,11 +706,27 @@ fn exec31(c: Cpu, i: u32) needs { std.Unsafe, Pool } {
         if get(c, O_EXC) != 0 { return }
     }
 }
+/// Whole words only, as in Dolphin: uncached memory would get copies of anything smaller.
 @overflow(wrap) fn store_string(c: Cpu, i: u32, ea: u32, count: u32) needs { std.Unsafe, Pool } {
     let n = if count == 0 && (i >> 1 & 0x3FF) == 725 { 32 } else { count }
-    for k in 0..n {
-        mmu_write(c, ea + k, gpr(c, (rd(i) + k / 4) & 31) >> (24 - (k & 3) * 8), 1)
+    let at = ea & 0xFFFF_FFFC
+    let off = ea - at // bytes of the first word to keep
+    let k: u32 = 0
+    while k < n {
+        // Bytes from `off` on of this word are new, up to the end of the string.
+        let old = if off != 0 || n - k < 4 { mmu_read(c, at, 4) } else { 0 }
         if get(c, O_EXC) != 0 { return }
+        let w: u32 = 0
+        for b in 0..4u32 {
+            let sh = 24 - b * 8
+            let new = b >= off && k < n
+            w |= if new { (gpr(c, (rd(i) + k / 4) & 31) >> (24 - (k & 3) * 8) & 0xFF) << sh } else { old & 0xFF << sh }
+            if new { k += 1 }
+        }
+        mmu_write(c, at, w, 4)
+        if get(c, O_EXC) != 0 { return }
+        at += 4
+        off = 0
     }
 }
 

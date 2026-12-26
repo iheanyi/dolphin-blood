@@ -132,6 +132,10 @@ fn mmu_ibats(c: Cpu) needs { std.Unsafe } {
 pub fn mmu_init(c: Cpu) -> bool needs { std.Unsafe, Host, Pool } {
     let p = Host.zeroed(MMU_HOST_SIZE)
     if p == 0 { return false }
+    // The chip's number, the same as Dolphin's.
+    set_spr(c, 924, 0x0D96_E200)
+    set_spr(c, 925, 0x1840_C00D)
+    set_spr(c, 926, 0x82BB_08E8)
     put64(c, O_MMU, p)
     put64(c, O_MEM, c.mem)
     put64(c, O_LINES, p + MMU_LINES)
@@ -202,6 +206,7 @@ fn mmu_unsoft(c: Cpu, s: u64, k: u64) needs { std.Unsafe } {
     for n in 0..3u64 { st64(get64(c, O_MMU) + MMU_SOFT + n * MMU_SOFT_SIZE + (tag & 0xF_FFFF).to_u64() * 8, 0) }
 }
 
+/// Like Dolphin, it takes no notice of a page being uncached.
 @overflow(wrap)
 fn mmu_page(c: Cpu, ea: u32, how: u32) -> MmuTo needs { std.Unsafe } {
     let none = MmuTo { ok: false, pa: 0, wi: false, paged: true, direct: false }
@@ -222,7 +227,7 @@ fn mmu_page(c: Cpu, ea: u32, how: u32) -> MmuTo needs { std.Unsafe } {
             break
         }
         if !peek { st32(s + 32, k.to_u32()) }
-        return MmuTo { ok: true, pa: ld32(s + 8 + k * 4) | (ea & 0xFFF), wi: (pte & 0x60) != 0, paged: true, direct: false }
+        return MmuTo { ok: true, pa: ld32(s + 8 + k * 4) | (ea & 0xFFF), wi: false, paged: true, direct: false }
     }
     if seg >> 31 != 0 { return MmuTo { ok: false, pa: 0, wi: false, paged: true, direct: true } }
     if code && (seg & 0x1000_0000) != 0 { return none }
@@ -247,7 +252,7 @@ fn mmu_page(c: Cpu, ea: u32, how: u32) -> MmuTo needs { std.Unsafe } {
                 st32(s + 16 + way * 4, vsid)
                 st32(s + 24 + way * 4, pte)
             }
-            return MmuTo { ok: true, pa: (pte & 0xFFFF_F000) | (ea & 0xFFF), wi: (pte & 0x60) != 0, paged: true, direct: false }
+            return MmuTo { ok: true, pa: (pte & 0xFFFF_F000) | (ea & 0xFFF), wi: false, paged: true, direct: false }
         }
         hash = ~hash
         want |= 0x40
@@ -294,8 +299,12 @@ fn mmu_dsi(c: Cpu, ea: u32, write: bool) needs { std.Unsafe } {
     }
     set_spr(c, 18, if write { 0x4200_0000 } else { 0x4000_0000 })
     set_spr(c, 19, ea)
-    // An access in two halves can fail twice; the last one's address counts.
-    if get(c, O_EXC) == 0 { raise(c, 0x300, get(c, O_PC), 0) }
+    put(c, O_EXC, 2)
+}
+/// Raises the exception that `mmu_dsi` asked for. An access in several parts tries them all first, so
+/// the last one that failed sets DAR.
+fn mmu_deliver(c: Cpu) needs { std.Unsafe } {
+    if get(c, O_EXC) == 2 { raise(c, 0x300, get(c, O_PC), 0) }
 }
 /// A physical address without memory. Hardware reports it through the processor interface.
 fn mmu_lost(c: Cpu, ea: u32, write: bool) needs { std.Unsafe } {
@@ -344,6 +353,11 @@ pub fn mmu_read(c: Cpu, ea: u32, n: u32) -> u32 needs { std.Unsafe, Pool } {
     if (e & MMU_RAM) != 0 && o + n <= 0x2_0000 { return mmu_ld(c.mem + ((e & 0xFFFE_0000) | o).to_u64(), n) }
     mmu_read_slow(c, ea, n)
 }
+fn mmu_read_slow(c: Cpu, ea: u32, n: u32) -> u32 needs { std.Unsafe, Pool } {
+    let v = mmu_read_part(c, ea, n)
+    mmu_deliver(c)
+    v
+}
 @inline(always) @overflow(wrap)
 pub fn mmu_write(c: Cpu, ea: u32, v: u32, n: u32) needs { std.Unsafe, Pool } {
     let e = ld32(get64(c, O_DMAP) + (ea >> 17).to_u64() * 4)
@@ -354,22 +368,44 @@ pub fn mmu_write(c: Cpu, ea: u32, v: u32, n: u32) needs { std.Unsafe, Pool } {
     }
     mmu_write_slow(c, ea, v, n)
 }
-@inline(always) @overflow(wrap)
-pub fn mmu_read64(c: Cpu, ea: u32) -> u64 needs { std.Unsafe, Pool } {
-    let hi = mmu_read(c, ea, 4)
-    hi.to_u64() << 32 | mmu_read(c, ea + 4, 4).to_u64()
+fn mmu_write_slow(c: Cpu, ea: u32, v: u32, n: u32) needs { std.Unsafe, Pool } {
+    mmu_write_part(c, ea, v, n)
+    mmu_deliver(c)
 }
 @inline(always) @overflow(wrap)
+pub fn mmu_read64(c: Cpu, ea: u32) -> u64 needs { std.Unsafe, Pool } {
+    let e = ld32(get64(c, O_DMAP) + (ea >> 17).to_u64() * 4)
+    let o = ea & 0x1_FFFF
+    if (e & MMU_RAM) != 0 && o + 8 <= 0x2_0000 { return ld64(c.mem + ((e & 0xFFFE_0000) | o).to_u64()).swap_bytes() }
+    mmu_read64_slow(c, ea)
+}
+@overflow(wrap)
+fn mmu_read64_slow(c: Cpu, ea: u32) -> u64 needs { std.Unsafe, Pool } {
+    let hi = mmu_read_part(c, ea, 4)
+    // Within a page this is one access, which fails once.
+    let lo = if get(c, O_EXC) == 2 && (ea & 0xFFF) <= 0xFF8 { 0 } else { mmu_read_part(c, ea + 4, 4) }
+    mmu_deliver(c)
+    hi.to_u64() << 32 | lo.to_u64()
+}
+/// Two writes, even within a page.
+@overflow(wrap)
 pub fn mmu_write64(c: Cpu, ea: u32, v: u64) needs { std.Unsafe, Pool } {
-    mmu_write(c, ea, (v >> 32).to_u32(), 4)
-    mmu_write(c, ea + 4, v.to_u32(), 4)
+    let e = ld32(get64(c, O_DMAP) + (ea >> 17).to_u64() * 4)
+    let o = ea & 0x1_FFFF
+    if (e & (MMU_RAM | MMU_WI)) == MMU_RAM && o + 8 <= 0x2_0000 {
+        st64(c.mem + ((e & 0xFFFE_0000) | o).to_u64(), v.swap_bytes())
+        return
+    }
+    mmu_write_part(c, ea, (v >> 32).to_u32(), 4)
+    mmu_write_part(c, ea + 4, v.to_u32(), 4)
+    mmu_deliver(c)
 }
 
 @overflow(wrap)
-fn mmu_read_slow(c: Cpu, ea: u32, n: u32) -> u32 needs { std.Unsafe, Pool } {
+fn mmu_read_part(c: Cpu, ea: u32, n: u32) -> u32 needs { std.Unsafe, Pool } {
     if (ea & 0xFFF) + n > 0x1000 {
         let v: u32 = 0
-        for k in 0..n { v = v << 8 | mmu_read_slow(c, ea + k, 1) }
+        for k in 0..n { v = v << 8 | mmu_read_part(c, ea + k, 1) }
         return v
     }
     let t = mmu_translate(c, ea, MMU_READ)
@@ -388,11 +424,11 @@ fn mmu_read_slow(c: Cpu, ea: u32, n: u32) -> u32 needs { std.Unsafe, Pool } {
 }
 
 @overflow(wrap)
-fn mmu_write_slow(c: Cpu, ea: u32, v: u32, n: u32) needs { std.Unsafe, Pool } {
+fn mmu_write_part(c: Cpu, ea: u32, v: u32, n: u32) needs { std.Unsafe, Pool } {
     if (ea & 0xFFF) + n > 0x1000 {
         let second = (ea & 0xFFF) + n - 0x1000
-        mmu_write_slow(c, ea, v >> (second * 8), n - second)
-        mmu_write_slow(c, ea + n - second, v, second)
+        mmu_write_part(c, ea, v >> (second * 8), n - second)
+        mmu_write_part(c, ea + n - second, v, second)
         return
     }
     let t = mmu_translate(c, ea, MMU_WRITE)
@@ -412,8 +448,8 @@ fn mmu_write_slow(c: Cpu, ea: u32, v: u32, n: u32) needs { std.Unsafe, Pool } {
         let w = v.rotate_right(((ea & 3) + n) * 8 & 31)
         let at = ea & 0xFFFF_FFF8
         while at != (ea + n + 7 & 0xFFFF_FFF8) {
-            mmu_write_slow(c, at, w, 4)
-            mmu_write_slow(c, at + 4, w, 4)
+            mmu_write_part(c, at, w, 4)
+            mmu_write_part(c, at + 4, w, 4)
             at += 8
         }
         return
@@ -448,6 +484,7 @@ fn mmu_zero_line(c: Cpu, ea: u32) needs { std.Unsafe, Pool } {
     let t = mmu_translate(c, at, MMU_WRITE)
     if !t.ok {
         if !t.direct { mmu_dsi(c, at, true) }
+        mmu_deliver(c)
         return
     }
     let h = mmu_host(c, t.pa)
