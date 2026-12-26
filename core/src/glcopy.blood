@@ -1,0 +1,280 @@
+/// Copies of the framebuffer that stay on the GPU, because reading them back is what a phone is slowest at.
+/// The console's memory is left as it was, and a hash of it tells when the game has put something else there.
+/// A copy is written out when it is needed in memory after all: for a save state, a load of texture memory, or
+/// a texture that isn't laid out like the copy. A program reading a copy with the processor doesn't see it.
+namespace gekko
+
+const GL_COPIES: u64 = 0x2000 // entries of 64 bytes, in the hardware renderer's block
+const COPIES: u32 = 64
+const CP_AT: u64 = 0 // address
+const CP_LEN: u64 = 4 // bytes covered, or 0
+const CP_STRIDE: u64 = 8 // bytes for each line, or row of blocks
+const CP_W: u64 = 12 // size in the console's pixels
+const CP_H: u64 = 16
+const CP_FMT: u64 = 20 // texture format, or SCREEN
+const CP_SAVED: u64 = 24 // memory has it too
+const CP_USED: u64 = 28 // for finding the oldest
+const CP_SUM: u64 = 32 // u64 hash of the memory it stands for
+const CP_AGE: u64 = 40 // u64 age of the image cache when that was last compared
+const SCREEN: u32 = 16
+
+@inline(always) @overflow(wrap) fn gl_kept(c: Cpu, n: u32) -> u64 needs { std.Unsafe } { get64(c, GL_AT) + GL_COPIES + n.to_u64() * 64 }
+
+@inline(always) @overflow(wrap)
+fn gl_overlaps(e: u64, at: u32, len: u32) -> bool needs { std.Unsafe } { ld32(e + CP_LEN) != 0 && at < ld32(e + CP_AT) + ld32(e + CP_LEN) && ld32(e + CP_AT) < at + len }
+
+fn gl_sum(c: Cpu, e: u64) -> u64 needs { std.Unsafe } { hash_bytes(phys(c, ld32(e + CP_AT)), ld32(e + CP_LEN).to_u64(), 1) }
+
+/// Whether the copy is still what the game would find in memory. Drops it if not.
+fn gl_valid(c: Cpu, e: u64) -> bool needs { std.Unsafe } {
+    let age = ld64(get64(c, G_CACHE) + C_AGE)
+    if ld64(e + CP_AGE) == age { return true }
+    if gl_sum(c, e) != ld64(e + CP_SUM) {
+        st32(e + CP_LEN, 0)
+        return false
+    }
+    st64(e + CP_AGE, age)
+    true
+}
+
+/// Drops copies that touch the given memory.
+pub fn gl_forget(c: Cpu, at: u32, len: u32) needs { std.Unsafe } { for n in 0..COPIES { if gl_overlaps(gl_kept(c, n), at, len) { st32(gl_kept(c, n) + CP_LEN, 0) } } }
+
+/// Writes copies that touch the given memory there.
+pub fn gl_write(c: Cpu, from: u32, len: u32) needs { std.Unsafe, Pool } {
+    for n in 0..COPIES {
+        let e = gl_kept(c, n)
+        if gl_overlaps(e, from & 0x01FF_FFFF, len) && ld32(e + CP_SAVED) == 0 && gl_valid(c, e) { gl_write_copy(c, n) }
+    }
+}
+fn gl_write_all(c: Cpu) needs { std.Unsafe, Pool } { gl_write(c, 0, RAM_SIZE) }
+
+/// Finds room for a copy and describes it, all but its picture. Returns its number.
+@overflow(wrap)
+fn gl_new(c: Cpu, at: u32, stride: u32, rows: u32, w: u32, h: u32, fmt: u32) -> u32 needs { std.Unsafe } {
+    let g = get64(c, GL_AT)
+    let len = stride * rows
+    let best: u32 = 0
+    let same = false
+    for n in 0..COPIES {
+        let e = gl_kept(c, n)
+        // Taking the place of an older copy to the same address saves making another texture.
+        if ld32(e + CP_AT) == at && ld32(e + CP_W) == w && ld32(e + CP_H) == h && ld32(e + CP_FMT) == fmt {
+            best = n
+            same = true
+        }
+        if gl_overlaps(e, at, len) { st32(e + CP_LEN, 0) }
+    }
+    if !same {
+        for n in 1..COPIES {
+            let e = gl_kept(c, n)
+            let b = gl_kept(c, best)
+            if ld32(b + CP_LEN) != 0 && (ld32(e + CP_LEN) == 0 || ld32(e + CP_USED) < ld32(b + CP_USED)) { best = n }
+        }
+    }
+    let e = gl_kept(c, best)
+    st32(g + GL_STAMP, ld32(g + GL_STAMP) + 1)
+    st32(e + CP_AT, at)
+    st32(e + CP_LEN, len)
+    st32(e + CP_STRIDE, stride)
+    st32(e + CP_W, w)
+    st32(e + CP_H, h)
+    st32(e + CP_FMT, fmt)
+    st32(e + CP_SAVED, 0)
+    st32(e + CP_USED, ld32(g + GL_STAMP))
+    st64(e + CP_SUM, gl_sum(c, e))
+    st64(e + CP_AGE, ld64(get64(c, G_CACHE) + C_AGE))
+    best
+}
+
+/// Keeps the copy to a texture that `copy_texture` would write.
+@overflow(wrap)
+fn gl_keep_texture(c: Cpu, v: u32, left: i32, top: i32, stride: u32) -> bool needs { std.Unsafe, Pool } {
+    let pix = bp(c, 0x43) & 7
+    let t = v >> 3 & 15
+    let kind = t / 2 + (t & 1) * 8
+    if kind > 12 { return false }
+    let intensity = (kind <= 3 || kind == 8) && (v >> 15 & 1) != 0 && (v >> 16 & 1) != 0 && pix != 3
+    let halve = v >> 9 & 1
+    let wh = bp(c, 0x4A)
+    let fmt = match kind {
+        0 | 2 | 3 | 4 | 5 | 6 => kind,
+        11 | 12 => 3,
+        _ => 1,
+    }
+    let bw = block_w(fmt)
+    let bh = block_h(fmt)
+    let nx = (((wh & 0x3FF) + 1 >> halve) + bw - 1) / bw
+    let ny = (((wh >> 10 & 0x3FF) + 1 >> halve) + bh - 1) / bh
+    let at = bp(c, 0x4B) << 5 & 0x01FF_FFFF
+    // Rows of blocks with gaps between them are no texture anyone could use.
+    if nx == 0 || ny == 0 || nx * (if fmt == 6 { 64 } else { 32 }) != stride || at + stride * ny > RAM_SIZE { return false }
+    let n = gl_new(c, at, stride, ny, nx * bw, ny * bh, fmt)
+    let what: u32 = if pix == 3 { 3 } else if pix == 1 { 1 } else { 0 }
+    Pool.gl_copy_texture(C_WAYS.to_u32() + n, left, top, (nx * bw).to_i32(), (ny * bh).to_i32(), kind | what << 4 | halve << 8 | (if intensity { 0x200 } else { 0 }))
+    true
+}
+
+/// Keeps the copy to the screen that `copy_xfb` would write.
+@overflow(wrap)
+fn gl_keep_screen(c: Cpu, v: u32, left: i32, top: i32, right: i32, bottom: i32, stride: u32) -> bool needs { std.Unsafe, Pool } {
+    let scale = bp(c, 0x4E) & 0x1FF
+    let ys = if (v >> 10 & 1) != 0 { 256.0f32 / scale.to_f32() } else { scale.to_f32() / 256.0f32 }
+    let w = (right - left).to_u32()
+    let h = bottom - top
+    let out = (h.to_f32() * ys).to_i32()
+    let lines = fma((h - 1).to_f32(), ys, 1.0).to_i32()
+    let at = bp(c, 0x4B) << 5 & 0x01FF_FFFF
+    if out <= 0 || lines <= 0 || lines > 1024 || w * 2 > stride || at + stride * lines.to_u32() > RAM_SIZE { return false }
+    let f0 = bp(c, 0x53)
+    let f1 = bp(c, 0x54)
+    let above = (f0 & 63) + (f0 >> 6 & 63)
+    let mid = (f0 >> 12 & 63) + (f0 >> 18 & 63) + (f1 & 63)
+    let below = (f1 >> 6 & 63) + (f1 >> 12 & 63)
+    let n = gl_new(c, at, stride, lines.to_u32(), w, lines.to_u32(), SCREEN)
+    let power = match v >> 7 & 3 {
+        0 => 1.0f32,
+        1 => 1.0f32 / 1.7f32,
+        _ => 1.0f32 / 2.2f32,
+    }
+    Pool.gl_copy_screen(C_WAYS.to_u32() + n, left, top, w.to_i32(), h, lines, above | mid << 8 | below << 16, if (v & 1) != 0 { top } else { 0 }, (if (v >> 1 & 1) != 0 { bottom } else { EFB_H }) - 1, h.to_f32() / out.to_f32(), power)
+    true
+}
+
+/// The number of the image that holds a texture of format `f`, `w` by `h`, if it is a copy kept here. Copies
+/// that are in the texture some other way are written to memory first.
+@overflow(wrap)
+fn gl_find(c: Cpu, at: u32, len: u32, f: u32, w: u32, h: u32) -> u32 needs { std.Unsafe, Pool } {
+    let g = get64(c, GL_AT)
+    if ld32(g + GL_KEEP) == 0 { return NONE }
+    for n in 0..COPIES {
+        let e = gl_kept(c, n)
+        if !gl_overlaps(e, at, len) || !gl_valid(c, e) { continue }
+        let bw = block_w(f)
+        if ld32(e + CP_AT) == at && ld32(e + CP_FMT) == f && (w + bw - 1) / bw * bw == ld32(e + CP_W) && h <= ld32(e + CP_H) {
+            st32(e + CP_USED, ld32(g + GL_STAMP))
+            return C_WAYS.to_u32() + n
+        }
+        if ld32(e + CP_SAVED) == 0 { gl_write_copy(c, n) }
+    }
+    NONE
+}
+
+/// Writes copy `n` to the console's memory, in the console's size.
+@overflow(wrap)
+fn gl_write_copy(c: Cpu, n: u32) needs { std.Unsafe, Pool } {
+    let e = gl_kept(c, n)
+    let w = ld32(e + CP_W)
+    let h = ld32(e + CP_H)
+    let f = ld32(e + CP_FMT)
+    let stride = ld32(e + CP_STRIDE)
+    let pix = get64(c, GL_AT) + GL_GRAB
+    Pool.gl_grab(C_WAYS.to_u32() + n, pix)
+    let to = phys(c, ld32(e + CP_AT))
+    for y in 0..h {
+        let line = pix + (y * w).to_u64() * 4
+        if f == SCREEN {
+            for x in 0..w.to_u64() {
+                let p = ld32(line + x * 4)
+                st32(c.st + X_ROWS + 4 + x * 4, yuv((p & 255).to_i32(), (p >> 8 & 255).to_i32(), (p >> 16 & 255).to_i32()))
+            }
+            encode_line(c, w)
+            blit(to + (y * stride).to_u64(), c.st + X_LINE, w * 2)
+        } else {
+            for x in 0..w { put_texel(to + (y / block_h(f) * stride + x / block_w(f) * (if f == 6 { 64 } else { 32 })).to_u64(), f, x % block_w(f), y % block_h(f), ld32(line + x.to_u64() * 4)) }
+        }
+    }
+    st32(e + CP_SAVED, 1)
+    st64(e + CP_SUM, gl_sum(c, e))
+}
+
+/// Stores a decoded colour as texel (x, y) of the block at `p`: the reverse of `texel`.
+@overflow(wrap)
+fn put_texel(p: u64, f: u32, x: u32, y: u32, v: u32) needs { std.Unsafe } {
+    let k = (y * block_w(f) + x).to_u64()
+    let r = v & 255
+    let g = v >> 8 & 255
+    let b = v >> 16 & 255
+    let a = v >> 24
+    match f {
+        0 => {
+            let o = p + k / 2
+            if (k & 1) == 0 { st8(o, (r & 0xF0).to_u8()) } else { st8(o, ld8(o) | (r >> 4).to_u8()) }
+        }
+        1 => st8(p + k, r.to_u8()),
+        2 => st8(p + k, (a & 0xF0 | r >> 4).to_u8()),
+        3 => put16(p + k * 2, a, r),
+        4 => st16(p + k * 2, (r >> 3 << 11 | g >> 2 << 5 | b >> 3).to_u16().swap_bytes()),
+        5 => {
+            let q = if a >> 5 == 7 { 0x8000 | r >> 3 << 10 | g >> 3 << 5 | b >> 3 } else { a >> 5 << 12 | r >> 4 << 8 | g >> 4 << 4 | b >> 4 }
+            st16(p + k * 2, q.to_u16().swap_bytes())
+        }
+        _ => {
+            put16(p + k * 2, a, r)
+            put16(p + k * 2 + 32, g, b)
+        }
+    }
+}
+
+// ---- Showing pictures -----------------------------------------------------------------------------
+
+/// Draws the picture the console is showing into the window's framebuffer, `w` by `h` pixels, or as large as
+/// an Android window is if they are 0. The front end then shows the framebuffer, or `gl_shown` does on Android.
+@overflow(wrap)
+pub fn gl_present(c: Cpu, w: i32, h: i32) -> bool needs { std.Unsafe, Pool } {
+    gl_flush(c)
+    let (at, wide, high, stride) = display(c)
+    if wide == 0 || high == 0 || at + stride * high > RAM_SIZE { return false }
+    if Pool.gl_show_start(w, h) == 0 { return false }
+    // Memory first, since a game may show a picture it made without the GPU, or only partly with it.
+    let some = false
+    let whole = false
+    for n in 0..COPIES {
+        let e = gl_kept(c, n)
+        if gl_shows(c, e, at, high, stride) {
+            some = true
+            if ld32(e + CP_AT) == at && ld32(e + CP_H) >= high { whole = true }
+        }
+    }
+    if !whole { Pool.gl_show_memory(c.mem + at.to_u64(), wide, high, stride, 0) }
+    if !some { return true }
+    for n in 0..COPIES {
+        let e = gl_kept(c, n)
+        if !gl_shows(c, e, at, high, stride) { continue }
+        let top = ((ld32(e + CP_AT) - at) / stride).to_i32()
+        Pool.gl_show(C_WAYS.to_u32() + n, top, top + ld32(e + CP_H).to_i32(), high.to_i32())
+    }
+    true
+}
+@overflow(wrap)
+fn gl_shows(c: Cpu, e: u64, at: u32, high: u32, stride: u32) -> bool needs { std.Unsafe } {
+    let from = ld32(e + CP_AT)
+    ld32(e + CP_LEN) != 0 && ld32(e + CP_FMT) == SCREEN && ld32(e + CP_STRIDE) == stride && from >= at && from < at + high * stride && gl_valid(c, e)
+}
+/// Shows what `gl_present` drew on Android.
+pub fn gl_shown() needs { Pool } { Pool.gl_show_end() }
+/// Draws to `window`, an ANativeWindow, from now on; 0 for none.
+pub fn gl_to_window(window: u64) needs { Pool } { Pool.gl_window(window) }
+/// Draws `at`, an RGBA picture of `wide` by `high`, instead of the console's.
+pub fn gl_present_rgba(at: u64, wide: u32, high: u32, w: i32, h: i32) -> bool needs { Pool } {
+    if Pool.gl_show_start(w, h) == 0 { return false }
+    Pool.gl_show_memory(at, wide, high, wide * 4, 1)
+    true
+}
+/// What was just drawn for the window, as a BMP file.
+@overflow(wrap)
+pub fn gl_shot(c: Cpu, w: u32, h: u32) -> Vec<u8> needs { std.Unsafe, Host, Pool } {
+    let p = Host.zeroed((w * h * 4).to_u64())
+    let out: Vec<u8> = []
+    if p == 0 { return out }
+    Pool.gl_show_read(p, w.to_i32(), h.to_i32())
+    let size = w * h * 4
+    out.push(66)
+    out.push(77)
+    for v in [size + 54, 0, 54, 40, w, h, 0x0020_0001, 0, size, 0, 0, 0, 0] { le32(mut out, v) }
+    for k in 0..(w * h).to_u64() {
+        let v = ld32(p + k * 4)
+        le32(mut out, v & 0xFF00_FF00 | v >> 16 & 255 | (v & 255) << 16)
+    }
+    out
+}

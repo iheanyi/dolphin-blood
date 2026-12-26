@@ -8,7 +8,7 @@ const X_WHICH: u64 = G_WORK + 0x7100
 const X_LINE: u64 = G_WORK + 0x7200 // u8 x 1280: one encoded line
 
 @overflow(wrap)
-fn efb_copy(c: Cpu, v: u32) needs { std.Unsafe } {
+fn efb_copy(c: Cpu, v: u32) needs { std.Unsafe, Pool } {
     let tl = bp(c, 0x49)
     let wh = bp(c, 0x4A)
     let left = (tl & 0x3FF).to_i32()
@@ -19,20 +19,23 @@ fn efb_copy(c: Cpu, v: u32) needs { std.Unsafe } {
     if right > EFB_W { right = EFB_W }
     if bottom > EFB_H { bottom = EFB_H }
     let stride = (bp(c, 0x4D) & 0x3FF) << 5
-    if stride != 0 {
-        if (v >> 14 & 1) != 0 { copy_xfb(c, v, left, top, right, bottom, stride) } else { copy_texture(c, v, left, top, stride) }
+    let screen = (v >> 14 & 1) != 0
+    let kept = gl_on(c) && gl_copy(c, v, left, top, right, bottom, stride)
+    if stride != 0 && !kept {
+        if screen { copy_xfb(c, v, left, top, right, bottom, stride) } else { copy_texture(c, v, left, top, stride) }
     }
     if (v >> 11 & 1) != 0 { clear(c, left, top, right, bottom) }
 }
 
 @overflow(wrap)
-fn clear(c: Cpu, left: i32, top: i32, right: i32, bottom: i32) needs { std.Unsafe } {
+fn clear(c: Cpu, left: i32, top: i32, right: i32, bottom: i32) needs { std.Unsafe, Pool } {
     let ar = bp(c, 0x4F)
     let color = (ar & 255) << 24 | bp(c, 0x50) << 8 | (ar >> 8 & 255)
     let z = bp(c, 0x51) & 0xFF_FFFF
     let fmt = bp(c, 0x43) & 7
     let bm = bp(c, 0x41)
     let depth = (bp(c, 0x40) >> 4 & 1) != 0
+    if gl_clear(c, left, top, right, bottom, color, z) { return }
     let y = top
     while y < bottom {
         let o = pixel_at(left, y)
@@ -56,6 +59,34 @@ fn gamma_table(c: Cpu, n: u32) needs { std.Unsafe } {
 }
 
 @inline(always) @overflow(wrap) fn round8(v: i32) -> i32 { (v >> 8) + (v >> 7 & 1) }
+
+/// Brightness less 16, and the two colour differences << 8 and << 16.
+@inline(always) @overflow(wrap)
+fn yuv(r: i32, g: i32, b: i32) -> u32 {
+    let yy = (66 * r + 129 * g + 25 * b).to_u32()
+    let uu = round8(-38 * r - 74 * g + 112 * b)
+    let vv = round8(112 * r - 94 * g - 18 * b)
+    (yy >> 8) + (yy >> 7 & 1) | (uu + 128).to_u32() << 8 | (vv + 128).to_u32() << 16
+}
+/// Turns the `w` pixels from X_ROWS + 4 into YUYV at X_LINE.
+@overflow(wrap)
+fn encode_line(c: Cpu, w: u32) needs { std.Unsafe } {
+    let row = c.st + X_ROWS
+    let enc = c.st + X_LINE
+    st32(row, ld32(row + 4))
+    st32(row + 4 + w.to_u64() * 4, ld32(row + w.to_u64() * 4))
+    let k: u64 = 0
+    while k < w.to_u64() {
+        let p = ld32(row + k * 4)
+        let q = ld32(row + k * 4 + 4)
+        let r = ld32(row + k * 4 + 8)
+        st8(enc + k * 2, ((q & 255) + 16).to_u8())
+        st8(enc + k * 2 + 1, (((p >> 8 & 255) + (q >> 8 & 255) * 2 + (r >> 8 & 255)) >> 2).to_u8())
+        st8(enc + k * 2 + 2, ((r & 255) + 16).to_u8())
+        st8(enc + k * 2 + 3, (((p >> 16 & 255) + (q >> 16 & 255) * 2 + (r >> 16 & 255)) >> 2).to_u8())
+        k += 2
+    }
+}
 
 @overflow(wrap)
 fn copy_xfb(c: Cpu, v: u32, left: i32, top: i32, right: i32, bottom: i32, stride: u32) needs { std.Unsafe } {
@@ -98,25 +129,9 @@ fn copy_xfb(c: Cpu, v: u32, left: i32, top: i32, right: i32, bottom: i32, stride
                     let sum = ((a >> s & 255) * above + (m >> s & 255) * mid + (b >> s & 255) * below) >> 6
                     rgb[i] = ld8(c.st + X_GAMMA + std.num.min(sum, 255).to_u64()).to_i32()
                 }
-                let yy = (66 * rgb[2] + 129 * rgb[1] + 25 * rgb[0]).to_u32()
-                let uu = round8(-38 * rgb[2] - 74 * rgb[1] + 112 * rgb[0])
-                let vv = round8(112 * rgb[2] - 94 * rgb[1] - 18 * rgb[0])
-                let yr = (yy >> 8) + (yy >> 7 & 1)
-                st32(row + 4 + k * 4, yr | (uu + 128).to_u32() << 8 | (vv + 128).to_u32() << 16)
+                st32(row + 4 + k * 4, yuv(rgb[2], rgb[1], rgb[0]))
             }
-            st32(row, ld32(row + 4))
-            st32(row + 4 + w.to_u64() * 4, ld32(row + w.to_u64() * 4))
-            let k: u64 = 0
-            while k < w.to_u64() {
-                let p = ld32(row + k * 4)
-                let q = ld32(row + k * 4 + 4)
-                let r = ld32(row + k * 4 + 8)
-                st8(enc + k * 2, ((q & 255) + 16).to_u8())
-                st8(enc + k * 2 + 1, (((p >> 8 & 255) + (q >> 8 & 255) * 2 + (r >> 8 & 255)) >> 2).to_u8())
-                st8(enc + k * 2 + 2, ((r & 255) + 16).to_u8())
-                st8(enc + k * 2 + 3, (((p >> 16 & 255) + (q >> 16 & 255) * 2 + (r >> 16 & 255)) >> 2).to_u8())
-                k += 2
-            }
+            encode_line(c, w)
             have = y
         }
         blit(dst + n.to_u32().to_u64() * stride.to_u64(), enc, w * 2)
@@ -244,7 +259,9 @@ pub fn efb_poke(c: Cpu, ea: u32, v: u32) needs { std.Unsafe, Pool } {
     gpu_finish(c)
     if (ea >> 22 & 3) == 1 {
         put(c, G_EFBZ + pixel_at(x, y), v & 0xFF_FFFF)
+        gl_poke(c, x, y, 0, v & 0xFF_FFFF, 4)
         return
     }
     put_pixel(c.st + G_EFBC + pixel_at(x, y), bp(c, 0x43) & 7, 0x18, v << 8 | v >> 24)
+    gl_poke(c, x, y, v << 8 | v >> 24, 0, 3)
 }

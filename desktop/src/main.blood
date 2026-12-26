@@ -1,4 +1,4 @@
-/// Desktop front end: `desktop [--pal] [--threads N] [--saves DIR] [--no-splash] [--shot FILE.bmp FIELD] FILE`
+/// Desktop front end: `desktop [--pal] [--renderer software|gl|gl-fast] [--scale N] [--threads N] [--saves DIR] [--no-splash] [--shot FILE.bmp FIELD] FILE`
 ///
 /// Keys: arrows = stick, X = A, Z = B, S = X, A = Y, Return = Start, Q/W = L/R, D = Z,
 /// I/J/K/L = D-pad. F5 saves the machine's state and F7 goes back to it, F9 presses the console's
@@ -10,6 +10,7 @@ namespace desktop
 priv extern service Sdl {
     fn SDL_Init(flags: u32) -> bool = "SDL_Init";
     fn SDL_CreateWindow(title: std.ffi.CStr, w: i32, h: i32, flags: u64) -> u64 = "SDL_CreateWindow";
+    fn SDL_DestroyWindow(window: u64) = "SDL_DestroyWindow";
     fn SDL_CreateRenderer(window: u64, name: u64) -> u64 = "SDL_CreateRenderer";
     fn SDL_SetRenderLogicalPresentation(renderer: u64, w: i32, h: i32, mode: i32) -> bool = "SDL_SetRenderLogicalPresentation";
     fn SDL_CreateTexture(renderer: u64, format: u32, access: i32, w: i32, h: i32) -> u64 = "SDL_CreateTexture";
@@ -25,6 +26,11 @@ priv extern service Sdl {
     fn SDL_DelayPrecise(ns: u64) = "SDL_DelayPrecise";
     fn SDL_SetWindowFullscreen(window: u64, on: bool) -> bool = "SDL_SetWindowFullscreen";
     fn SDL_SetRenderVSync(renderer: u64, on: i32) -> bool = "SDL_SetRenderVSync";
+    fn SDL_GL_SetAttribute(name: i32, value: i32) -> bool = "SDL_GL_SetAttribute";
+    fn SDL_GL_CreateContext(window: u64) -> u64 = "SDL_GL_CreateContext";
+    fn SDL_GL_SetSwapInterval(n: i32) -> bool = "SDL_GL_SetSwapInterval";
+    fn SDL_GL_SwapWindow(window: u64) -> bool = "SDL_GL_SwapWindow";
+    fn SDL_GetWindowSizeInPixels(window: u64, w: u64, h: u64) -> bool = "SDL_GetWindowSizeInPixels";
     fn SDL_Quit() = "SDL_Quit";
 }
 
@@ -34,12 +40,12 @@ const STREAMING: i32 = 1
 const QUIT: u32 = 0x100
 const KEY_DOWN: u32 = 0x300
 
-struct Options { path: str, shot: str, shot_at: u32, pal: bool, threads: Option<u32>, saves: str, splash: bool }
+struct Options { path: str, shot: str, shot_at: u32, pal: bool, threads: Option<u32>, saves: str, splash: bool, renderer: str, scale: u32 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let args = std.os.args()
     let home = std.sys.Env.var("HOME") ?? "."
-    let o = Options { path: "", shot: "", shot_at: 0, pal: false, threads: .None, saves: "$home/.dolphin-blood", splash: true }
+    let o = Options { path: "", shot: "", shot_at: 0, pal: false, threads: .None, saves: "$home/.dolphin-blood", splash: true, renderer: "software", scale: 2 }
     let k: u64 = 0
     while k < args.len() {
         let a = args[k].clone()
@@ -55,6 +61,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         } else if a == "--threads" && more {
             o.threads = .Some((std.num.parse_u64(args[k]) ?? 0).to_u32())
             k += 1
+        } else if a == "--renderer" && more {
+            o.renderer = args[k].clone()
+            k += 1
+        } else if a == "--scale" && more {
+            o.scale = (std.num.parse_u64(args[k]) ?? 1).to_u32()
+            k += 1
         } else if a == "--no-splash" {
             o.splash = false
         } else if a == "--pal" {
@@ -64,7 +76,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         }
     }
     if o.path == "" {
-        std.sys.Stdio.eprintln("usage: desktop [--pal] [--threads N] [--saves DIR] [--no-splash] [--shot FILE.bmp FIELD] FILE")
+        std.sys.Stdio.eprintln("usage: desktop [--pal] [--renderer software|gl|gl-fast] [--scale N] [--threads N] [--saves DIR] [--no-splash] [--shot FILE.bmp FIELD] FILE")
         return 2
     }
     provide { std.Unsafe } {
@@ -72,7 +84,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             let j = try {
                 let c = gekko.power_on(o.pal)?
                 gekko.load_file(c, o.path)?
-                if (o.threads ?? 1) != 0 { gekko.gpu_threads(c, o.threads ?? 0) }
+                if (o.threads ?? 1) != 0 && o.renderer == "software" { gekko.gpu_threads(c, o.threads ?? 0) }
                 gekko.Jit.new(c)?
             } catch {
                 e => {
@@ -102,13 +114,43 @@ fn state_file(o: Options) -> str {
     "${o.saves}/${o.path[from..]}.state"
 }
 
+/// A window drawn to by SDL, or by the hardware renderer if `ren` is 0. `sizes` has room for two numbers.
+struct Screen { window: u64, ren: u64, sizes: u64 }
+
+/// Opens the window, and starts the hardware renderer if it is wanted and there is OpenGL for it.
+fn open_screen(c: gekko.Cpu, o: Options) -> Screen needs { std.Unsafe, gekko.Host, gekko.Pool, gekko.PoolSym, Sdl, std.sys.Stdio } {
+    let sizes = gekko.Host.zeroed(16)
+    if o.renderer != "software" {
+        // OpenGL 4.1 core. The picture is drawn elsewhere and only copied to the window.
+        for q in [(17i32, 4i32), (18, 1), (20, 1), (6, 0), (7, 0)] { let _ = Sdl.SDL_GL_SetAttribute(q.0, q.1) }
+        let window = Sdl.SDL_CreateWindow(c"dolphin-blood", 960, 720, 0x2022)
+        // 4 keeps copies of the framebuffer on the GPU, 2 leaves filtering to it.
+        if window != 0 && Sdl.SDL_GL_CreateContext(window) != 0 && gekko.gl_start(c, 1, o.scale, if o.renderer == "gl" { 0 } else { 6 }, std.bytes.of_str(o.saves)) {
+            let _ = Sdl.SDL_GL_SetSwapInterval(1)
+            return Screen { window, ren: 0, sizes }
+        }
+        std.sys.Stdio.eprintln("no usable OpenGL, so drawing without it")
+        if window != 0 { Sdl.SDL_DestroyWindow(window) }
+        gekko.gpu_threads(c, 0)
+    }
+    let window = Sdl.SDL_CreateWindow(c"dolphin-blood", 960, 720, 0x20)
+    let ren = Sdl.SDL_CreateRenderer(window, 0)
+    let _ = Sdl.SDL_SetRenderLogicalPresentation(ren, 640, 480, 2)
+    Screen { window, ren, sizes }
+}
+fn screen_size(s: Screen) -> (i32, i32) needs { std.Unsafe, Sdl } {
+    let _ = Sdl.SDL_GetWindowSizeInPixels(s.window, s.sizes, s.sizes + 4)
+    (gekko.ld32(s.sizes).to_i32(), gekko.ld32(s.sizes + 4).to_i32())
+}
+
 /// Shows the loading screen while the game starts. The machine stops when it has something to show, until
 /// the loading screen is over; any key ends it. False if the window was closed.
-fn splash(mut j: gekko.Jit, ren: u64, event: u64, mut sound: Sound) -> bool needs { std.Unsafe, gekko.Host, gekko.Code, gekko.Pool, Sdl, Audio, Pads } {
+fn splash(mut j: gekko.Jit, s: Screen, event: u64, mut sound: Sound) -> bool needs { std.Unsafe, gekko.Host, gekko.Code, gekko.Pool, Sdl, Audio, Pads } {
     let c = j.machine()
     let p = gekko.splash_open()
-    let tex = Sdl.SDL_CreateTexture(ren, RGBA, STREAMING, gekko.SPLASH_W.to_i32(), gekko.SPLASH_H.to_i32())
-    if p == 0 || tex == 0 { return true }
+    let ren = s.ren
+    let tex = if ren != 0 { Sdl.SDL_CreateTexture(ren, RGBA, STREAMING, gekko.SPLASH_W.to_i32(), gekko.SPLASH_H.to_i32()) } else { 0 }
+    if p == 0 || ren != 0 && tex == 0 { return true }
     let from = std.perf.now_ns()
     let ready = false
     // Fading out, in frames; a game that shows nothing for ten seconds is left to it.
@@ -127,28 +169,34 @@ fn splash(mut j: gekko.Jit, ren: u64, event: u64, mut sound: Sound) -> bool need
         let n = ((std.perf.now_ns() - from) * 60 / 1_000_000_000).to_u32()
         if ready && n >= gekko.SPLASH_FRAMES - 20 || n > 600 { left -= 1 }
         gekko.splash_draw(p, n, left.to_f32() / 20.0f32)
-        let _ = Sdl.SDL_UpdateTexture(tex, 0, p, (gekko.SPLASH_W * 4).to_i32())
-        let _ = Sdl.SDL_RenderClear(ren)
-        let _ = Sdl.SDL_RenderTexture(ren, tex, 0, 0)
-        let _ = Sdl.SDL_RenderPresent(ren)
+        if ren != 0 {
+            let _ = Sdl.SDL_UpdateTexture(tex, 0, p, (gekko.SPLASH_W * 4).to_i32())
+            let _ = Sdl.SDL_RenderClear(ren)
+            let _ = Sdl.SDL_RenderTexture(ren, tex, 0, 0)
+            let _ = Sdl.SDL_RenderPresent(ren)
+        } else {
+            let (w, h) = screen_size(s)
+            let _ = gekko.gl_present_rgba(p, gekko.SPLASH_W, gekko.SPLASH_H, w, h)
+            let _ = Sdl.SDL_GL_SwapWindow(s.window)
+        }
         // To the next sixtieth of a second.
         let next = from + (n.to_u64() + 1) * 1_000_000_000 / 60
         let now = std.perf.now_ns()
         if next > now { Sdl.SDL_DelayPrecise(next - now) }
     }
-    Sdl.SDL_DestroyTexture(tex)
+    if tex != 0 { Sdl.SDL_DestroyTexture(tex) }
     true
 }
 
-fn show(mut j: gekko.Jit, o: Options) -> u8 needs { std.Unsafe, gekko.Host, gekko.Code, gekko.Pool, Sdl, Audio, Pads, std.sys.Stdio, std.sys.Fs } {
+fn show(mut j: gekko.Jit, o: Options) -> u8 needs { std.Unsafe, gekko.Host, gekko.Code, gekko.Pool, gekko.PoolSym, Sdl, Audio, Pads, std.sys.Stdio, std.sys.Fs } {
     let c = j.machine()
     if !Sdl.SDL_Init(0x2020) {
         std.sys.Stdio.eprintln("SDL could not open a display")
         return 1
     }
-    let window = Sdl.SDL_CreateWindow(c"dolphin-blood", 960, 720, 0x20)
-    let ren = Sdl.SDL_CreateRenderer(window, 0)
-    let _ = Sdl.SDL_SetRenderLogicalPresentation(ren, 640, 480, 2)
+    let screen = open_screen(c, o)
+    let window = screen.window
+    let ren = screen.ren
     let keys = Sdl.SDL_GetKeyboardState(0)
     let event = gekko.Host.zeroed(4096)
     gekko.log_start(c, "${o.saves}/log.txt", "${o.path}, on macOS")
@@ -157,7 +205,7 @@ fn show(mut j: gekko.Jit, o: Options) -> u8 needs { std.Unsafe, gekko.Host, gekk
     let size = (0u32, 0u32)
     let full = false
     let sound = open_sound()
-    if o.splash && o.shot_at == 0 && !splash(mut j, ren, event, mut sound) { return 0 }
+    if o.splash && o.shot_at == 0 && !splash(mut j, screen, event, mut sound) { return 0 }
     let due = std.perf.now_ns()
     let field: u32 = 0
     while !gekko.stopped(c) {
@@ -196,6 +244,18 @@ fn show(mut j: gekko.Jit, o: Options) -> u8 needs { std.Unsafe, gekko.Host, gekk
         let shoot = o.shot_at != 0 && field >= o.shot_at
         // Too late to show this one: skip it rather than fall further behind.
         if (now > due + 16_000_000 || fast && field % 8 != 0) && !shoot { continue }
+        if ren == 0 {
+            let (w, h) = screen_size(screen)
+            let there = gekko.gl_present(c, w, h)
+            if shoot {
+                std.sys.Fs.write(o.shot, gekko.gl_shot(c, w.to_u32(), h.to_u32())) catch { _ => std.sys.Stdio.eprintln("could not save ${o.shot}") }
+                break
+            }
+            if there { let _ = Sdl.SDL_GL_SwapWindow(window) }
+            let then = std.perf.now_ns()
+            if due > then { Sdl.SDL_DelayPrecise(due - then) }
+            continue
+        }
         let (at, w, h, stride) = gekko.display(c)
         if w != 0 && h != 0 && at + stride * h <= gekko.RAM_SIZE {
             if size != (w, h) {
