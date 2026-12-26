@@ -162,6 +162,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let lle = false
     let clock: u32 = 0
     let threads: Option<u32> = .None
+    let renderer = "software"
+    let scale: u32 = 1
     let fields: u32 = 0
     let shot = ""
     let splash = ""
@@ -242,6 +244,16 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             k += 2
             continue
         }
+        if args[k] == "--renderer" && k + 1 < args.len() {
+            renderer = args[k + 1].clone()
+            k += 2
+            continue
+        }
+        if args[k] == "--scale" && k + 1 < args.len() {
+            scale = (std.num.parse_u64(args[k + 1]) ?? 1).to_u32()
+            k += 2
+            continue
+        }
         if args[k] == "--hash" {
             hash = true
             k += 1
@@ -288,7 +300,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         return 0
     }
     if path == "" {
-        std.sys.Stdio.eprintln("usage: gekko [--interp] [--pal] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--sram FILE] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--hash] [--dsp hle|lle] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
+        std.sys.Stdio.eprintln("usage: gekko [--interp] [--pal] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--sram FILE] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--renderer software|gl|gl-fast|both] [--scale N] [--hash] [--dsp hle|lle] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
         return 2
     }
     provide { std.Unsafe } {
@@ -306,7 +318,15 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                 }
             }
             // Drawing threads: as many as suit this computer unless told; 0 draws on the machine's own.
-            if (threads ?? 1) != 0 { gpu_threads(c, threads ?? 0) }
+            if renderer != "software" {
+                // "both" draws with each and compares; "gl-fast" leaves filtering textures to the hardware.
+                let mode = (if renderer == "both" || renderer == "both-fast" { 1u32 } else { 0 }) | (if renderer == "gl-fast" { 6 } else if renderer == "both-fast" { 2 } else { 0 })
+                if !gl_start(c, 0, scale, mode, std.bytes.of_str("")) {
+                    std.sys.Stdio.eprintln("no usable OpenGL")
+                    return 1
+                }
+            }
+            if (threads ?? 1) != 0 && !gl_alone(c) { gpu_threads(c, threads ?? 0) }
             if sram != "" { load_sram(c, std.sys.Fs.read(sram) catch { _ => std.bytes.of_str("") }) }
             if clock != 0 { put(c, X_CLOCK, clock) }
             set_pad(c, 0, held.0, held.1, 0)
@@ -374,7 +394,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                         run_jit(mut j, f)
                         heard = take_sound(c, A_FRAMES, A_RING, heard, mut sound)
                         played = take_sound(c, D_FRAMES, D_RING, played, mut music)
-                        if every != 0 && f % every == 0 { std.sys.Fs.write("$shot$f.ppm", picture(c)) catch { _ => std.sys.Stdio.eprintln("could not write $shot$f.ppm") } }
+                        if every != 0 && f % every == 0 && gl_alone(c) {
+                            if gl_present(c, 640 * scale.to_i32(), 480 * scale.to_i32()) {
+                                std.sys.Fs.write("$shot$f.bmp", gl_shot(c, 640 * scale, 480 * scale)) catch { _ => std.sys.Stdio.eprintln("could not write $shot$f.bmp") }
+                            }
+                        } else if every != 0 && f % every == 0 { std.sys.Fs.write("$shot$f.ppm", picture(c)) catch { _ => std.sys.Stdio.eprintln("could not write $shot$f.ppm") } }
                     }
                     if wav != "" {
                         std.sys.Fs.write("$wav.disc.wav", wav_file(stream_rate(c), music)) catch { _ => () }

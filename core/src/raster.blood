@@ -259,7 +259,7 @@ pub fn raster_begin(c: Cpu) needs { std.Unsafe, Pool } {
     put(c, R_BLEND, if slow { 2 } else { bm & 1 })
     scissors(c)
     // The image cache started over, so some units point at images that are gone.
-    if get(c, R_DIRTY) != 0 { raster_begin(c) }
+    if get(c, R_DIRTY) != 0 { raster_begin(c) } else if gl_on(c) { gl_begin(c) }
 }
 
 /// The scissor window wraps every 1024 pixels, so an odd offset can produce several rectangles.
@@ -386,6 +386,10 @@ fn slope3(dx: u64, dy: u64, base: u64, f0: f32, f1: f32, f2: f32, e: Edges) need
 /// Draws a front-facing triangle of screen-space vertices.
 @overflow(wrap)
 fn raster(c: Cpu, a: u64, b: u64, d: u64) needs { std.Unsafe, Pool } {
+    if gl_on(c) {
+        gl_triangle(c, a, b, d)
+        if gl_alone(c) { return }
+    }
     for k in 0..get(c, R_SCN) {
         let o = R_SC + (k * 24).to_u64()
         raster_in(c, a, b, d, o)
@@ -469,7 +473,7 @@ fn raster_in(c: Cpu, a: u64, b: u64, d: u64, sc: u64) needs { std.Unsafe, Pool }
         tri_push(c, q, r)
         return
     }
-    gpu_finish(c)
+    gpu_wait(c)
     // Comes after everything queued so far and before anything queued later.
     fill(c, r, if q != 0 { ld64(q + Q_NEXT) << 11 } else { 0 }, 0, 1)
     if q != 0 { settle(c) }
