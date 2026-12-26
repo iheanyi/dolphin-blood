@@ -6,6 +6,9 @@ namespace gekko
 
 pub const GL_VK: u64 = 96 // in the hardware renderer's block: host address of Vulkan's, or 0
 
+const VK_TURN: u64 = 5_000_000_000 // nanoseconds of waiting at a time
+const VK_TURNS: i32 = 36
+
 // ---- Slots ----------------------------------------------------------------------------------------
 
 /// Waits until the GPU has finished slot `n` and those before it, and takes in what it counted.
@@ -16,8 +19,16 @@ fn vk_retire(v: u64, n: u64) needs { std.Unsafe, Pool } {
         let s = v + VKO_SLOTS + k % VK_SLOTS * VKS_SIZE
         while Pool.load(v + VKO_DONE) < k { Pool.wait(v + VKO_DONE, Pool.load(v + VKO_DONE)) }
         if ld32(v + VKO_LOST) == 0 {
-            if vk_run(v, VKF_WAIT_FENCES, ld64(v + VKO_DEVICE), 1, s + VKS_FENCE, 1, 5_000_000_000, 0, 0, 0) != 0 {
-                vk_tell("vulkan: the GPU doesn't answer")
+            // A busy GPU or an app put to sleep can take long (VK_TIMEOUT, 2); only an error or minutes are the end.
+            let e: u32 = 2
+            let turns = 0
+            while e == 2 && turns < VK_TURNS {
+                e = vk_run(v, VKF_WAIT_FENCES, ld64(v + VKO_DEVICE), 1, s + VKS_FENCE, 1, VK_TURN, 0, 0, 0)
+                turns += 1
+                if e == 2 && turns == 1 { vk_tell("vulkan: waiting for the GPU") }
+            }
+            if e != 0 {
+                vk_tell("vulkan: the GPU doesn't answer (${e.to_i32()})")
                 st32(v + VKO_LOST, 1)
             } else {
                 let _ = vk_dev(v, VKF_RESET_FENCES, 1, s + VKS_FENCE, 0)
