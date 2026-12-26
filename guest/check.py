@@ -150,10 +150,12 @@ bad = [k for k in sw if not near(gl.get(k, 0), fast.get(k, 99)) and k not in ('d
 report('framebuffer access, fast OpenGL', not bad, f'{len(bad)} differ by more than one step {bad[:6]}')
 if sys.platform == 'darwin':
     # Metal's own checks stop the program at the first complaint. Fast mode has to be exact here as well.
+    # The two counts lie between those of Dolphin's renderers, which leaves 222 of the 224 that ours has.
     for r in 'metal', 'metal-fast':
         got = bench(run('--fields', 900, '--renderer', r, dol('gltest.dol'), MTL_DEBUG_LAYER='1'))
         bad = [k for k in sw if ours[k] != got.get(k) and k not in ('d001c', 'd0092')]
-        report('framebuffer access, ' + r, len(sw) == 236 and not bad, f'{len(bad)} differ from the software renderer {bad[:6]}')
+        near_dolphin = sum(got.get(k) in (sw[k], metal[k]) for k in sw)
+        report('framebuffer access, ' + r, len(sw) == 236 and not bad and near_dolphin == 222, f"{len(bad)} differ from the software renderer {bad[:6]}, {near_dolphin} are one of Dolphin's answers")
 
 # Every scene of the graphics test drawn by both renderers and compared at each copy, five to a scene. A scene
 # is close if under 1% of the pixels are more than 8 of 255 off, and 256 steps in depth. Bit 0 of the note

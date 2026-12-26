@@ -132,8 +132,8 @@ fn open_screen(c: gekko.Cpu, o: Options) -> Screen needs { std.Unsafe, gekko.Hos
     if o.renderer == "metal" || o.renderer == "metal-fast" {
         let window = Sdl.SDL_CreateWindow(c"dolphin-blood", 960, 720, 0x2000_2020)
         let layer = if window != 0 { Sdl.SDL_Metal_GetLayer(Sdl.SDL_Metal_CreateView(window)) } else { 0 }
-        // As below, and 8 for Metal.
-        if layer != 0 && gekko.gl_start(c, 1, o.scale, if o.renderer == "metal" { 8 } else { 14 }, std.bytes.of_str(o.saves)) {
+        // As below, and 16 for Metal.
+        if layer != 0 && gekko.gl_start(c, 1, o.scale, if o.renderer == "metal" { 16 } else { 22 }, std.bytes.of_str(o.saves)) {
             gekko.mtl_to_window(c, layer, o.shot_at != 0 || o.film != "")
             return Screen { window, ren: 0, sizes, metal: true }
         }

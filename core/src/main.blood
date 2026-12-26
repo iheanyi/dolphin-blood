@@ -380,7 +380,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                     "both" | "gl-both" => 1,
                     "both-fast" | "gl-both-fast" => 3,
                     _ => 0,
-                } | (if metal { 8 } else { 0 })
+                } | (if metal { 16 } else { 0 })
                 if !gl_start(c, 0, scale, mode, std.bytes.of_str(programs)) {
                     std.sys.Stdio.eprintln(if metal { "no usable Metal" } else { "no usable OpenGL" })
                     return 1

@@ -114,11 +114,11 @@ const GLB_RAW: u32 = 1 << 19 // the source factor is OpenGL's
 /// Starts the hardware renderer at `scale` times the console's resolution. `how` is 0 to make a hidden
 /// context and 1 to use the calling thread's; `mode` adds 1 to compare with `raster.blood` and 2 to trade
 /// the last bit of accuracy in textures and depths for speed, and 4 to keep copies of the
-/// framebuffer from the console's memory until something there needs them, and 8 to use Metal. Compiled programs are kept in `dir`, if it isn't empty.
+/// framebuffer from the console's memory until something there needs them, and 16 to use Metal. Compiled programs are kept in `dir`, if it isn't empty.
 pub fn gl_start(c: Cpu, how: u32, scale: u32, mode: u32, dir: [u8]) -> bool needs { std.Unsafe, Host, Pool } {
     let g = Host.zeroed(GL_SIZE)
     if g == 0 { return false }
-    let caps = mtl_via_open(g, (mode & 8) != 0, how, scale, dir)
+    let caps = mtl_via_open(g, (mode & 16) != 0, how, scale, dir)
     if caps == 0 { return false }
     st32(g + GL_CAPS, caps)
     st32(g + GL_SCALE, if mtl_on(g) { mtl_scale(g) } else { Pool.gl_scale() })
