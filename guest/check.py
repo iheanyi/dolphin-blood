@@ -6,6 +6,8 @@ guest/ref holds Dolphin's own output, except for sound.txt and state.txt: those 
 first of runs whose samples were compared with Dolphin's, the second only to notice a change."""
 import gzip, hashlib, os, random, re, subprocess, sys, tempfile
 here = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, here)
+import mkwia
 gekko = os.path.join(here, '..', 'out', 'gekko')
 tmp = tempfile.mkdtemp()
 failed = False
@@ -68,15 +70,74 @@ for region in 'ntsc', 'pal':
     # Three results depend on the time of day, and one timing on when the machine started.
     compare(f'devices, {region}', ref(f'io_{region}.txt.gz'), got, known=('d0164', 'd0165', 'd0166'), slack=1)
 # Seek times depend on where the last read ended to the nearest sector, hence the slack.
+# The discs aren't in the repository, only the programs on them.
+for args in [('disctest.dol', 'disctest.iso'), ('swaptest.dol', 'swap0.iso', 'E', '0'), ('swaptest.dol', 'swap1.iso', 'E', '1'), ('cheattest.dol', 'cheattest.iso', 'E')] + [('boottest.dol', f'boot{r}.iso', r) for r in 'EJP']:
+    subprocess.run([sys.executable, 'mkdisc.py', 'apploader.bin', *args], cwd=here, check=True, stdout=subprocess.DEVNULL)
 compare('disc', ref('disc.txt.gz'), run(dol('disctest.iso')), slack=20)
+purged = os.path.join(tmp, 'purge.wia')
+open(purged, 'wb').write(mkwia.build(open(dol('disctest.iso'), 'rb').read()))
+compare('disc, purged image', ref('disc.txt.gz'), run(purged), slack=20)
+swap = ['--fields', 6000, '--disc2', dol('swap1.iso')]
+whole = run(*swap, dol('swap0.iso'))
+compare('two discs', ref('swap.txt.gz'), whole, slack=8)
+state = os.path.join(tmp, 'swap.state')
+for field, what in (200, 'lid open'), (450, 'second disc'):
+    run('--save-state', state, field, *swap, dol('swap0.iso'))
+    rest = bench(run('--load-state', state, *swap, dol('swap0.iso')))
+    report('state with the ' + what, len(rest) > 100 and rest == {k: v for k, v in bench(whole).items() if k in rest}, f'{len(rest)} results after loading')
 
+for f in 'boottest.dol', 'bootE.iso', 'bootJ.iso', 'bootP.iso':
+    compare('start of ' + f, ref(f[:-4] + '.txt.gz'), run('--fields', 400, dol(f)))
+compare('start in French', ref('boot_french.txt.gz'), run('--fields', 400, '--language', 2, dol('bootP.iso')))
+compare('start with a component cable', ref('boot_component.txt.gz'), run('--fields', 400, '--component', dol('bootE.iso')))
+compare('Action Replay and Gecko codes', ref('cheats.txt.gz'), run('--fields', 200, '--cheats', dol('cheattest.ini'), dol('cheattest.iso')))
+compare('graphics FIFO', ref('fifo.txt.gz'), run('--fields', 600, dol('fifotest.dol')), slack=8)
+
+# Blank cards: text encoding by region, and a size that the game takes. Then a save in, out and refused twice.
+def blank(name, code, *args):
+    disc = os.path.join(tmp, code + '.iso')
+    b = bytearray(open(dol(name), 'rb').read()); b[:6] = code.encode(); open(disc, 'wb').write(b)
+    return run('--card-a', os.path.join(tmp, code + '.raw'), *args, '--fields', 2, disc)
+def header(name):
+    b = open(os.path.join(tmp, name), 'rb').read()
+    return len(b) >> 17, b[0x22] << 8 | b[0x23], b[0x24] << 8 | b[0x25]
+for name, code in ('bootE.iso', 'GZZE01'), ('bootJ.iso', 'GZZJ01'), ('bootE.iso', 'GDKE01'), ('bootJ.iso', 'GPXJ01'): blank(name, code)
+got = [header(n) for n in ('GZZE01.raw', 'GZZJ01.jp.raw', 'GDKE01.251.raw', 'GPXJ01.jp.59.raw')]
+report('blank cards', got == [(128, 128, 0), (128, 128, 1), (16, 16, 0), (4, 4, 1)], str(got))
+r = random.Random(3)
+gci = bytearray(b'GZZE01\xff\0' + b'a save'.ljust(32, b'\0') + r.randbytes(24)) + r.randbytes(5 * 0x2000)
+gci[0x38:0x3A] = b'\0\5'
+save = os.path.join(tmp, 'a.gci'); open(save, 'wb').write(gci)
+first = blank('bootE.iso', 'GZZE01', '--import-save', save, '--export-saves', os.path.join(tmp, 'out'))
+again = blank('bootE.iso', 'GZZE01', '--import-save', save)
+back = bytearray(open(os.path.join(tmp, 'out0.gci'), 'rb').read()); back[0x36:0x38] = gci[0x36:0x38]
+report('save in and out of a card', back == gci and 'could not add' not in first and 'could not add' in again, f'{len(back)} bytes')
+
+# Address translation and exceptions, without and with Dolphin's MMU option. Dolphin's interpreter and its
+# translator disagree here and there; every result has to be what one of them gives. Its translator stops
+# early, when an interrupt it should take doesn't come. Where both raise an exception some instructions late
+# (alignment, illegal and privileged instructions), ours is on time as on hardware: those are `late`.
+late = {f'd{k:04x}' for k in [*range(0x122E, 0x1232), *range(0x1234, 0x1238), *range(0x1242, 0x1246), *range(0x1247, 0x124A), 0x1306, 0x2001, 0x2002, 0x2004, 0x2005, 0x200D, 0x200E, *range(0x2011, 0x2027, 3)]}
+for name, args in ('off', []), ('on', ['--mmu']):
+    jit, interp = bench(ref(f'mmu_{name}_jit.txt.gz')), bench(ref(f'mmu_{name}_int.txt.gz'))
+    runs = []
+    for how in [], ['--interp']:
+        got = bench(run('--fields', 100, *args, *how, dol('mmutest.dol')))
+        runs.append(got)
+        bad = sorted(k for k in interp if got.get(k) not in (interp[k], jit.get(k)))
+        report(f'MMU {name}' + (', interpreter' if how else ''), len(interp) == 1121 and set(bad) <= late,
+               f"{len(interp)} results, {sum(got.get(k) == v for k, v in interp.items())} as Dolphin's interpreter, {len(bad)} as neither {[k for k in bad if k not in late][:6]}")
+    t = run(*args, '--lockstep', 15000000, dol('mmutest.dol'))
+    report(f'MMU {name}, translator against interpreter', runs[0] == runs[1] and 'lockstep ok' in t, t.strip().splitlines()[-1][:120])
 a, b = lines(ref('gx.txt.gz')), lines(run(dol('gxtest.dol')))
 bad = sorted(k for k in a if a[k] != b.get(k))
 report('graphics', len(a) == 12500 and len(bad) <= 2, f'{len(a)} hashes, {len(bad)} differ {bad[:6]} (2 known)')
 
 # What a renderer hands back to the processor. Dolphin's software renderer ignores pixels written by the
 # processor and its Metal one rounds depths up, so ours has to agree with either. At six pixels both differ
-# because of that and what was drawn next.
+# because of that and what was drawn next. At six more (d0060 to d0062, d00d6 to d00d8), depth copied to a
+# texture, its software renderer has red and blue the other way round from Metal, and ours is as Metal but for
+# the rounding.
 sw, metal, ours, gl, fast = (bench(t) for t in (ref('gl_sw.txt.gz'), ref('gl_metal.txt.gz'), *(run('--fields', 900, '--renderer', r, dol('gltest.dol')) for r in ('software', 'gl', 'gl-fast'))))
 bad = [k for k in sw if ours.get(k) not in (sw[k], metal[k])]
 report('framebuffer access', len(sw) == 236 and len(bad) == len(set(bad) & {'d006a', 'd006c', 'd00a4', 'd00ae', 'd00e0', 'd00e2', 'd0060', 'd0061', 'd0062', 'd00d6', 'd00d7', 'd00d8'}), f'{len(sw)} results, {len(bad)} differ')
@@ -84,7 +145,8 @@ report('framebuffer access', len(sw) == 236 and len(bad) == len(set(bad) & {'d00
 bad = [k for k in sw if ours[k] != gl.get(k) and k not in ('d001c', 'd0092')]
 report('framebuffer access, OpenGL', not bad, f'{len(bad)} differ from the software renderer {bad[:6]}')
 def near(a, b): return abs(a - b) <= 1 or all(abs((a >> s & 255) - (b >> s & 255)) <= 1 for s in (0, 8, 16, 24))
-bad = [k for k in sw if not near(gl.get(k, 0), fast.get(k, 99))]
+# In fast mode depths round differently: two pixels show 0x400000, dithered to 6 bits, instead of 0x3fffff.
+bad = [k for k in sw if not near(gl.get(k, 0), fast.get(k, 99)) and k not in ('d00d7', 'd00d8')]
 report('framebuffer access, fast OpenGL', not bad, f'{len(bad)} differ by more than one step {bad[:6]}')
 
 # Every scene of the graphics test drawn by both renderers and compared at each copy, five to a scene. A scene
@@ -130,4 +192,6 @@ t = run('--lockstep', 100000, dol('bench.dol'))
 report('translator against interpreter', 'ok' in t.lower() and 'mismatch' not in t.lower(), t.strip().splitlines()[-1][:120])
 t = run('--fuzz', 1000, 7, dol('bench.dol'))
 report('random instructions', 'mismatch' not in t.lower(), t.strip().splitlines()[-1][:120])
+t = run('--mmu', '--fuzz', 10000, 5, dol('bench.dol'))
+report('random instructions in pages', 'fuzz ok' in t, t.strip().splitlines()[-1][:120])
 sys.exit(failed)

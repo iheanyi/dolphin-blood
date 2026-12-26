@@ -70,13 +70,34 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
     if renderer != 0 {
         let programs = "$saves/programs"
         let _ = gekko.Host.make_dir(std.bytes.of_str(programs))
-        if !gekko.gl_start(c, 0, scale, if renderer == 1 { 0 } else { 6 }, std.bytes.of_str(programs)) { Front.say(std.bytes.of_str("This device's OpenGL can't be used, so drawing without it")) }
+        // 1 and 2 are OpenGL and its faster way, 3 and 4 the same with Vulkan.
+        let mode: u32 = (if renderer % 2 == 1 { 0u32 } else { 6 }) | (if renderer > 2 { 8 } else { 0 })
+        if !gekko.gl_start(c, 0, scale, mode, std.bytes.of_str(programs)) { Front.say(std.bytes.of_str("This device's ${if renderer > 2 { "Vulkan" } else { "OpenGL" }} can't be used, so drawing without it")) }
     }
     if !gekko.gl_alone(c) { gekko.gpu_threads(c, 0) }
     let pads = gekko.Host.zeroed(4096)
     let speaker = Heard { count: 0 }
     let disc = Heard { count: 0 }
     let skipped: u32 = 0
+    // The loading screen, as on the desktop: the machine starts under it and waits once it has a picture.
+    let cover = if gekko.gl_alone(c) { gekko.splash_open() } else { 0 }
+    let from = gekko.Host.millis()
+    let ready = false
+    let left: u32 = 20
+    while cover != 0 && left > 0 && !gekko.stopped(c) {
+        if (Front.poll(pads) & ASK_QUIT) != 0 { break }
+        gekko.gl_to_window(c, Front.window())
+        if !ready {
+            gekko.run_jit(mut j, gekko.get(c, gekko.H_FRAMES) + 1)
+            ready = gekko.gl_showing(c)
+        }
+        let n = ((gekko.Host.millis() - from) * 60 / 1000).to_u32()
+        if ready && n >= gekko.SPLASH_FRAMES - 20 || n > 600 { left -= 1 }
+        gekko.splash_draw(cover, n, left.to_f32() / 20.0f32)
+        if gekko.gl_present_rgba(c, cover, gekko.SPLASH_W, gekko.SPLASH_H, 0, 0) { gekko.gl_shown(c) }
+        Front.window_done()
+        let _ = Front.pace(16_666_667)
+    }
     while !gekko.stopped(c) {
         let ask = Front.poll(pads)
         if (ask & ASK_QUIT) != 0 { break }
@@ -116,5 +137,6 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
         if w != 0 && h != 0 && at + stride * h <= gekko.RAM_SIZE { Front.present(gekko.host(c, at), w, h, stride) }
     }
     let _ = gekko.Host.file_write(std.bytes.of_str("$saves/sram.raw"), gekko.save_sram(c))
+    let _ = gekko.vk_close(c)
     0
 }

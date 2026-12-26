@@ -198,3 +198,13 @@ pub fn showing(c: Cpu) -> bool needs { std.Unsafe } {
     }
     bright > 8
 }
+
+/// The same for the hardware renderer, whose pictures need not reach the console's memory: draws a small
+/// one into the window's framebuffer, which the loading screen then covers.
+pub fn gl_showing(c: Cpu) -> bool needs { std.Unsafe, Host, Pool } {
+    if !gl_present(c, 64, 48) { return false }
+    let b = gl_shot(c, 64, 48)
+    let bright: u32 = 0
+    for k in 54..b.len() { if k % 4 != 1 && b[k] > 16 { bright += 1 } }
+    bright > 8
+}
