@@ -4,7 +4,9 @@ A port of [Dolphin](https://dolphin-emu.org)'s GameCube emulation to
 [Blood](https://github.com/anomalyco/blood), for macOS and Android on ARM64. An experiment.
 GPL-2.0-or-later, like Dolphin, whose code it is ported from.
 
-**No commercial game has been tried yet.** Everything below was checked with homebrew and test programs.
+**One commercial game has been tried: Metroid Prime.** It boots, and its logos, title, menus and first space
+cutscene look right; the picture breaks soon after, when the space station appears. Gameplay has not been reached.
+Everything below was checked with homebrew and test programs.
 It is not a complete port of Dolphin: Dolphin is about 500,000 lines and this is about 20,000.
 
 ## What works
@@ -13,6 +15,7 @@ It is not a complete port of Dolphin: Dolphin is about 500,000 lines and this is
 |---|---|---|
 | CPU | interpreter and ARM64 JIT | interpreter: benchmark checksums; JIT against interpreter, block by block and with random programs |
 | Graphics | software renderer on several threads | 12,498 of 12,500 image hashes from 2,500 random scenes are equal |
+| Address translation and exceptions | BATs, page tables, DSI, ISI and the rest; `--mmu` turns on full translation, games known to need it get it by disc ID; stray accesses are logged and survived | 1,121 results: 1,083 (MMU off) and 1,074 (on) as Dolphin's interpreter, 30 differ from both of Dolphin's cores on purpose. No game that needs it has been run |
 | Sound, high level (default) | AX, Zelda, ASnd, AESnd, memory card and GBA programs, as in Dolphin's HLE; unknown programs go to the interpreter | 560 checksums over 31 programs, no differences; three music players, same samples. Compared with Dolphin's HLE, not with a console |
 | Sound, low level (`--dsp lle`) | DSP instruction interpreter | 60,000 random programs, no differences; three music players, same samples |
 | Discs | ISO/GCM, CISO, GCZ, WIA, RVZ | 349 results equal; 301 of 320 timings within 10 ticks |
@@ -23,7 +26,6 @@ It is not a complete port of Dolphin: Dolphin is about 500,000 lines and this is
 
 ## What does not
 
-- **MMU**: no page tables, so games that use virtual memory will not run
 - **GPU rendering**: everything is drawn on the CPU, at the console's own resolution
 - **Sound settings in the apps**: they always use high-level sound; only the command line can choose
 - **Wii**: nothing at all; GameCube comes first

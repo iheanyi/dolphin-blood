@@ -34,7 +34,10 @@ fn differs(a: Cpu, b: Cpu, block: u32, n: u32) -> bool needs { std.Unsafe, std.s
     }
     if bad {
         std.sys.Stdio.eprintln("in block ${hex(block.to_u64())}, $n instructions:")
-        for k in 0..n { std.sys.Stdio.eprintln("  ${hex((block + k * 4).to_u64())} ${hex(ld32(host(b, block + k * 4)).swap_bytes().to_u64())}") }
+        for k in 0..n {
+            let p = mmu_host(b, mmu_translate(b, block + k * 4, MMU_PEEK_CODE).pa)
+            if p != 0 { std.sys.Stdio.eprintln("  ${hex((block + k * 4).to_u64())} ${hex(ld32(p).swap_bytes().to_u64())}") }
+        }
     }
     bad
 }
@@ -90,5 +93,6 @@ pub fn lockstep(mut j: Jit, b: Cpu, blocks: u64) -> bool needs { std.Unsafe, Hos
         if differs(a, b, pc, used) { return false }
         if done % 0x40000 == 0 && ram_differs(a, b) { return false }
     }
+    std.sys.Stdio.eprintln("compared $done blocks, up to pc ${hex(get(a, O_PC).to_u64())}")
     !ram_differs(a, b)
 }

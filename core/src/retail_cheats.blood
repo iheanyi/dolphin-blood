@@ -16,11 +16,11 @@ const GECKO_END: u32 = 0x8000_3000
 const GECKO_MARK: u32 = 0xD01F_1BAD
 
 pub struct Cheat { name: str, gecko: bool, on: bool, lines: Vec<(u32, u32)> }
-pub struct Cheats { list: Vec<Cheat>, seen: Vec<(u32, u32)>, installed: bool }
+pub struct Cheats { list: Vec<Cheat>, installed: bool }
 
 /// Reads the codes in `text`, with those switched on that it says are.
 pub fn cheats_read(text: str) -> Cheats {
-    let ch = Cheats { list: [], seen: [], installed: false }
+    let ch = Cheats { list: [], installed: false }
     let enabled: Vec<(str, bool)> = []
     let section = ""
     for raw in text.split("\n") {
@@ -75,7 +75,7 @@ fn cheat_get(c: Cpu, a: u32, n: u32) -> u32 needs { std.Unsafe } {
     }
 }
 @overflow(wrap)
-fn cheat_put(c: Cpu, mut ch: Cheats, a: u32, n: u32, v: u32) needs { std.Unsafe } {
+fn cheat_put(c: Cpu, a: u32, n: u32, v: u32) needs { std.Unsafe } {
     let p = cheat_ram(c, a, n)
     if p == 0 { return }
     let was = cheat_get(c, a & ~3u32, 4)
@@ -84,30 +84,18 @@ fn cheat_put(c: Cpu, mut ch: Cheats, a: u32, n: u32, v: u32) needs { std.Unsafe 
         2 => be16_to(p, v),
         _ => st32(p, v.swap_bytes()),
     }
-    if cheat_get(c, a & ~3u32, 4) != was { cheat_changed(c, mut ch, a & ~3u32) }
+    if cheat_get(c, a & ~3u32, 4) != was { cheat_changed(c, a & ~3u32) }
 }
-/// Memory at `a` has a new value. If it could be an instruction, compiled code is dropped; a word that keeps
-/// changing is data, and dropping code every field would be slow.
-fn cheat_changed(c: Cpu, mut ch: Cheats, a: u32) needs { std.Unsafe } {
-    for k in 0..ch.seen.len() {
-        if ch.seen[k].0 == a {
-            if ch.seen[k].1 < 8 {
-                ch.seen[k] = (a, ch.seen[k].1 + 1)
-                put(c, O_FLUSH, 1)
-            }
-            return
-        }
-    }
-    ch.seen.push((a, 1))
-    put(c, O_FLUSH, 1)
-}
+/// Memory at `a` has a new value: compiled code is dropped if some came from there.
+@overflow(wrap)
+fn cheat_changed(c: Cpu, a: u32) needs { std.Unsafe } { if ld8(mmu_line(c, a & 0x0FFF_FFFF)) != 0 { mmu_flush(c) } }
 
 /// Runs the codes that are on. Between slices only.
 pub fn cheats_run(c: Cpu, mut ch: Cheats) needs { std.Unsafe, Host, Pool } {
     let any = false
     for x in ch.list { if x.on && x.lines.len() != 0 { any = true } }
     if !any || stopped(c) || !cheat_moment(c) { return }
-    for k in 0..ch.list.len() { if ch.list[k].on && !ch.list[k].gecko && !replay_run(c, mut ch, k) { ch.list[k].on = false } }
+    for k in 0..ch.list.len() { if ch.list[k].on && !ch.list[k].gecko && !replay_run(c, ch, k) { ch.list[k].on = false } }
     gecko_run(c, mut ch)
 }
 
@@ -158,8 +146,7 @@ fn gecko_install(c: Cpu, mut ch: Cheats) -> bool needs { std.Unsafe, Pool } {
     wr32(c, GECKO_END - 4, 0)
     st8(host(c, GECKO_AT + 7), 1)
     ch.installed = true
-    ch.seen = []
-    put(c, O_FLUSH, 1)
+    mmu_flush(c)
     true
 }
 
@@ -168,6 +155,7 @@ fn gecko_install(c: Cpu, mut ch: Cheats) -> bool needs { std.Unsafe, Pool } {
 fn gecko_run(c: Cpu, mut ch: Cheats) needs { std.Unsafe, Host, Pool } {
     if !gecko_install(c, mut ch) { return }
     let kept = bytes_at(c.st, O_DOWN)
+    let msr = get(c, O_MSR)
     let fpcr = get(c, O_FPCR)
     let flush = get(c, O_FLUSH)
     // Where codes write instructions: remembered to see which really change.
@@ -185,17 +173,18 @@ fn gecko_run(c: Cpu, mut ch: Cheats) needs { std.Unsafe, Host, Pool } {
     put(c, O_LR, GECKO_END - 4)
     put(c, O_PC, GECKO_AT + 0xA8)
     // Without interrupts, so that the game doesn't switch threads in the middle.
-    put(c, O_MSR, get(c, O_MSR) & ~0x8000u32 | 0x2000)
+    set_msr(c, msr & ~0x8000u32 | 0x2000)
     let n: u32 = 0
     while get(c, O_PC) != GECKO_END - 4 && n < 2_000_000 {
         step(c)
         n += 1
     }
+    set_msr(c, msr)
     bytes_to(c.st, kept)
     put(c, O_FPCR, fpcr)
     // The handler flushes the cache for every branch it writes, even over the same branch.
     put(c, O_FLUSH, flush)
-    for p in places { if cheat_get(c, p.0, 4) != p.1 { cheat_changed(c, mut ch, p.0) } }
+    for p in places { if cheat_get(c, p.0, 4) != p.1 { cheat_changed(c, p.0) } }
     end_slice(c)
 }
 
@@ -203,7 +192,7 @@ fn gecko_run(c: Cpu, mut ch: Cheats) needs { std.Unsafe, Host, Pool } {
 
 /// Runs code `k`; false if it has something in it that isn't supported.
 @overflow(wrap)
-fn replay_run(c: Cpu, mut ch: Cheats, k: u64) -> bool needs { std.Unsafe } {
+fn replay_run(c: Cpu, ch: Cheats, k: u64) -> bool needs { std.Unsafe } {
     let skip: u32 = 0 // lines left to skip
     let until = false // skipping to the "end if" line
     let slide: u32 = 0 // the first line of a two-line code
@@ -232,14 +221,14 @@ fn replay_run(c: Cpu, mut ch: Cheats, k: u64) -> bool needs { std.Unsafe } {
                     dst = cheat_get(c, dst, 4)
                     src = cheat_get(c, src, 4)
                 }
-                for q in 0..data & 0xFF { cheat_put(c, mut ch, dst + q, 1, cheat_get(c, src + q, 1)) }
+                for q in 0..data & 0xFF { cheat_put(c, dst + q, 1, cheat_get(c, src + q, 1)) }
             } else {
                 // Fills, with the value and the address both moving.
                 let step_n: u32 = if (to >> 25 & 3) == 0 { 1 } else if (to >> 25 & 3) == 1 { 2 } else { 4 }
                 let at = 0x8000_0000 | to & 0x01FF_FFFF
                 let v = w
                 for _ in 0..data >> 16 & 0xFF {
-                    cheat_put(c, mut ch, at, step_n, v)
+                    cheat_put(c, at, step_n, v)
                     at += sext16(data) * step_n
                     v += (data.to_i32() >> 24).to_u32()
                 }
@@ -280,17 +269,17 @@ fn replay_run(c: Cpu, mut ch: Cheats, k: u64) -> bool needs { std.Unsafe } {
             0 => {
                 let times = if n == 1 { data >> 8 } else if n == 2 { data >> 16 } else { 0 }
                 if times > RAM_SIZE { return false }
-                for q in 0..times + 1 { cheat_put(c, mut ch, a + q * n, n, data) }
+                for q in 0..times + 1 { cheat_put(c, a + q * n, n, data) }
             }
             1 => {
                 let to = cheat_get(c, a, 4)
                 let off = if n == 1 { data >> 8 } else if n == 2 { data >> 16 << 1 } else { 0 }
-                cheat_put(c, mut ch, to + off, n, data)
+                cheat_put(c, to + off, n, data)
             }
             2 => {
                 let x = cheat_get(c, a, n)
                 let v = if size == 3 { std.f32.to_bits(std.f32.from_bits(x) + data.to_f32()) } else { x + data }
-                cheat_put(c, mut ch, a, n, v)
+                cheat_put(c, a, n, v)
             }
             _ => return false,
         }

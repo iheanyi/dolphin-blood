@@ -4,7 +4,7 @@
 namespace gekko
 
 pub extern service Host {
-    fn arena(ram: u64) -> u64 = "host_arena";
+    fn arena() -> u64 = "host_arena";
     fn zeroed(len: u64) -> u64 = "host_zeroed";
     fn copy_in(dst: u64, bytes: [u8]) = "host_copy_in";
     fn log(p: u64, n: u64) = "host_log";
@@ -21,6 +21,8 @@ pub extern service Host {
     fn log_open(path: [u8], state: u64, mem: u64) = "host_log_open";
     fn log_line(text: [u8]) = "host_log_line";
     fn millis() -> u64 = "host_millis";
+    fn fault_take(mem: u64) -> u64 = "host_fault_take";
+    fn fault_drop(mem: u64) = "host_fault_drop";
     fn local_seconds() -> u64 = "host_local_seconds";
 }
 
@@ -32,7 +34,7 @@ fn be32(b: [u8], o: u64) -> u32 { b[o].to_u32() << 24 | b[o + 1].to_u32() << 16 
 /// its own region; `pal` decides for programs.
 pub fn power_on(pal: bool) -> Cpu needs { std.Unsafe, Host, Pool } fails { BootError } {
     let st = Host.zeroed(STATE_SIZE)
-    let mem = Host.arena(RAM_SIZE.to_u64())
+    let mem = Host.arena()
     let images = Host.zeroed(CACHE_SIZE)
     if st == 0 || mem == 0 || images == 0 { fail .NoMemory }
     let c = Cpu { st, mem }
@@ -48,6 +50,7 @@ pub fn power_on(pal: bool) -> Cpu needs { std.Unsafe, Host, Pool } fails { BootE
     set_spr(c, 537, 2)
     set_spr(c, 538, 0xC000_1FFF)
     set_spr(c, 539, 0x2A)
+    if !mmu_init(c) { fail .NoMemory }
     set_cr_masked(c, 0, 0xFF)
     // Low memory globals left by the boot ROM.
     wr32(c, 0x8000_0020, 0x0D15_EA5E)
@@ -157,6 +160,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let other = ""
     let held = (0x8080u32, 0x8080_0000u32)
     let pal = false
+    let mmu = false
     let save = ""
     let save_at: u32 = 0
     let resume = ""
@@ -279,6 +283,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             k += 1
             continue
         }
+        if args[k] == "--mmu" {
+            mmu = true
+            k += 1
+            continue
+        }
         if args[k] == "--pal" {
             pal = true
             k += 1
@@ -325,7 +334,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         return 0
     }
     if path == "" {
-        std.sys.Stdio.eprintln("usage: gekko [--interp] [--pal] [--component] [--language 0-5] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--sram FILE] [--import-save FILE.gci]... [--export-saves PREFIX] [--disc2 FILE] [--cheats FILE.ini] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--hash] [--dsp hle|lle] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
+        std.sys.Stdio.eprintln("usage: gekko [--interp] [--mmu] [--pal] [--component] [--language 0-5] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--sram FILE] [--import-save FILE.gci]... [--export-saves PREFIX] [--disc2 FILE] [--cheats FILE.ini] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--hash] [--dsp hle|lle] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
         return 2
     }
     provide { std.Unsafe } {
@@ -333,6 +342,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             let t0 = std.perf.now_ns()
             let c = try {
                 let m = power_on(pal)?
+                if mmu { mmu_enable(m, true) }
                 load_file(m, path)?
                 if lle { hle_choose(m, false) }
                 m
@@ -382,6 +392,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                 if lock != 0 || rounds != 0 {
                     let b = try {
                         let m = power_on(pal)?
+                        if mmu { mmu_enable(m, true) }
                         load_file(m, path)?
                         if lle { hle_choose(m, false) }
                         m
