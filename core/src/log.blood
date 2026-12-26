@@ -1,0 +1,112 @@
+/// What to look at when a game doesn't work: a log of anything it asked for that isn't there, how fast
+/// it runs and, if the emulator itself crashes, where.
+///
+/// The machine notes things in its state, which needs no access to files; the front end writes them out
+/// once per field.
+namespace gekko
+
+const N: u64 = O_HW + 0x1_1200
+const N_COUNT: u64 = N // notes waiting
+const N_LAST: u64 = N + 8 // u64 time of the last report, milliseconds
+const N_FIELD: u64 = N + 16 // field number of the last report
+const N_DRAWS: u64 = N + 20
+const N_RING: u64 = N + 64 // u32 x 6 each: kind, two values, PC, LR, times seen
+const N_ROOM: u32 = 32
+const N_SEEN: u64 = N + 0x400 // {u32 kind and value mixed, u32 times} x 128
+const N_KEYS: u64 = 128
+
+pub const BAD_OPCODE: u32 = 1
+pub const BAD_GX: u32 = 3
+pub const BAD_DISC: u32 = 4
+pub const BAD_DISC_READ: u32 = 5
+pub const BAD_READ: u32 = 6
+pub const BAD_WRITE: u32 = 7
+pub const BAD_ACCESS: u32 = 11
+pub const NOTE_RESET: u32 = 12
+
+/// Notes something once per different `a`, and again when it has happened 1,000 times.
+@overflow(wrap)
+pub fn note(c: Cpu, kind: u32, a: u32, b: u32) needs { std.Unsafe } {
+    let key = (kind << 27 ^ a) * 0x9E37_79B1 | 1
+    let times: u32 = 0
+    for k in 0..8u64 {
+        let e = N_SEEN + ((key >> 8).to_u64() + k) % N_KEYS * 8
+        if get(c, e) != 0 && get(c, e) != key { continue }
+        put(c, e, key)
+        times = get(c, e + 4) + 1
+        put(c, e + 4, times)
+        break
+    }
+    let n = get(c, N_COUNT)
+    if (times != 1 && times != 1000) || n >= N_ROOM { return }
+    let r = N_RING + n.to_u64() * 24
+    put(c, N_COUNT, n + 1)
+    put(c, r, kind)
+    put(c, r + 4, a)
+    put(c, r + 8, b)
+    put(c, r + 12, get(c, O_PC))
+    put(c, r + 16, get(c, O_LR))
+    put(c, r + 20, times)
+}
+
+fn hex8(v: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out: Vec<u8> = []
+    for k in 0..8u32 { out.push(std.bytes.of_str(digits)[(v >> (28 - k * 4) & 15).to_u64()]) }
+    std.text.from_utf8_lossy(out)
+}
+
+fn describe(kind: u32, a: u32, b: u32) -> str {
+    match kind {
+        1 => "unknown instruction ${hex8(a)}",
+        3 => "unknown graphics command ${hex8(a)}, so the command stream is probably out of step",
+        4 => "unknown disc drive command ${hex8(a)}",
+        5 => "disc read past the end at ${hex8(a)} x 4, ${hex8(b)} bytes",
+        6 => "read of hardware register ${hex8(a)}, which does nothing here",
+        7 => "write of ${hex8(b)} to hardware register ${hex8(a)}, which does nothing here",
+        11 => "access to unmapped address ${hex8(a)}",
+        12 => "the game asked for a reset",
+        _ => "note $kind ${hex8(a)} ${hex8(b)}",
+    }
+}
+
+/// Starts the log at `path`, keeping the one before it as `path`.old. `what` says what is being run.
+pub fn log_start(c: Cpu, path: str, what: str) needs { std.Unsafe, Host } {
+    Host.log_open(std.bytes.of_str(path), c.st, c.mem)
+    log_line("dolphin-blood log")
+    log_line(what)
+    if has_disc(c) {
+        let id: Vec<u8> = []
+        for k in 0..6u64 { id.push(ld8(c.mem + k)) }
+        log_line("disc ${std.text.from_utf8_lossy(id)}, disc ${ld8(c.mem + 6)}, revision ${ld8(c.mem + 7)}, ${get64(c, B_SIZE)} bytes")
+    }
+    log_line("starts at ${hex8(get(c, O_PC))}")
+}
+pub fn log_line(s: str) needs { Host } { Host.log_line(std.bytes.of_str(s)) }
+
+/// Writes out what was noted, and every 300 fields how the machine is doing.
+@overflow(wrap)
+pub fn log_field(c: Cpu) needs { std.Unsafe, Host } {
+    for k in 0..get(c, N_COUNT).to_u64() {
+        let r = N_RING + k * 24
+        let often = if get(c, r + 20) > 1 { " (${get(c, r + 20)} times)" } else { "" }
+        log_line("field ${get(c, H_FRAMES)}: ${describe(get(c, r), get(c, r + 4), get(c, r + 8))}$often; pc near ${hex8(get(c, r + 12))} lr ${hex8(get(c, r + 16))}")
+    }
+    put(c, N_COUNT, 0)
+    let field = get(c, H_FRAMES)
+    let now = Host.millis()
+    if get64(c, N_LAST) == 0 || field < get(c, N_FIELD) {
+        put64(c, N_LAST, now)
+        put(c, N_FIELD, field)
+        return
+    }
+    let fields = field - get(c, N_FIELD)
+    if fields < 300 { return }
+    let ms = now - get64(c, N_LAST)
+    let should = field_cycles(c) * fields.to_u64() / 486_000
+    let draws = get(c, G_DRAWS)
+    log_line("field $field: $fields fields in $ms ms (${should * 100 / std.num.max(ms, 1)}% speed), ${draws - get(c, N_DRAWS)} draws; pc ${hex8(get(c, O_PC))} lr ${hex8(get(c, O_LR))} msr ${hex8(get(c, O_MSR))}")
+    put64(c, N_LAST, now)
+    put(c, N_FIELD, field)
+    put(c, N_DRAWS, draws)
+}

@@ -63,6 +63,7 @@ fn play(path: str, saves: str, name: str, pal: bool) -> i32 needs { std.Unsafe, 
     let _ = gekko.use_card(c, 0, "$saves/card-a.raw")
     let _ = gekko.use_card(c, 1, "$saves/card-b.raw")
     let state = "$saves/$name.state"
+    gekko.log_start(c, "$saves/log.txt", "$name, on Android")
     let pads = gekko.Host.zeroed(4096)
     let speaker = Heard { count: 0 }
     let disc = Heard { count: 0 }
@@ -86,6 +87,7 @@ fn play(path: str, saves: str, name: str, pal: bool) -> i32 needs { std.Unsafe, 
             Front.rumble(k, if gekko.rumbling(c, k) { 1 } else { 0 })
         }
         gekko.run_jit(mut j, gekko.get(c, gekko.H_FRAMES) + 1)
+        gekko.log_field(c)
         feed(mut speaker, 0, c.st + gekko.A_RING, gekko.get(c, gekko.A_FRAMES), gekko.speaker_rate(c))
         feed(mut disc, 1, c.st + gekko.D_RING, gekko.get(c, gekko.D_FRAMES), gekko.stream_rate(c))
         // 486 MHz. Pacing says when the machine is behind; a few pictures are then not shown.

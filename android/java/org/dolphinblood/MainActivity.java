@@ -39,6 +39,10 @@ public class MainActivity extends Activity {
         open.setOnClickListener(v -> startActivityForResult(
             new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), 1));
         box.addView(open);
+        Button share = new Button(this);
+        share.setText("Share the log of the last game");
+        share.setOnClickListener(v -> Log.share(this));
+        box.addView(share);
         TextView hint = new TextView(this);
         hint.setText("GameCube discs (ISO, GCM, CISO, GCZ, RVZ, WIA) and DOL programs. Hold a game to remove it from the list.");
         hint.setPadding(0, dp(8), 0, dp(8));

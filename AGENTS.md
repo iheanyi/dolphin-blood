@@ -6,7 +6,9 @@ Port what Dolphin does and check it against Dolphin; say plainly what is uncheck
   `Ptr.read/write` are calls unless inlined. `blood check gekko.main` is quick. `guest/check.py` must pass.
 - A worktree lacks the ignored test programs (`guest/*.dol`, `guest/disctest.iso`): copy them from the main checkout.
 - Never commit games, keystores, or devkitPro's samples. Never use `rm -rf`; use `trash`.
-- Keep signing with the main checkout's `out/android/debug.keystore`, or installs lose people's saves.
+- The Android signing key is `~/.android/dolphin-blood.keystore`. Another key would cost people their saves.
+- Raise `versionCode` and `versionName` in `android/AndroidManifest.xml` for every APK that is given out.
+- `note(c, KIND, a, b)` in `log.blood` records something missing or odd, once per value. Use it for every such case.
 
 Blood 0.0.23, from experience:
 

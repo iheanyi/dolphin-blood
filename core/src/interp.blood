@@ -45,6 +45,11 @@ pub fn raise(c: Cpu, vec: u32, ret: u32, bits: u32) needs { std.Unsafe } {
     put(c, O_NPC, vec)
 }
 
+fn bad_opcode(c: Cpu, i: u32) needs { std.Unsafe } {
+    note(c, BAD_OPCODE, i, 0)
+    raise(c, 0x700, get(c, O_PC), 0x8_0000)
+}
+
 /// Delivers a pending decrementer or external interrupt before the instruction at NPC.
 pub fn check_interrupts(c: Cpu) needs { std.Unsafe } {
     if (get(c, O_MSR) & 0x8000) == 0 { return }
@@ -391,7 +396,7 @@ pub fn exec(c: Cpu, i: u32) needs { std.Unsafe, Pool } {
             if i >> 26 == 61 { set_gpr(c, a, ea) }
         }
         63 => exec63(c, i),
-        _ => raise(c, 0x700, get(c, O_PC), 0x8_0000),
+        _ => bad_opcode(c, i),
     }
 }
 
@@ -639,7 +644,7 @@ fn exec31(c: Cpu, i: u32) needs { std.Unsafe, Pool } {
             set_crf(c, i >> 23 & 7, cr_pack(xer(c) >> 28))
             set_xer(c, xer(c) & 0x0FFF_FFFF)
         }
-        _ => raise(c, 0x700, get(c, O_PC), 0x8_0000),
+        _ => bad_opcode(c, i),
     }
 }
 @inline(always) fn logic(c: Cpu, i: u32, r: u32) needs { std.Unsafe } {
@@ -748,7 +753,7 @@ fn exec63(c: Cpu, i: u32) needs { std.Unsafe } {
             set_fpscr(c, (get(c, O_FPSCR) & ~m) | (ps0b(c, b).to_u32() & m))
         }
         _ => {
-            raise(c, 0x700, get(c, O_PC), 0x8_0000)
+            bad_opcode(c, i)
             return
         }
     }
@@ -841,7 +846,7 @@ fn exec4(c: Cpu, i: u32) needs { std.Unsafe, Pool } {
             return
         }
         _ => {
-            raise(c, 0x700, get(c, O_PC), 0x8_0000)
+            bad_opcode(c, i)
             return
         }
     }

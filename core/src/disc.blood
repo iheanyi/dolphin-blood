@@ -180,7 +180,10 @@ fn di_command(c: Cpu) needs { std.Unsafe } {
             TC
         },
         0xFF => TC,
-        _ => di_fail(c, 0x52000),
+        _ => {
+            note(c, BAD_DISC, cmd, 0)
+            di_fail(c, 0x52000)
+        }
     }
     if done == 0 { return }
     put(c, D_CMDINT, done)
@@ -252,7 +255,10 @@ fn raw_read_time(offset: u64, len: u64) -> f64 {
 fn di_read(c: Cpu, at: u64, want: u32) -> u32 needs { std.Unsafe } {
     if !di_ready(c) { return DE }
     let len = std.num.min(std.num.min(want, r32(c, 0x6018)), 0x400_0000).to_u64()
-    if at + len > get64(c, D_END) { return di_fail(c, 0x52100) }
+    if at + len > get64(c, D_END) {
+        note(c, BAD_DISC_READ, (at >> 2).to_u32(), len.to_u32())
+        return di_fail(c, 0x52100)
+    }
     let now = cycles(c)
     let hz = CPU_HZ.to_f64()
 

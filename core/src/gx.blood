@@ -294,7 +294,10 @@ fn decode(c: Cpu, p: u64, len: u32) -> u32 needs { std.Unsafe, Pool } {
                 at += 9
             }
             // Cache invalidation, metrics and the unknown opcodes hardware ignores.
-            _ => { at += 1 }
+            _ => {
+                if op != 0x48 && op != 0x44 { note(c, BAD_GX, op, get(c, G_INDL)) }
+                at += 1
+            }
         }
     }
     at

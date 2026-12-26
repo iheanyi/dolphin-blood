@@ -44,6 +44,10 @@ Android app needs a JDK and the Android SDK with its build tools, platform 36 an
 `FILE` is a disc image or a DOL. Saves go to `~/.dolphin-blood`. F5 saves the state, F7 loads it, F9 resets,
 F11 is fullscreen, Tab runs at full speed and Esc quits. On Android, "Open a game" picks a file.
 
+Both apps write `log.txt` beside the saves: anything a game asked for that is missing, how fast it runs every
+300 fields and, after a crash, where it was. On Android, "Share the log" sends it. **Please attach it when
+reporting a game.**
+
 `out/gekko` runs without a window; run it alone for its options.
 
 ## Check
@@ -61,7 +65,7 @@ not flushed, denormal double multiplicands are rounded as normals, and NaN paylo
 
 - `core/src/`: the machine. `interp`, `fp`: interpreter; `jit`, `arm64`: translator; `gx`, `vertex`, `raster`,
   `texture`, `copy`, `pool`: graphics; `dsp`, `dsprom`, `audio`: sound; `blob`, `unpack`, `disc`, `boot`: discs;
-  `vi`, `si`, `exi`, `hw`: devices; `save`: save states; `lockstep`, `fuzz`: self-checks
+  `vi`, `si`, `exi`, `hw`: devices; `save`: save states; `log`: the log; `lockstep`, `fuzz`: self-checks
 - `core/csrc/host.c`: memory, threads and files from the operating system
 - `desktop/`: the Mac app (SDL3)
 - `android/`: the Android app

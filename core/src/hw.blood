@@ -59,6 +59,12 @@ fn hw_region(c: Cpu, pal: bool, japan: bool) needs { std.Unsafe, Pool } {
     rom_name(c, pal)
 }
 
+/// Whether a register is here that some file gives a meaning, or that only holds a value.
+fn known_reg(o: u32) -> bool {
+    o < 0x80 || o >= 0x1000 && o < 0x1100 || o >= 0x2000 && o < 0x2100 || o >= 0x3000 && o < 0x3040 || o >= 0x4000 && o < 0x4080
+        || o >= 0x5000 && o < 0x5040 || o >= 0x6000 && o < 0x6040 || o >= 0x6400 && o < 0x6500 || o >= 0x6800 && o < 0x6840 || o >= 0x6C00 && o < 0x6C20
+}
+
 pub fn mmio_read(c: Cpu, ea: u32, n: u32) -> u32 needs { std.Unsafe, Pool } {
     if (ea & 0x0C00_0000) == 0x0800_0000 { return efb_peek(c, ea) }
     let o = ea & 0xFFFF
@@ -73,6 +79,7 @@ pub fn mmio_read(c: Cpu, ea: u32, n: u32) -> u32 needs { std.Unsafe, Pool } {
         return vi_beam(c, o & 0xFFFE) >> (if n == 1 && (o & 1) == 0 { 8u32 } else { 0 }) & (if n == 1 { 0xFFu32 } else { 0xFFFF })
     }
     if word == 0x3000 { return get(c, H_CAUSE) }
+    if !known_reg(o) { note(c, BAD_READ, ea, n) }
     if word >= 0x6400 && word < 0x6430 { si_ack(c, word) }
     if word == 0x6800 || word == 0x6814 { return exi_status(c, word) }
     match n {
@@ -118,6 +125,7 @@ pub fn mmio_write(c: Cpu, ea: u32, v: u32, n: u32) needs { std.Unsafe, Pool } {
         2 => w16(c, o, v),
         _ => w32(c, o, v),
     }
+    if !known_reg(o) { note(c, BAD_WRITE, ea, v) }
     if o < 0x2000 {
         gx_write(c, o, v)
         return
@@ -132,6 +140,7 @@ pub fn mmio_write(c: Cpu, ea: u32, v: u32, n: u32) needs { std.Unsafe, Pool } {
     } else if word == 0x3018 {
         if (v & 1) != 0 { fifo_abort(c) }
     } else if word == 0x3024 {
+        note(c, NOTE_RESET, v, 0)
         put(c, O_STOP, 1)
         end_slice(c)
     } else if word >= 0x6400 && word <= 0x6440 {

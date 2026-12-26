@@ -16,7 +16,8 @@ javac -nowarn --release 17 -cp "$JAR" -d $O/classes android/java/org/dolphinbloo
 "$TOOLS/aapt2" link -I "$JAR" --manifest android/AndroidManifest.xml -o $O/app.apk $O/res.zip
 (cd $O && zip -q app.apk classes.dex && zip -q -0 app.apk lib/arm64-v8a/libgekko.so)
 "$TOOLS/zipalign" -f -P 16 4 $O/app.apk $O/aligned.apk
-KEY=$O/debug.keystore
+# Kept outside the project: an app signed with another key can't replace this one without losing its saves.
+KEY=${KEYSTORE:-$HOME/.android/dolphin-blood.keystore}
 [ -f $KEY ] || keytool -genkeypair -keystore $KEY -storepass android -alias debug -dname CN=debug -keyalg RSA -validity 10000 >/dev/null 2>&1
 "$TOOLS/apksigner" sign --ks $KEY --ks-pass pass:android --out out/dolphin-blood.apk $O/aligned.apk
 ls -l out/dolphin-blood.apk

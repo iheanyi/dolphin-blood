@@ -18,6 +18,9 @@ pub extern service Host {
     fn fonts(sjis: u64, west: u64) = "host_fonts";
     fn file_write(path: [u8], bytes: [u8]) -> i32 = "host_file_write";
     fn make_dir(path: [u8]) -> i32 = "host_make_dir";
+    fn log_open(path: [u8], state: u64, mem: u64) = "host_log_open";
+    fn log_line(text: [u8]) = "host_log_line";
+    fn millis() -> u64 = "host_millis";
     fn local_seconds() -> u64 = "host_local_seconds";
 }
 

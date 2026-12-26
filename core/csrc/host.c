@@ -211,3 +211,86 @@ int32_t host_file_write(const uint8_t *path, size_t n, const uint8_t *b, size_t 
   ok &= fclose(f) == 0;
   return ok && rename(tmp, name) == 0;
 }
+
+// ---- Log and crash report ---------------------------------------------------------------------------
+#include <dlfcn.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <sys/ucontext.h>
+static int log_fd = -1;
+static uint64_t log_state, log_mem;
+
+uint64_t host_millis(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
+}
+void host_log_line(const uint8_t *s, size_t n) {
+  if (log_fd < 0) return;
+  char b[1024];
+  if (n > sizeof b - 1) n = sizeof b - 1;
+  memcpy(b, s, n);
+  b[n] = '\n';
+  (void)!write(log_fd, b, n + 1);
+}
+static void say(const char *f, ...) {
+  char b[512];
+  va_list a;
+  va_start(a, f);
+  int n = vsnprintf(b, sizeof b, f, a);
+  va_end(a);
+  if (n > 0) (void)!write(log_fd, b, n < (int)sizeof b ? (size_t)n : sizeof b - 1);
+}
+
+static struct sigaction before[32];
+static void on_crash(int sig, siginfo_t *info, void *context) {
+  static volatile sig_atomic_t again;
+  if (!again) {
+    again = 1;
+    ucontext_t *u = context;
+#if defined(__APPLE__)
+    uint64_t pc = u->uc_mcontext->__ss.__pc, lr = u->uc_mcontext->__ss.__lr;
+    const uint64_t *x = (const uint64_t *)u->uc_mcontext->__ss.__x;
+#else
+    uint64_t pc = u->uc_mcontext.pc, lr = u->uc_mcontext.regs[30];
+    const uint64_t *x = (const uint64_t *)u->uc_mcontext.regs;
+#endif
+    uint64_t at = (uint64_t)info->si_addr;
+    say("CRASH: signal %d at host address %llx\n", sig, (unsigned long long)at);
+    if (at >= log_mem && at < log_mem + 0x100010000ull) say("  that is address %08llx in the game's memory\n", (unsigned long long)(at - log_mem));
+    Dl_info d;
+    if (dladdr((void *)pc, &d) && d.dli_fbase)
+      say("  in the emulator, at +%llx (%s), called from +%llx\n", (unsigned long long)(pc - (uint64_t)d.dli_fbase), d.dli_sname ? d.dli_sname : "?",
+          (unsigned long long)(lr - (uint64_t)d.dli_fbase));
+    else say("  in translated code, host pc %llx\n", (unsigned long long)pc);
+    for (int k = 0; k < 28; k += 4)
+      say("  x%-2d %016llx %016llx %016llx %016llx\n", k, (unsigned long long)x[k], (unsigned long long)x[k + 1], (unsigned long long)x[k + 2], (unsigned long long)x[k + 3]);
+    // Offsets from state.blood. Translated code keeps some registers elsewhere, so these can lag a little.
+    const uint32_t *g = (const uint32_t *)log_state;
+    say("  game: pc near %08x lr %08x ctr %08x msr %08x\n", g[0x2C0 / 4], g[0x2D0 / 4], g[0x2D4 / 4], g[0x2D8 / 4]);
+    for (int k = 0; k < 32; k += 8)
+      say("  r%-2d %08x %08x %08x %08x %08x %08x %08x %08x\n", k, g[k], g[k + 1], g[k + 2], g[k + 3], g[k + 4], g[k + 5], g[k + 6], g[k + 7]);
+    fsync(log_fd);
+  }
+  // Let the system report it too.
+  sigaction(sig, &before[sig], 0);
+}
+
+// Starts the log, keeping the one before it as NAME.old, and reports crashes to it.
+void host_log_open(const uint8_t *path, size_t n, uint64_t state, uint64_t mem) {
+  char name[4096], old[4104];
+  if (n >= sizeof name) return;
+  memcpy(name, path, n);
+  name[n] = 0;
+  snprintf(old, sizeof old, "%s.old", name);
+  rename(name, old);
+  log_fd = open(name, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);
+  if (log_fd < 0) return;
+  log_state = state, log_mem = mem;
+  static char stack[65536];
+  stack_t s = {.ss_sp = stack, .ss_size = sizeof stack};
+  sigaltstack(&s, 0);
+  struct sigaction a = {.sa_sigaction = on_crash, .sa_flags = SA_SIGINFO | SA_ONSTACK};
+  static const int which[] = {SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGABRT, SIGFPE};
+  for (unsigned k = 0; k < sizeof which / sizeof *which; k++) sigaction(which[k], &a, &before[which[k]]);
+}

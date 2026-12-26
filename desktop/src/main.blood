@@ -110,6 +110,7 @@ fn show(mut j: gekko.Jit, o: Options) -> u8 needs { std.Unsafe, gekko.Host, gekk
     let _ = Sdl.SDL_SetRenderLogicalPresentation(ren, 640, 480, 2)
     let keys = Sdl.SDL_GetKeyboardState(0)
     let event = gekko.Host.zeroed(4096)
+    gekko.log_start(c, "${o.saves}/log.txt", "${o.path}, on macOS")
     let ports: [u64; 4] = [0; 4]
     let tex: u64 = 0
     let size = (0u32, 0u32)
@@ -142,6 +143,7 @@ fn show(mut j: gekko.Jit, o: Options) -> u8 needs { std.Unsafe, gekko.Host, gekk
         send_pads(c, ports, keys)
         field += 1
         gekko.run_jit(mut j, gekko.get(c, gekko.H_FRAMES) + 1)
+        gekko.log_field(c)
         play(mut sound, c)
         // 486 MHz: field_cycles / 0.486 nanoseconds.
         due += gekko.field_cycles(c) * 1000 / 486

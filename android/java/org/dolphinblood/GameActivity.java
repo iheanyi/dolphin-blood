@@ -105,14 +105,15 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     void menu() {
-        String[] items = {"Save state", "Load state", fast ? "Normal speed" : "Full speed", "Press reset", "Close game"};
+        String[] items = {"Save state", "Load state", fast ? "Normal speed" : "Full speed", "Press reset", "Share log", "Close game"};
         pause(true);
         new AlertDialog.Builder(this).setItems(items, (d, i) -> {
             if (i == 0) ask(SAVE);
             if (i == 1) ask(LOAD);
             if (i == 2) fast(fast = !fast);
             if (i == 3) ask(RESET);
-            if (i == 4) finish();
+            if (i == 4) Log.share(this);
+            if (i == 5) finish();
         }).setOnDismissListener(d -> pause(false)).show();
     }
 
