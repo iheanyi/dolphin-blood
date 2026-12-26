@@ -1,0 +1,103 @@
+/// Runs the machine for the Android app. `front.c` owns the screen, speakers and controls; this thread
+/// asks it what to do once per field.
+namespace droid
+
+extern service Front {
+    fn on_load(vm: u64) -> i32 = "front_on_load";
+    /// Fills 4 x {plugged in, buttons and stick, C-stick and triggers} and returns the ASK_ bits.
+    fn poll(pads: u64) -> u32 = "front_poll";
+    fn rumble(port: u32, on: i32) = "front_rumble";
+    fn present(pixels: u64, w: u32, h: u32, stride: u32) = "front_present";
+    fn sound(source: u32, frames: u64, n: u32, rate: u32) = "front_sound";
+    fn pace(ns: u64) -> i32 = "front_pace";
+    fn say(text: [u8]) = "front_say";
+}
+
+const ASK_QUIT: u32 = 1
+const ASK_SAVE: u32 = 2
+const ASK_LOAD: u32 = 4
+const ASK_RESET: u32 = 8
+const ASK_FAST: u32 = 16
+
+@export("JNI_OnLoad") pub fn loaded(vm: u64, reserved: u64) -> i32 { provide { Front } { Front.on_load(vm) } }
+
+/// Runs the game at `path` until the app asks to quit. `saves` is a directory and `name` the game's.
+@export("gekko_run")
+pub fn run(path: [u8], saves: [u8], name: [u8], pal: i32) -> i32 {
+    provide { std.Unsafe } {
+        provide { gekko.Host, gekko.Code, gekko.Sym, gekko.Pool, gekko.PoolSym, Front } {
+            return play(std.text.from_utf8_lossy(path), std.text.from_utf8_lossy(saves), std.text.from_utf8_lossy(name), pal != 0)
+        }
+    }
+}
+
+struct Heard { count: u32 }
+
+/// Hands over the frames a sound ring gained.
+@overflow(wrap)
+fn feed(mut h: Heard, source: u32, ring: u64, total: u32, rate: u32) needs { std.Unsafe, Front } {
+    let n = total - h.count
+    let from = h.count % gekko.A_CAP
+    h.count = total
+    if n == 0 || n > gekko.A_CAP { return }
+    let first = std.num.min(n, gekko.A_CAP - from)
+    Front.sound(source, ring + from.to_u64() * 4, first, rate)
+    if n > first { Front.sound(source, ring, n - first, rate) }
+}
+
+fn play(path: str, saves: str, name: str, pal: bool) -> i32 needs { std.Unsafe, gekko.Host, gekko.Code, gekko.Sym, gekko.Pool, gekko.PoolSym, Front } {
+    let j = try {
+        let c = gekko.power_on(pal)?
+        gekko.load_file(c, path)?
+        gekko.gpu_threads(c, 0)
+        gekko.Jit.new(c)?
+    } catch {
+        e => {
+            Front.say(std.bytes.of_str("This file could not be started: $e"))
+            return 1
+        }
+    }
+    let c = j.machine()
+    let _ = gekko.Host.make_dir(std.bytes.of_str(saves))
+    gekko.load_sram(c, gekko.read_file("$saves/sram.raw"))
+    let _ = gekko.use_card(c, 0, "$saves/card-a.raw")
+    let _ = gekko.use_card(c, 1, "$saves/card-b.raw")
+    let state = "$saves/$name.state"
+    let pads = gekko.Host.zeroed(4096)
+    let speaker = Heard { count: 0 }
+    let disc = Heard { count: 0 }
+    let skipped: u32 = 0
+    while !gekko.stopped(c) {
+        let ask = Front.poll(pads)
+        if (ask & ASK_QUIT) != 0 { break }
+        if (ask & ASK_SAVE) != 0 {
+            let ok = gekko.Host.file_write(std.bytes.of_str(state), gekko.save_state(c)) != 0
+            Front.say(std.bytes.of_str(if ok { "State saved" } else { "Could not save the state" }))
+        }
+        if (ask & ASK_LOAD) != 0 {
+            let ok = gekko.load_state(c, gekko.read_file(state))
+            Front.say(std.bytes.of_str(if ok { "State loaded" } else { "No state to load" }))
+        }
+        if (ask & ASK_RESET) != 0 { gekko.press_reset(c) }
+        for k in 0..4u32 {
+            let p = pads + k.to_u64() * 12
+            gekko.plug_pad(c, k, gekko.ld32(p) != 0)
+            gekko.set_pad(c, k, gekko.ld32(p + 4), gekko.ld32(p + 8), 0)
+            Front.rumble(k, if gekko.rumbling(c, k) { 1 } else { 0 })
+        }
+        gekko.run_jit(mut j, gekko.get(c, gekko.H_FRAMES) + 1)
+        feed(mut speaker, 0, c.st + gekko.A_RING, gekko.get(c, gekko.A_FRAMES), gekko.speaker_rate(c))
+        feed(mut disc, 1, c.st + gekko.D_RING, gekko.get(c, gekko.D_FRAMES), gekko.stream_rate(c))
+        // 486 MHz. Pacing says when the machine is behind; a few pictures are then not shown.
+        let late = Front.pace(if (ask & ASK_FAST) != 0 { 0 } else { gekko.field_cycles(c) * 1000 / 486 }) != 0
+        if late && skipped < 4 {
+            skipped += 1
+            continue
+        }
+        skipped = 0
+        let (at, w, h, stride) = gekko.display(c)
+        if w != 0 && h != 0 && at + stride * h <= gekko.RAM_SIZE { Front.present(gekko.host(c, at), w, h, stride) }
+    }
+    let _ = gekko.Host.file_write(std.bytes.of_str("$saves/sram.raw"), gekko.save_sram(c))
+    0
+}

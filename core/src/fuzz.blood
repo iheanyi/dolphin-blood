@@ -1,0 +1,233 @@
+/// Random instruction blocks through the JIT and the interpreter, compared after every block.
+namespace gekko
+
+@derive(Copy) struct Rng { s: u64 }
+
+@overflow(wrap)
+fn next(mut r: Rng) -> u32 {
+    r.s ^= r.s << 13
+    r.s ^= r.s >> 7
+    r.s ^= r.s << 17
+    (r.s >> 16).to_u32()
+}
+fn pick(mut r: Rng, n: u32) -> u32 { next(mut r) % n }
+
+const INT_X: [u32; 38] = [
+    266, 40, 235, 10, 8, 75, 11, 138, 136, 202, 200, 234, 232, 104, 459, 491, 28, 60, 444, 412, 316, 284, 124, 476,
+    24, 536, 792, 824, 26, 922, 954, 0, 32, 19, 144, 339, 467, 266,
+]
+const MEM_X: [u32; 22] = [23, 55, 87, 119, 279, 311, 343, 375, 151, 183, 215, 247, 407, 439, 534, 662, 790, 918, 535, 599, 663, 727]
+const PS_X: [u32; 18] = [40, 72, 264, 528, 560, 592, 624, 0, 32, 64, 96, 40, 72, 528, 560, 592, 624, 72]
+const PS_A: [u32; 14] = [10, 11, 12, 13, 14, 15, 18, 20, 21, 25, 28, 29, 30, 31]
+const FP_A: [u32; 8] = [18, 20, 21, 25, 28, 29, 30, 31]
+const FP_X: [u32; 8] = [0, 32, 40, 72, 264, 12, 14, 15]
+
+/// r13 (kept in memory) and r31 (kept in a host register) always point at the data area.
+fn target(mut r: Rng) -> u32 {
+    let d = pick(mut r, 31)
+    if d == 13 { 12 } else { d }
+}
+
+@overflow(wrap)
+fn random_inst(mut r: Rng) -> u32 {
+    let d = target(mut r)
+    let a = pick(mut r, 32)
+    let b = pick(mut r, 32)
+    let m = pick(mut r, 32)
+    let rc = pick(mut r, 4) / 3
+    let imm = next(mut r) & 0xFFFF
+    let base: u32 = if pick(mut r, 2) == 0 { 13 } else { 31 }
+    match pick(mut r, 14) {
+        0 | 1 => {
+            let x = INT_X[pick(mut r, 38).to_u64()]
+            if x == 0 || x == 32 { return 31 << 26 | pick(mut r, 8) << 23 | a << 16 | b << 11 | x << 1 }
+            if x == 19 { return 31 << 26 | d << 21 | 19 << 1 }
+            if x == 144 { return 31 << 26 | b << 21 | (imm & 0xFF) << 12 | 144 << 1 }
+            if x == 339 || x == 467 { return 31 << 26 | d << 21 | (8 + (imm & 1)) << 16 | x << 1 }
+            let logic = x == 28 || x == 60 || x == 444 || x == 412 || x == 316 || x == 284 || x == 124 || x == 476
+            if logic || x == 24 || x == 536 || x == 792 || x == 824 || x == 26 || x == 922 || x == 954 {
+                return 31 << 26 | a << 21 | d << 16 | b << 11 | x << 1 | rc
+            }
+            31 << 26 | d << 21 | a << 16 | b << 11 | x << 1 | rc
+        }
+        2 => (match pick(mut r, 6) { 0 => 7, 1 => 8, 2 => 12, 3 => 13, 4 => 14, _ => 15 }) << 26 | d << 21 | a << 16 | imm
+        3 => (10 + (imm & 1)) << 26 | pick(mut r, 8) << 23 | a << 16 | (next(mut r) & 0xFFFF)
+        4 => (24 + pick(mut r, 6)) << 26 | a << 21 | d << 16 | imm
+        5 | 6 => (match pick(mut r, 5) { 0 => 20, 1 => 23, _ => 21 }) << 26 | a << 21 | d << 16 | b << 11 | m << 6 | pick(mut r, 32) << 1 | rc
+        7 => {
+            // D-form integer access, updating forms excluded to keep the base registers fixed.
+            let op = 32 + pick(mut r, 7) * 2
+            let s = if op == 36 || op == 38 || op == 44 { a } else { d }
+            op << 26 | s << 21 | base << 16 | (imm & 0x7FF)
+        }
+        8 => {
+            let x = MEM_X[pick(mut r, 22).to_u64()]
+            if (x & 32) != 0 && x < 500 { return 0x6000_0000 }
+            // rB is r0 cleared by the round's first instruction, or the base with rA = 0.
+            31 << 26 | d << 21 | base << 11 | x << 1
+        }
+        9 => (48 + pick(mut r, 4) * 2) << 26 | a << 21 | base << 16 | (imm & 0x7FC)
+        10 => (if pick(mut r, 2) == 0 { 56 } else { 60 }) << 26 | a << 21 | base << 16 | (imm & 1) << 15 | pick(mut r, 2) << 12 | (imm >> 4 & 0x7F8)
+        11 => {
+            if pick(mut r, 3) == 0 {
+                let x = PS_X[pick(mut r, 18).to_u64()]
+                return 4 << 26 | (if (x == 0 || x == 32 || x == 64 || x == 96) { a & 28 } else { a }) << 21 | b << 16 | m << 11 | x << 1
+            }
+            4 << 26 | a << 21 | b << 16 | m << 11 | pick(mut r, 32) << 6 | PS_A[pick(mut r, 14).to_u64()] << 1
+        }
+        12 => (if pick(mut r, 2) == 0 { 59 } else { 63 }) << 26 | a << 21 | b << 16 | m << 11 | pick(mut r, 32) << 6 | FP_A[pick(mut r, 8).to_u64()] << 1
+        _ => {
+            let x = FP_X[pick(mut r, 8).to_u64()]
+            63 << 26 | (if x == 0 || x == 32 { a & 28 } else { a }) << 21 | (if x == 0 || x == 32 { b } else { 0 }) << 16 | m << 11 | x << 1
+        }
+    }
+}
+
+/// A finite double, usually one that fits a single.
+@overflow(wrap)
+fn random_float(mut r: Rng) -> u64 {
+    let hi = next(mut r)
+    let e = 1003 + pick(mut r, 40)
+    let v = (hi & 0x8000_0000).to_u64() << 32 | e.to_u64() << 52 | (hi & 0x7F_FFFF).to_u64() << 29
+    match pick(mut r, 8) {
+        0 => v | next(mut r).to_u64() & 0x1FFF_FFFF
+        1 => v | 0x1000_0000
+        2 => (hi & 0x8000_0000).to_u64() << 32
+        _ => v
+    }
+}
+fn random_word(mut r: Rng) -> u32 {
+    match pick(mut r, 6) {
+        0 => pick(mut r, 40)
+        1 => ~pick(mut r, 40)
+        2 => 0x8000_0000
+        _ => next(mut r)
+    }
+}
+
+fn any_nan(c: Cpu) -> bool needs { std.Unsafe } {
+    for k in 0..64u64 { if (get64(c, O_PS + k * 8) & 0x7FF0_0000_0000_0000) == 0x7FF0_0000_0000_0000 { return true } }
+    false
+}
+
+/// Runs `rounds` random programs; returns how many were compared to the end, or none on a mismatch.
+@overflow(wrap)
+pub fn fuzz(mut j: Jit, b: Cpu, rounds: u64, seed: u64) -> Option<u64> needs { std.Unsafe, Host, Code, std.sys.Stdio, Pool } {
+    let a = j.c
+    let r = Rng { s: seed * 0x9E37_79B9_7F4A_7C15 | 1 }
+    let whole: u64 = 0
+    let code: u32 = 0x8010_0000
+    let data: u32 = 0x8020_0000
+    for round in 0..rounds {
+        reset(mut j)
+        let len = 4 + pick(mut r, 28)
+        let words: Vec<u32> = []
+        for k in 0..len {
+            // Now and then a forward conditional branch.
+            if pick(mut r, 9) == 0 {
+                let bo = [12u32, 4, 16, 18, 8, 0][pick(mut r, 6).to_u64()]
+                words.push(16 << 26 | bo << 21 | pick(mut r, 32) << 16 | (1 + pick(mut r, len - k)) * 4)
+            } else {
+                words.push(random_inst(mut r))
+            }
+        }
+        words.push(0x4800_0000)
+        for k in 0..words.len() { for c in [a, b] { wr32(c, code + k.to_u32() * 4, words[k]) } }
+        for k in 0..32u32 {
+            let v = if k == 13 || k == 31 { data } else { random_word(mut r) }
+            set_gpr(a, k, v)
+            set_gpr(b, k, v)
+            let p0 = random_float(mut r)
+            let p1 = random_float(mut r)
+            for c in [a, b] {
+                put64(c, O_PS + k.to_u64() * 16, p0)
+                put64(c, O_PS + k.to_u64() * 16 + 8, p1)
+            }
+        }
+        for k in 0..520u32 {
+            let v = if pick(mut r, 2) == 0 { random_word(mut r) } else { 0x3F80_0000 ^ next(mut r) & 0x81FF_FFFF }
+            for c in [a, b] { wr32(c, data + k * 4, v) }
+        }
+        let cr = next(mut r)
+        let ca = pick(mut r, 2)
+        let ctr = pick(mut r, 3)
+        for c in [a, b] {
+            set_cr_masked(c, cr & 0xEEEE_EEEE, 0xFF)
+            put(c, O_CA, ca)
+            put(c, O_CTR, ctr)
+            put(c, O_LR, cr)
+            put(c, O_MSR, 0x2032)
+            put(c, O_PC, code)
+            put(c, O_LINK, 0)
+            put64(c, O_CYCLES, 0)
+        }
+        let end = code + len * 4
+        let steps: u32 = 0
+        let nan = false
+        if round % 2 == 1 {
+            // Free run: the first pass links the blocks, the second runs them chained together.
+            let state: Vec<u64> = []
+            for k in 0..0x400u64 { state.push(get64(a, k * 8)) }
+            let ram: Vec<u32> = []
+            for k in 0..520u32 { ram.push(rd32(a, data + k * 4)) }
+            for _ in 0..3 {
+                for k in 0..0x400u64 { if k * 8 != O_TABLE && k * 8 != O_LINK && (k * 8 < O_CB || k * 8 > O_CB + 16) { put64(a, k * 8, state[k]) } }
+                for k in 0..520u32 { wr32(a, data + k * 4, ram[k.to_u64()]) }
+                put(a, O_LINK, 0)
+                while get(a, O_PC) != end {
+                    put(a, O_SLICE, 100000)
+                    put(a, O_DOWN, 100000)
+                    enter(mut j)
+                }
+            }
+            while get(b, O_PC) != end && !nan {
+                put(b, O_SLICE, 1)
+                put(b, O_DOWN, 1)
+                step(b)
+                nan = any_nan(b)
+            }
+            if !nan && differs(a, b, code, len) {
+                std.sys.Stdio.eprintln("round $round, seed $seed, free run")
+                return .None
+            }
+        }
+        while get(a, O_PC) != end && steps < 64 {
+            for c in [a, b] {
+                put(c, O_SLICE, 1)
+                put(c, O_DOWN, 1)
+            }
+            let pc = get(a, O_PC)
+            enter(mut j)
+            let used = get(a, O_SLICE) - get(a, O_DOWN)
+            // Reaching `b .` charges a turn of the loop; the interpreter only needs to arrive.
+            for _ in 0..used {
+                if get(b, O_PC) == end { break }
+                put(b, O_SLICE, 1)
+                put(b, O_DOWN, 1)
+                step(b)
+            }
+            if any_nan(a) || any_nan(b) {
+                nan = true
+                break
+            }
+            if differs(a, b, pc, used) {
+                std.sys.Stdio.eprintln("round $round, seed $seed")
+                return .None
+            }
+            steps += 1
+        }
+        if nan { continue }
+        for k in 0..520u32 {
+            let x = rd32(a, data + k * 4)
+            // psq_st flushes denormals on hardware; like Dolphin's JIT, ours stores them as they are.
+            let flushed = (x & 0x7F80_0000) == 0 && rd32(b, data + k * 4) == x & 0x8000_0000
+            if x != rd32(b, data + k * 4) && !flushed {
+                std.sys.Stdio.eprintln("round $round, seed $seed: memory +${k * 4} jit ${hex(rd32(a, data + k * 4).to_u64())} interp ${hex(rd32(b, data + k * 4).to_u64())}")
+                for w in words { std.sys.Stdio.eprintln("  ${hex(w.to_u64())}") }
+                return .None
+            }
+        }
+        whole += 1
+    }
+    .Some(whole)
+}

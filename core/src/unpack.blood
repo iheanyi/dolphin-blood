@@ -1,0 +1,508 @@
+/// Decoders for the compressed blocks inside WIA and RVZ disc images: LZMA, LZMA2, bzip2, purged
+/// zeros, and the generator behind GameCube padding. Deflate and Zstandard come from `std`.
+namespace gekko
+
+@derive(Copy, Show) pub enum BadData { Corrupt }
+
+// ---- LZMA ----------------------------------------------------------------------------------------
+
+const LZ_REP: u64 = 192
+const LZ_G0: u64 = 204
+const LZ_G1: u64 = 216
+const LZ_G2: u64 = 228
+const LZ_LONG: u64 = 240
+const LZ_SLOT: u64 = 432
+const LZ_SPEC: u64 = 688
+const LZ_ALIGN: u64 = 804
+const LZ_LEN: u64 = 820
+const LZ_REPLEN: u64 = 1334
+const LZ_LIT: u64 = 1848
+
+struct Lz {
+    prob: Vec<u16>
+    lc: u32
+    lp: u32
+    pb: u32
+    state: u32
+    rep0: u32
+    rep1: u32
+    rep2: u32
+    rep3: u32
+    range: u32
+    code: u32
+    at: u64
+}
+
+fn lz_new() -> Lz { Lz { prob: [], lc: 3, lp: 0, pb: 2, state: 0, rep0: 0, rep1: 0, rep2: 0, rep3: 0, range: 0, code: 0, at: 0 } }
+/// Sets the model parameters from LZMA's packed properties byte.
+fn lz_props(mut z: Lz, d: u32) fails { BadData } {
+    if d >= 225 { fail .Corrupt }
+    z.lc = d % 9
+    z.lp = d / 9 % 5
+    z.pb = d / 45
+}
+fn lz_reset(mut z: Lz) {
+    let n = LZ_LIT + (0x300u64 << (z.lc + z.lp).to_u64())
+    z.prob = Vec.filled(n, 1024u16)
+    z.state = 0
+    z.rep0 = 0
+    z.rep1 = 0
+    z.rep2 = 0
+    z.rep3 = 0
+}
+@overflow(wrap)
+fn lz_byte(mut z: Lz, src: [u8]) {
+    let b: u32 = if z.at < src.len() { src[z.at].to_u32() } else { 0 }
+    z.at += 1
+    z.code = z.code << 8 | b
+}
+fn lz_start(mut z: Lz, src: [u8]) {
+    z.range = 0xFFFF_FFFF
+    z.code = 0
+    for _ in 0..5u32 { lz_byte(mut z, src) }
+}
+@overflow(wrap)
+fn lz_bit(mut z: Lz, src: [u8], k: u64) -> u32 {
+    let p = z.prob[k].to_u32()
+    let bound = (z.range >> 11) * p
+    let bit: u32 = 0
+    if z.code < bound {
+        z.range = bound
+        z.prob[k] = (p + ((2048 - p) >> 5)).to_u16()
+    } else {
+        z.range -= bound
+        z.code -= bound
+        z.prob[k] = (p - (p >> 5)).to_u16()
+        bit = 1
+    }
+    if z.range < 0x100_0000 {
+        z.range = z.range << 8
+        lz_byte(mut z, src)
+    }
+    bit
+}
+@overflow(wrap)
+fn lz_tree(mut z: Lz, src: [u8], base: u64, bits: u32) -> u32 {
+    let m: u32 = 1
+    for _ in 0..bits { m = m << 1 | lz_bit(mut z, src, base + m.to_u64()) }
+    m - (1u32 << bits)
+}
+@overflow(wrap)
+fn lz_reverse(mut z: Lz, src: [u8], base: u64, bits: u32) -> u32 {
+    let m: u32 = 1
+    let v: u32 = 0
+    for k in 0..bits {
+        let b = lz_bit(mut z, src, base + m.to_u64())
+        m = m << 1 | b
+        v |= b << k
+    }
+    v
+}
+@overflow(wrap)
+fn lz_direct(mut z: Lz, src: [u8], bits: u32) -> u32 {
+    let v: u32 = 0
+    for _ in 0..bits {
+        z.range = z.range >> 1
+        let b: u32 = if z.code >= z.range { 1 } else { 0 }
+        if b != 0 { z.code -= z.range }
+        v = v << 1 | b
+        if z.range < 0x100_0000 {
+            z.range = z.range << 8
+            lz_byte(mut z, src)
+        }
+    }
+    v
+}
+@overflow(wrap)
+fn lz_len(mut z: Lz, src: [u8], base: u64, pos: u32) -> u32 {
+    if lz_bit(mut z, src, base) == 0 { return lz_tree(mut z, src, base + 2 + (pos * 8).to_u64(), 3) }
+    if lz_bit(mut z, src, base + 1) == 0 { return 8 + lz_tree(mut z, src, base + 130 + (pos * 8).to_u64(), 3) }
+    16 + lz_tree(mut z, src, base + 258, 8)
+}
+
+/// Decodes until `out` holds `end` bytes or the stream ends itself. `dict` is where matches may reach
+/// back to.
+@overflow(wrap)
+fn lz_run(mut z: Lz, src: [u8], mut out: Vec<u8>, dict: u64, end: u64) fails { BadData } {
+    while out.len() < end {
+        let done = out.len() - dict
+        let pos = done.to_u32() & ((1u32 << z.pb) - 1)
+        if lz_bit(mut z, src, (z.state * 16 + pos).to_u64()) == 0 {
+            let prev: u32 = if done == 0 { 0 } else { out[out.len() - 1].to_u32() }
+            let lit = ((done.to_u32() & ((1u32 << z.lp) - 1)) << z.lc) + (prev >> (8 - z.lc))
+            let base = LZ_LIT + lit.to_u64() * 0x300
+            let sym: u32 = 1
+            if z.state >= 7 {
+                if z.rep0.to_u64() >= done { fail .Corrupt }
+                let m = out[out.len() - 1 - z.rep0.to_u64()].to_u32()
+                while sym < 0x100 {
+                    let mb = m >> 7 & 1
+                    m = m << 1
+                    let b = lz_bit(mut z, src, base + (((1 + mb) << 8) + sym).to_u64())
+                    sym = sym << 1 | b
+                    if mb != b { break }
+                }
+            }
+            while sym < 0x100 { sym = sym << 1 | lz_bit(mut z, src, base + sym.to_u64()) }
+            out.push(sym.to_u8())
+            z.state = if z.state < 4 { 0 } else if z.state < 10 { z.state - 3 } else { z.state - 6 }
+            continue
+        }
+        let len: u32 = 0
+        let s = z.state.to_u64()
+        if lz_bit(mut z, src, LZ_REP + s) != 0 {
+            if done == 0 { fail .Corrupt }
+            if lz_bit(mut z, src, LZ_G0 + s) == 0 {
+                if lz_bit(mut z, src, LZ_LONG + s * 16 + pos.to_u64()) == 0 {
+                    if z.rep0.to_u64() >= done { fail .Corrupt }
+                    z.state = if z.state < 7 { 9 } else { 11 }
+                    let b = out[out.len() - 1 - z.rep0.to_u64()]
+                    out.push(b)
+                    continue
+                }
+            } else {
+                let d = z.rep1
+                if lz_bit(mut z, src, LZ_G1 + s) != 0 {
+                    d = z.rep2
+                    if lz_bit(mut z, src, LZ_G2 + s) != 0 {
+                        d = z.rep3
+                        z.rep3 = z.rep2
+                    }
+                    z.rep2 = z.rep1
+                }
+                z.rep1 = z.rep0
+                z.rep0 = d
+            }
+            len = lz_len(mut z, src, LZ_REPLEN, pos)
+            z.state = if z.state < 7 { 8 } else { 11 }
+        } else {
+            z.rep3 = z.rep2
+            z.rep2 = z.rep1
+            z.rep1 = z.rep0
+            len = lz_len(mut z, src, LZ_LEN, pos)
+            z.state = if z.state < 7 { 7 } else { 10 }
+            let slot = lz_tree(mut z, src, LZ_SLOT + (std.num.min(len, 3) * 64).to_u64(), 6)
+            let d = slot
+            if slot >= 4 {
+                let bits = (slot >> 1) - 1
+                d = (2 | slot & 1) << bits
+                if slot < 14 {
+                    d += lz_reverse(mut z, src, LZ_SPEC + (d - slot).to_u64(), bits)
+                } else {
+                    d += lz_direct(mut z, src, bits - 4) << 4
+                    d += lz_reverse(mut z, src, LZ_ALIGN, 4)
+                }
+            }
+            z.rep0 = d
+            if d == 0xFFFF_FFFF { return }
+        }
+        if z.rep0.to_u64() >= done { fail .Corrupt }
+        for _ in 0..len + 2 {
+            if out.len() >= end { break }
+            let b = out[out.len() - 1 - z.rep0.to_u64()]
+            out.push(b)
+        }
+    }
+}
+
+/// A raw LZMA stream with `size` bytes of output.
+fn unpack_lzma(src: [u8], props: u32, size: u64) -> Vec<u8> fails { BadData } {
+    let out: Vec<u8> = []
+    let z = lz_new()
+    lz_props(mut z, props)?
+    lz_reset(mut z)
+    lz_start(mut z, src)
+    lz_run(mut z, src, mut out, 0, size)?
+    out
+}
+
+/// A raw LZMA2 stream.
+@overflow(wrap)
+fn unpack_lzma2(src: [u8], size: u64) -> Vec<u8> fails { BadData } {
+    let out: Vec<u8> = []
+    let z = lz_new()
+    let dict: u64 = 0
+    let at: u64 = 0
+    while at < src.len() && out.len() < size {
+        let ctl = src[at].to_u32()
+        if ctl == 0 { break }
+        if at + 6 > src.len() { fail .Corrupt }
+        if ctl < 0x80 {
+            if ctl > 2 { fail .Corrupt }
+            if ctl == 1 { dict = out.len() }
+            let n = (src[at + 1].to_u64() << 8 | src[at + 2].to_u64()) + 1
+            at += 3
+            if at + n > src.len() { fail .Corrupt }
+            for k in 0..n { out.push(src[at + k]) }
+            at += n
+            continue
+        }
+        let full = ((ctl & 0x1F).to_u64() << 16 | src[at + 1].to_u64() << 8 | src[at + 2].to_u64()) + 1
+        let part = (src[at + 3].to_u64() << 8 | src[at + 4].to_u64()) + 1
+        at += 5
+        if ctl >= 0xE0 { dict = out.len() }
+        if ctl >= 0xC0 {
+            lz_props(mut z, src[at].to_u32())?
+            at += 1
+        }
+        if ctl >= 0xA0 { lz_reset(mut z) }
+        if z.prob.len() == 0 { fail .Corrupt }
+        z.at = at
+        lz_start(mut z, src)
+        let end = out.len() + full
+        lz_run(mut z, src, mut out, dict, end)?
+        at += part
+    }
+    out
+}
+
+// ---- bzip2 ---------------------------------------------------------------------------------------
+
+struct Bz { at: u64, hold: u64, have: u64 }
+
+@overflow(wrap)
+fn bz_bits(mut z: Bz, src: [u8], n: u64) -> u32 fails { BadData } {
+    while z.have < n {
+        if z.at >= src.len() { fail .Corrupt }
+        z.hold = z.hold << 8 | src[z.at].to_u64()
+        z.at += 1
+        z.have += 8
+    }
+    z.have -= n
+    (z.hold >> z.have & ((1u64 << n) - 1)).to_u32()
+}
+
+/// A bzip2 file.
+@overflow(wrap)
+fn unpack_bzip2(src: [u8]) -> Vec<u8> fails { BadData } {
+    let out: Vec<u8> = []
+    let z = Bz { at: 0, hold: 0, have: 0 }
+    if bz_bits(mut z, src, 24)? != 0x42_5A68 { fail .Corrupt }
+    let cap = (bz_bits(mut z, src, 8)? & 15).to_u64() * 100_000
+    while true {
+        let hi = bz_bits(mut z, src, 24)?
+        let lo = bz_bits(mut z, src, 24)?
+        let _ = bz_bits(mut z, src, 32)?
+        if hi == 0x17_7245 && lo == 0x38_5090 { return out }
+        if hi != 0x31_4159 || lo != 0x26_5359 { fail .Corrupt }
+        if bz_bits(mut z, src, 1)? != 0 { fail .Corrupt }
+        bz_block(mut z, src, cap, mut out)?
+    }
+    out
+}
+
+@overflow(wrap)
+fn bz_block(mut z: Bz, src: [u8], cap: u64, mut out: Vec<u8>) fails { BadData } {
+    let first = bz_bits(mut z, src, 24)?.to_u64()
+    let used = bz_bits(mut z, src, 16)?
+    let order: Vec<u8> = []
+    for k in 0..16u32 {
+        if (used >> (15 - k) & 1) == 0 { continue }
+        let row = bz_bits(mut z, src, 16)?
+        for j in 0..16u32 { if (row >> (15 - j) & 1) != 0 { order.push((k * 16 + j).to_u8()) } }
+    }
+    let syms = order.len() + 2
+    let tables = bz_bits(mut z, src, 3)?.to_u64()
+    let picks = bz_bits(mut z, src, 15)?.to_u64()
+    if tables < 2 || tables > 6 || picks == 0 || order.len() == 0 { fail .Corrupt }
+    let front: [u64; 6] = [0, 1, 2, 3, 4, 5]
+    let pick: Vec<u64> = []
+    for _ in 0..picks {
+        let j: u64 = 0
+        while bz_bits(mut z, src, 1)? != 0 {
+            j += 1
+            if j >= tables { fail .Corrupt }
+        }
+        let t = front[j]
+        while j > 0 {
+            front[j] = front[j - 1]
+            j -= 1
+        }
+        front[0] = t
+        pick.push(t)
+    }
+    // Canonical codes: per table and length, the first code, how many, and where their symbols start.
+    let start: Vec<u32> = Vec.filled(6 * 24, 0u32)
+    let count: Vec<u32> = Vec.filled(6 * 24, 0u32)
+    let index: Vec<u32> = Vec.filled(6 * 24, 0u32)
+    let perm: Vec<u32> = Vec.filled(6 * 258, 0u32)
+    for t in 0..tables {
+        let len = bz_bits(mut z, src, 5)?
+        let lens: Vec<u32> = []
+        for _ in 0..syms {
+            while bz_bits(mut z, src, 1)? != 0 { if bz_bits(mut z, src, 1)? == 0 { len += 1 } else { len -= 1 } }
+            if len < 1 || len > 20 { fail .Corrupt }
+            lens.push(len)
+        }
+        let code: u32 = 0
+        let n: u32 = 0
+        for l in 1..21u32 {
+            let k = t * 24 + l.to_u64()
+            start[k] = code
+            index[k] = n
+            for s in 0..syms {
+                if lens[s] == l {
+                    perm[t * 258 + n.to_u64()] = s.to_u32()
+                    n += 1
+                    code += 1
+                    count[k] += 1
+                }
+            }
+            code = code << 1
+        }
+    }
+    // Symbols: run lengths of the front byte, then move-to-front positions.
+    let text: Vec<u32> = []
+    let freq: Vec<u32> = Vec.filled(257, 0u32)
+    let run: u64 = 0
+    let bit: u64 = 1
+    let group: u64 = 0
+    let left: u64 = 0
+    let t: u64 = 0
+    while true {
+        if left == 0 {
+            if group >= picks { fail .Corrupt }
+            t = pick[group]
+            group += 1
+            left = 50
+        }
+        left -= 1
+        let code: u32 = 0
+        let sym: u32 = 0
+        let l: u64 = 1
+        while true {
+            if l > 20 { fail .Corrupt }
+            code = code << 1 | bz_bits(mut z, src, 1)?
+            let k = t * 24 + l
+            if code - start[k] < count[k] {
+                sym = perm[t * 258 + (index[k] + code - start[k]).to_u64()]
+                break
+            }
+            l += 1
+        }
+        if sym < 2 {
+            run += bit << sym.to_u64()
+            bit = bit << 1
+            if run > cap { fail .Corrupt }
+            continue
+        }
+        if run != 0 {
+            let b = order[0].to_u32()
+            if text.len() + run > cap { fail .Corrupt }
+            for _ in 0..run { text.push(b) }
+            freq[b.to_u64() + 1] += run.to_u32()
+            run = 0
+            bit = 1
+        }
+        if sym.to_u64() == syms - 1 { break }
+        let j = sym.to_u64() - 1
+        let b = order[j]
+        while j > 0 {
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[0] = b
+        if text.len() >= cap { fail .Corrupt }
+        text.push(b.to_u32())
+        freq[b.to_u64() + 1] += 1
+    }
+    let n = text.len()
+    if n == 0 || first >= n { fail .Corrupt }
+    for k in 1..257u64 { freq[k] += freq[k - 1] }
+    for k in 0..n {
+        let b = (text[k] & 0xFF).to_u64()
+        text[freq[b].to_u64()] |= k.to_u32() << 8
+        freq[b] += 1
+    }
+    let at = (text[first] >> 8).to_u64()
+    let same: u32 = 0
+    let prev: u32 = 256
+    for _ in 0..n {
+        let w = text[at]
+        let b = w & 0xFF
+        at = (w >> 8).to_u64()
+        if same == 4 {
+            for _ in 0..b { out.push(prev.to_u8()) }
+            same = 0
+            prev = 256
+            continue
+        }
+        same = if b == prev { same + 1 } else { 1 }
+        prev = b
+        out.push(b.to_u8())
+    }
+}
+
+// ---- WIA "purge" and RVZ padding -------------------------------------------------------------------
+
+/// Segments of data between runs of zeros, then a hash of them.
+fn unpack_purge(src: [u8], size: u64) -> Vec<u8> fails { BadData } {
+    let out: Vec<u8> = Vec.filled(size, 0u8)
+    let at: u64 = 0
+    while at + 8 + 20 <= src.len() {
+        let off = be32(src, at).to_u64()
+        let n = be32(src, at + 4).to_u64()
+        at += 8
+        if at + n > src.len() || off + n > size { fail .Corrupt }
+        for k in 0..n { out[off + k] = src[at + k] }
+        at += n
+    }
+    out
+}
+
+/// The lagged Fibonacci generator that GameCube mastering tools filled unused space with.
+struct Junk { w: Vec<u32>, at: u64 }
+
+fn junk_forward(mut j: Junk) {
+    for k in 0..32u64 { j.w[k] = j.w[k] ^ j.w[k + 489] }
+    for k in 32..521u64 { j.w[k] = j.w[k] ^ j.w[k - 32] }
+}
+@overflow(wrap)
+fn junk_new(src: [u8], at: u64, skip: u64) -> Junk {
+    let j = Junk { w: Vec.filled(521, 0u32), at: 0 }
+    for k in 0..17u64 { j.w[k] = be32(src, at + k * 4) }
+    for k in 17..521u64 { j.w[k] = (j.w[k - 17] << 23) ^ (j.w[k - 16] >> 9) ^ j.w[k - 1] }
+    // Kept in file byte order: byte n of the output is the top byte of word n/4 onwards.
+    for k in 0..521u64 { j.w[k] = (j.w[k] & 0xFF00_FFFF) | ((j.w[k] >> 2) & 0x00FF_0000) }
+    for _ in 0..4u32 { junk_forward(mut j) }
+    let left = skip
+    while left >= 2084 {
+        junk_forward(mut j)
+        left -= 2084
+    }
+    j.at = left
+    j
+}
+@overflow(wrap)
+fn junk_byte(mut j: Junk) -> u8 {
+    let b = (j.w[j.at / 4] >> (24 - (j.at % 4) * 8).to_u32()).to_u8()
+    j.at += 1
+    if j.at == 2084 {
+        junk_forward(mut j)
+        j.at = 0
+    }
+    b
+}
+
+/// Expands RVZ packing: literal runs mixed with generated padding. `at` is the data's disc offset.
+fn unpack_rvz(src: [u8], at: u64, size: u64) -> Vec<u8> fails { BadData } {
+    let out: Vec<u8> = []
+    let p: u64 = 0
+    while out.len() < size && p + 4 <= src.len() {
+        let head = be32(src, p)
+        let n = (head & 0x7FFF_FFFF).to_u64()
+        p += 4
+        if out.len() + n > size { fail .Corrupt }
+        if (head >> 31) != 0 {
+            if p + 68 > src.len() { fail .Corrupt }
+            let j = junk_new(src, p, (at + out.len()) % 0x8000)
+            for _ in 0..n { out.push(junk_byte(mut j)) }
+            p += 68
+        } else {
+            if p + n > src.len() { fail .Corrupt }
+            for k in 0..n { out.push(src[p + k]) }
+            p += n
+        }
+    }
+    out
+}

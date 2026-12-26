@@ -1,0 +1,163 @@
+/// Video interface: beam position, display interrupts and controller polling, in half lines.
+/// Every timing register counts, so NTSC, PAL and progressive modes all come from what is written.
+namespace gekko
+
+// Private state, clear of the register file and log buffer.
+const V: u64 = O_HW + 0x1_2000
+const V_HALF: u64 = V // half lines since the start of the odd field
+const V_SIPOLL: u64 = V + 4 // half line of the next controller poll
+const V_NEXT: u64 = V + 8 // u64 cycle of the next half line
+const V_LINEAT: u64 = V + 16 // u64 cycle at which the current line began
+pub const V_PAL: u64 = V + 24 // nonzero for a PAL console
+pub const V_EVEN: u64 = V + 28 // nonzero while the even field is the latest shown
+
+/// Half lines a controller poll takes, and so how far into a field the first one completes.
+const SI_POLL_LINES: u32 = 15
+
+/// Registers as the boot ROM leaves them.
+@overflow(wrap)
+fn vi_reset(c: Cpu, pal: bool) needs { std.Unsafe } {
+    for o in 0..0x40u32 { w32(c, 0x2000 + o * 4, 0) }
+    w16(c, 0x2000, 6)
+    w16(c, 0x2002, if pal { 0x101 } else { 1 })
+    w32(c, 0x2004, 71 << 24 | 105 << 16 | 429)
+    w32(c, 0x2008, 373 << 17 | 162 << 7 | 64)
+    w32(c, 0x200C, 5 << 16 | 502)
+    w32(c, 0x2010, 4 << 16 | 503)
+    w32(c, 0x2014, 520 << 21 | 12 << 16 | 520 << 5 | 12)
+    w32(c, 0x2018, 519 << 21 | 13 << 16 | 519 << 5 | 13)
+    w32(c, 0x2030, 0x1000_0000 | 263 << 16 | 430)
+    w32(c, 0x2034, 0x1001_0001)
+    w16(c, 0x2048, 40 << 8 | 40)
+    w16(c, 0x206C, if pal { 0 } else { 1 })
+    put(c, V_PAL, if pal { 1 } else { 0 })
+    put(c, V_HALF, 0)
+    put(c, V_SIPOLL, SI_POLL_LINES)
+    put64(c, V_LINEAT, 0)
+    put64(c, V_NEXT, cycles(c) + half_line(c))
+}
+
+/// Cycles per half line. The width is in samples of a 27 or 54 MHz clock.
+@overflow(wrap)
+fn half_line(c: Cpu) -> u64 needs { std.Unsafe } {
+    let sample: u32 = if (r16(c, 0x206C) & 1) != 0 { 18 } else { 36 }
+    // A zero width would stop time.
+    std.num.max(sample * (r32(c, 0x2004) & 0x3FF), 36).to_u64()
+}
+@overflow(wrap)
+fn field_lines(c: Cpu, blank: u32) -> u32 needs { std.Unsafe } {
+    let v = r16(c, 0x2000)
+    let b = r32(c, blank)
+    3 * (v & 15) + (b & 0x3FF) + 2 * (v >> 4 & 0x3FF) + (b >> 16 & 0x3FF)
+}
+fn odd_lines(c: Cpu) -> u32 needs { std.Unsafe } { field_lines(c, 0x200C) }
+fn even_lines(c: Cpu) -> u32 needs { std.Unsafe } { field_lines(c, 0x2010) }
+
+/// Cycles in one field, for pacing.
+@overflow(wrap) pub fn field_cycles(c: Cpu) -> u64 needs { std.Unsafe } { even_lines(c).to_u64() * half_line(c) }
+
+fn vi_interrupts(c: Cpu) needs { std.Unsafe } {
+    let on = false
+    for k in 0..4u32 { if (r32(c, 0x2030 + k * 4) & 0x9000_0000) == 0x9000_0000 { on = true } }
+    set_cause(c, INT_VI, on)
+}
+
+/// The beam position registers; the rest read back what was written.
+@overflow(wrap)
+fn vi_beam(c: Cpu, o: u32) -> u32 needs { std.Unsafe } {
+    if o == 0x202C { return get(c, V_HALF) / 2 + 1 }
+    let wide = r32(c, 0x2004) & 0x3FF
+    let x = (1 + wide.to_u64() * (cycles(c) - get64(c, V_LINEAT)) / half_line(c)).to_u32() & 0xFFFF
+    std.num.max(std.num.min(x, wide * 2), 1)
+}
+
+@overflow(wrap)
+fn vi_write16(c: Cpu, o: u32, v: u32) needs { std.Unsafe } {
+    match o {
+        0x202C | 0x202E => (),
+        0x2002 => {
+            w16(c, o, v & 0x3FD)
+            if (v & 2) != 0 {
+                for k in 0..4u32 { w32(c, 0x2030 + k * 4, 0) }
+                vi_interrupts(c)
+            }
+        }
+        // The top bits of a framebuffer address clear its page-offset flag.
+        0x201C | 0x2020 | 0x2024 | 0x2028 => w16(c, o, if (v & 0xE000) != 0 { v & ~0x1000u32 } else { v }),
+        0x2030 | 0x2034 | 0x2038 | 0x203C => {
+            w16(c, o, v)
+            vi_interrupts(c)
+        }
+        _ => w16(c, o, v),
+    }
+}
+@overflow(wrap)
+fn vi_write(c: Cpu, o: u32, v: u32, n: u32) needs { std.Unsafe } {
+    if n == 1 { return }
+    if n == 4 {
+        vi_write16(c, o, v >> 16)
+        vi_write16(c, o + 2, v & 0xFFFF)
+        return
+    }
+    vi_write16(c, o, v & 0xFFFF)
+}
+
+/// Finishes one half line at cycle `at`.
+@overflow(wrap)
+fn vi_step(c: Cpu, at: u64) needs { std.Unsafe } {
+    let k = get(c, V_HALF)
+    let odd = odd_lines(c)
+    let boundary = k == 0 || k == odd
+    let v = r16(c, 0x2000)
+    let equ = 3 * (v & 15)
+    let acv = 2 * (v >> 4 & 0x3FF)
+    let first_odd = equ + (r32(c, 0x200C) & 0x3FF)
+    let first_even = first_odd + acv + (r32(c, 0x2010) >> 16 & 0x3FF) + equ + (r32(c, 0x2010) & 0x3FF)
+    if k == first_odd { put(c, V_EVEN, 0) } else if k == first_even { put(c, V_EVEN, 1) }
+    if boundary { put(c, H_FRAMES, get(c, H_FRAMES) + 1) }
+    if k == get(c, V_SIPOLL) {
+        si_poll(c)
+        put(c, V_SIPOLL, k + 2 * (r32(c, 0x6430) >> 16 & 0x3FF))
+    }
+    if boundary { put(c, V_SIPOLL, k + SI_POLL_LINES) }
+    k += 1
+    if k == odd + even_lines(c) { k = 0 }
+    put(c, V_HALF, k)
+    if (k & 1) == 0 { put64(c, V_LINEAT, at) }
+    let wide = r32(c, 0x2004) & 0x3FF
+    for n in 0..4u32 {
+        let r = r32(c, 0x2030 + n * 4)
+        let side: u32 = if (r & 0x7FF) > wide { 1 } else { 0 }
+        if k / 2 + 1 == (r >> 16 & 0x7FF) && (k & 1) == side { w32(c, 0x2030 + n * 4, r | 0x8000_0000) }
+    }
+    vi_interrupts(c)
+}
+
+/// Runs the beam up to `now`; returns the cycles until the next half line ends.
+@overflow(wrap)
+fn vi_poll(c: Cpu, now: u64) -> u64 needs { std.Unsafe } {
+    let next = get64(c, V_NEXT)
+    while next <= now {
+        vi_step(c, next)
+        next += half_line(c)
+    }
+    put64(c, V_NEXT, next)
+    next - now
+}
+
+/// Physical address, width, height and byte stride of the image being scanned out.
+@overflow(wrap)
+pub fn display(c: Cpu) -> (u32, u32, u32, u32) needs { std.Unsafe } {
+    let top = r32(c, 0x201C)
+    let bot = r32(c, 0x2024)
+    let shift: u32 = if (top & 0x1000_0000) != 0 { 5 } else { 0 }
+    let a = (top & 0x00FF_FFFF) << shift & 0x01FF_FFFF
+    let b = (bot & 0x00FF_FFFF) << shift & 0x01FF_FFFF
+    let pic = r16(c, 0x2048)
+    let stride = (pic & 0xFF) * 32
+    let width = (pic >> 8 & 0x7F) * 16
+    let lines = r16(c, 0x2000) >> 4 & 0x3FF
+    let base = if b < a { b } else { a }
+    // Interlaced output reads alternate lines for each field.
+    if a != b && stride >= width * 4 { (base, width, lines * 2, stride / 2) } else { (base, width, lines, stride) }
+}

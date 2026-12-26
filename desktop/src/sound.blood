@@ -1,0 +1,62 @@
+/// Plays the machine's two sound sources: the speaker DMA and audio streamed from the disc.
+namespace desktop
+
+priv extern service Audio {
+    fn SDL_InitSubSystem(flags: u32) -> bool = "SDL_InitSubSystem";
+    fn SDL_OpenAudioDeviceStream(device: u32, spec: u64, callback: u64, data: u64) -> u64 = "SDL_OpenAudioDeviceStream";
+    fn SDL_SetAudioStreamFormat(stream: u64, src: u64, dst: u64) -> bool = "SDL_SetAudioStreamFormat";
+    fn SDL_PutAudioStreamData(stream: u64, data: u64, len: i32) -> bool = "SDL_PutAudioStreamData";
+    fn SDL_GetAudioStreamQueued(stream: u64) -> i32 = "SDL_GetAudioStreamQueued";
+    fn SDL_ResumeAudioStreamDevice(stream: u64) -> bool = "SDL_ResumeAudioStreamDevice";
+}
+
+/// Most sound to keep waiting, in frames. More would lag behind the picture.
+const LAG: u32 = 6000
+
+struct Source { stream: u64, heard: u32, rate: u32 }
+struct Sound { spec: u64, speaker: Source, disc: Source }
+
+@overflow(wrap)
+fn set_spec(p: u64, rate: u32) needs { std.Unsafe } {
+    gekko.st32(p, 0x8010) // signed 16-bit little-endian
+    gekko.st32(p + 4, 2)
+    gekko.st32(p + 8, rate)
+}
+
+fn open_source(spec: u64) -> Source needs { std.Unsafe, Audio } {
+    let stream = Audio.SDL_OpenAudioDeviceStream(0xFFFF_FFFF, spec, 0, 0)
+    if stream != 0 { let _ = Audio.SDL_ResumeAudioStreamDevice(stream) }
+    Source { stream, heard: 0, rate: 48000 }
+}
+
+/// Opens the default output. Without one, the machine just runs silently.
+fn open_sound() -> Sound needs { std.Unsafe, gekko.Host, Audio } {
+    let spec = gekko.Host.zeroed(4096)
+    set_spec(spec, 48000)
+    if !Audio.SDL_InitSubSystem(0x10) { return Sound { spec, speaker: silent(), disc: silent() } }
+    Sound { spec, speaker: open_source(spec), disc: open_source(spec) }
+}
+fn silent() -> Source { Source { stream: 0, heard: 0, rate: 48000 } }
+
+/// Queues the frames a ring gained since the last call.
+@overflow(wrap)
+fn feed(mut s: Source, spec: u64, ring: u64, total: u32, rate: u32) needs { std.Unsafe, Audio } {
+    let n = total - s.heard
+    let from = s.heard % gekko.A_CAP
+    s.heard = total
+    if s.stream == 0 || n == 0 || n > gekko.A_CAP { return }
+    if rate != s.rate {
+        s.rate = rate
+        set_spec(spec, rate)
+        let _ = Audio.SDL_SetAudioStreamFormat(s.stream, spec, 0)
+    }
+    if Audio.SDL_GetAudioStreamQueued(s.stream) > (LAG * 4).to_i32() { return }
+    let first = std.num.min(n, gekko.A_CAP - from)
+    let _ = Audio.SDL_PutAudioStreamData(s.stream, ring + from.to_u64() * 4, (first * 4).to_i32())
+    if n > first { let _ = Audio.SDL_PutAudioStreamData(s.stream, ring, ((n - first) * 4).to_i32()) }
+}
+
+fn play(mut s: Sound, c: gekko.Cpu) needs { std.Unsafe, Audio } {
+    feed(mut s.speaker, s.spec, c.st + gekko.A_RING, gekko.get(c, gekko.A_FRAMES), gekko.speaker_rate(c))
+    feed(mut s.disc, s.spec, c.st + gekko.D_RING, gekko.get(c, gekko.D_FRAMES), gekko.stream_rate(c))
+}

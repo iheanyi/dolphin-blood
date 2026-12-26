@@ -1,0 +1,98 @@
+/// Starting a disc the way Dolphin does without a boot ROM image: set up what the ROM would have,
+/// then run the disc's own apploader, which loads the game.
+namespace gekko
+
+/// Loads the program or disc image at `path` and points PC at its first instruction.
+pub fn load_file(c: Cpu, path: str) needs { std.Unsafe, Host, Pool } fails { BootError } {
+    let p = Host.file_map(std.bytes.of_str(path))
+    let n = Host.file_size()
+    if p == 0 { fail .NoFile }
+    if !is_disc(p, n) {
+        load_dol(c, bytes_at(p, n))?
+        return
+    }
+    if !blob_open(c, p, n) { fail .BadDisc }
+    boot_disc(c)?
+}
+
+/// Puts the memory card image at `path` in slot `k`, making a blank 2043-block card if it is missing.
+/// The file is the card: whatever a game writes is in it at once.
+pub fn use_card(c: Cpu, k: u32, path: str) -> bool needs { std.Unsafe, Host } {
+    let p = Host.card_map(std.bytes.of_str(path), 0x100_0000)
+    let n = Host.file_size()
+    // 4 to 128 megabits, in powers of two.
+    if p == 0 || n < 0x8_0000 || n > 0x100_0000 || (n & (n - 1)) != 0 { return false }
+    if Host.file_new() != 0 { format_card(c, p, n.to_u32(), get(c, X_CLOCK).to_u64()) }
+    insert_card(c, k, p, n.to_u32())
+    true
+}
+
+/// Calls guest code with r3-r5 set and returns its r3.
+@overflow(wrap)
+fn call_guest(c: Cpu, pc: u32, a: u32, b: u32, d: u32) -> u32 needs { std.Unsafe, Host, Pool } fails { BootError } {
+    set_gpr(c, 3, a)
+    set_gpr(c, 4, b)
+    set_gpr(c, 5, d)
+    put(c, O_LR, 0)
+    put(c, O_PC, pc)
+    let end = cycles(c) + 20 * CPU_HZ
+    while get(c, O_PC) != 0 {
+        if get(c, O_DOWN).to_i32() <= 0 {
+            next_slice(c)
+            drain_log(c)
+            if cycles(c) > end { fail .BadApploader }
+        }
+        step(c)
+    }
+    gpr(c, 3)
+}
+
+@overflow(wrap)
+fn boot_disc(c: Cpu) needs { std.Unsafe, Host, Pool } fails { BootError } {
+    di_reset(c)
+    // Discs that skip the post-transform matrices rely on the ROM's identity entry.
+    let one = 0x3F80_0000u32
+    put(c, G_XF + (0x500 + 0x3D * 4) * 4, one)
+    put(c, G_XF + (0x500 + 0x3E * 4 + 1) * 4, one)
+    put(c, G_XF + (0x500 + 0x3F * 4 + 2) * 4, one)
+    if !blob_read(c, 0, 0x20, c.mem) { fail .BadDisc }
+    di_booted(c, ld8(c.mem + 8) != 0)
+    if !blob_read(c, 0x458, 4, c.mem + 0x20) { fail .BadDisc }
+    let zone = rd32(c, 0x8000_0020)
+    wr32(c, 0x8000_0020, 0x0D15_EA5E)
+    let pal = zone == 2
+    hw_region(c, pal, zone == 0)
+    set_gpr(c, 1, if pal { 0x815E_DCA8 } else { 0x8156_6550 })
+    set_gpr(c, 2, if pal { 0x814B_5B20 } else { 0x8146_5CC0 })
+    set_gpr(c, 13, if pal { 0x814B_4FC0 } else { 0x8146_5320 })
+
+    let head = c.mem + 0x120_0000
+    if !blob_read(c, 0x2440, 0x20, head) { fail .BadDisc }
+    let entry = b32(head + 0x10)
+    let size = b32(head + 0x14).to_u64() + b32(head + 0x18).to_u64()
+    if size == 0 || size > 0x60_0000 || !blob_read(c, 0x2460, size, head) { fail .BadApploader }
+
+    let _ = call_guest(c, entry, 0x8000_3100, 0x8000_3104, 0x8000_3108)?
+    let init = rd32(c, 0x8000_3100)
+    let main = rd32(c, 0x8000_3104)
+    let close = rd32(c, 0x8000_3108)
+    // The apploader's report function just returns.
+    wr32(c, 0x8130_0000, 0x4E80_0020)
+    let _ = call_guest(c, init, 0x8130_0000, gpr(c, 4), gpr(c, 5))?
+    while call_guest(c, main, 0x8130_0004, 0x8130_0008, 0x8130_000C)? != 0 {
+        let to = rd32(c, 0x8130_0004) & 0x03FF_FFFF
+        let n = rd32(c, 0x8130_0008)
+        let from = rd32(c, 0x8130_000C)
+        if n > RAM_SIZE || to > RAM_SIZE - n { fail .BadApploader }
+        if !blob_read(c, from.to_u64(), n.to_u64(), c.mem + to.to_u64()) { fail .BadDisc }
+    }
+    let start = call_guest(c, close, gpr(c, 3), gpr(c, 4), gpr(c, 5))?
+    put(c, O_PC, start)
+}
+
+/// The bytes of a small file, or none if it can't be read.
+pub fn read_file(path: str) -> Vec<u8> needs { std.Unsafe, Host } {
+    let p = Host.file_map(std.bytes.of_str(path))
+    if p == 0 { return [] }
+    bytes_at(p, Host.file_size())
+}

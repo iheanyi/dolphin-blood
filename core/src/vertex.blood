@@ -1,0 +1,791 @@
+/// Vertex pipeline: attribute loading, transform and lighting, primitive assembly and clipping.
+/// Ported from Dolphin's VertexLoader and the software renderer's TransformUnit, SetupUnit and
+/// Clipper. Multiply-adds are fused exactly where Dolphin's arm64 build fuses them, so results match
+/// to the bit.
+namespace gekko
+
+// Input vertex, f32 unless noted.
+const I_POS: u64 = G_WORK
+const I_NRM: u64 = G_WORK + 12 // normal, tangent, binormal
+const I_COL: u64 = G_WORK + 48 // u32 RRGGBBAA x 2
+const I_TEX: u64 = G_WORK + 56 // s, t x 8
+const I_PMTX: u64 = G_WORK + 120
+const I_TMTX: u64 = G_WORK + 124 // u32 x 8
+// Transformed vertices, `VSZ` bytes each: 5 for assembly, then those made by clipping.
+const V_POOL: u64 = G_WORK + 0x100
+const VSZ: u64 = 192
+const V_CLIP: u32 = 8
+const V_QUAD: u32 = 48
+pub const V_MV: u64 = 0 // view position
+pub const V_PJ: u64 = 12 // clip-space x y z w
+pub const V_SC: u64 = 28 // screen x y z
+pub const V_N: u64 = 40 // normal, tangent, binormal
+pub const V_COL: u64 = 76 // u8 rgba x 2
+pub const V_TX: u64 = 84 // s t q x 8
+// Clipper index lists.
+const L_A: u64 = G_WORK + 0x3000
+const L_B: u64 = G_WORK + 0x3080
+
+@inline(always) pub fn ldf(a: u64) -> f32 needs { std.Unsafe } { std.f32.from_bits(ld32(a)) }
+@inline(always) pub fn stf(a: u64, v: f32) needs { std.Unsafe } { st32(a, v.to_bits()) }
+@inline(always) pub fn fma(a: f32, b: f32, d: f32) -> f32 { std.f32.fma(a, b, d) }
+@inline(always) @overflow(wrap) fn vtx(c: Cpu, n: u32) -> u64 { c.st + V_POOL + n.to_u64() * VSZ }
+
+// ---- Attribute formats ----------------------------------------------------------------------------
+
+/// Format field of texture coordinate `n`: elements in bit 0, format in bits 1-3, fraction in bits 4-8.
+@overflow(wrap)
+fn tex_fmt(c: Cpu, vat: u32, n: u32) -> u32 needs { std.Unsafe } {
+    let a = cp(c, 0x70 + vat)
+    let b = cp(c, 0x80 + vat)
+    let d = cp(c, 0x90 + vat)
+    match n {
+        0 => a >> 21 & 0x1FF,
+        1 => b & 0x1FF,
+        2 => b >> 9 & 0x1FF,
+        3 => b >> 18 & 0x1FF,
+        4 => (b >> 27 & 15) | (d & 31) << 4,
+        5 => d >> 5 & 0x1FF,
+        6 => d >> 14 & 0x1FF,
+        _ => d >> 23 & 0x1FF,
+    }
+}
+@inline(always) fn comp_size(f: u32) -> u32 { if f < 2 { 1 } else if f < 4 { 2 } else { 4 } }
+fn color_size(f: u32) -> u32 {
+    match f {
+        0 | 3 => 2,
+        1 | 4 => 3,
+        _ => 4,
+    }
+}
+
+/// Bytes one vertex takes in the command stream.
+@overflow(wrap)
+pub fn vertex_size(c: Cpu, vat: u32) -> u32 needs { std.Unsafe } {
+    let lo = cp(c, 0x50)
+    let hi = cp(c, 0x60)
+    let a = cp(c, 0x70 + vat)
+    let n = (lo & 0x1FF).popcount()
+    let pos = lo >> 9 & 3
+    n += if pos == 1 { ((a & 1) + 2) * comp_size(a >> 1 & 7) } else if pos != 0 { pos - 1 } else { 0 }
+    let nrm = lo >> 11 & 3
+    let ntb = (a >> 9 & 1) != 0
+    n += if nrm == 1 { (if ntb { 9 } else { 3 }) * comp_size(a >> 10 & 7) } else if nrm != 0 { (nrm - 1) * (if ntb && (a >> 31) != 0 { 3 } else { 1 }) } else { 0 }
+    for k in 0..2u32 {
+        let t = lo >> (13 + k * 2) & 3
+        n += if t == 1 { color_size(a >> (14 + k * 4) & 7) } else if t != 0 { t - 1 } else { 0 }
+    }
+    for k in 0..8u32 {
+        let t = hi >> (k * 2) & 3
+        let f = tex_fmt(c, vat, k)
+        n += if t == 1 { ((f & 1) + 1) * comp_size(f >> 1 & 7) } else if t != 0 { t - 1 } else { 0 }
+    }
+    n
+}
+
+@inline(always)
+fn comp(p: u64, f: u32) -> f32 needs { std.Unsafe } {
+    match f {
+        0 => ld8(p).to_f32(),
+        1 => ld8(p).to_i8().to_f32(),
+        2 => ld16(p).swap_bytes().to_f32(),
+        3 => ld16(p).swap_bytes().to_i16().to_f32(),
+        _ => std.f32.from_bits(ld32(p).swap_bytes()),
+    }
+}
+
+/// 1 / 2^n
+@inline(always) @overflow(wrap) fn inv_pow2(n: u32) -> f32 { std.f32.from_bits((127 - n) << 23) }
+
+/// Colour as RRGGBBAA.
+@overflow(wrap)
+fn color(p: u64, f: u32) -> u32 needs { std.Unsafe } {
+    match f {
+        0 => {
+            let v = be16(p)
+            let r = v >> 11 & 31
+            let g = v >> 5 & 63
+            let b = v & 31
+            (r << 3 | r >> 2) << 24 | (g << 2 | g >> 4) << 16 | (b << 3 | b >> 2) << 8 | 0xFF
+        }
+        1 | 2 => ld8(p).to_u32() << 24 | ld8(p + 1).to_u32() << 16 | ld8(p + 2).to_u32() << 8 | 0xFF,
+        3 => {
+            let v = be16(p)
+            (v >> 12 & 15) * 0x1100_0000 | (v >> 8 & 15) * 0x11_0000 | (v >> 4 & 15) * 0x1100 | (v & 15) * 0x11
+        }
+        4 => {
+            let v = ld8(p).to_u32() << 16 | ld8(p + 1).to_u32() << 8 | ld8(p + 2).to_u32()
+            six(v >> 18 & 63) << 24 | six(v >> 12 & 63) << 16 | six(v >> 6 & 63) << 8 | six(v & 63)
+        }
+        _ => be32p(p),
+    }
+}
+@inline(always) pub fn six(v: u32) -> u32 { v << 2 | v >> 4 }
+
+/// Address of an attribute: in the stream, or in the array its index selects. Advances `q`.
+@inline(always) @overflow(wrap)
+fn fetch(c: Cpu, mut q: u64, kind: u32, arr: u32, size: u32) -> u64 needs { std.Unsafe } {
+    if kind == 1 {
+        let p = q
+        q += size.to_u64()
+        return p
+    }
+    let ix = if kind == 2 { ld8(q).to_u32() } else { be16(q) }
+    q += (kind - 1).to_u64()
+    phys(c, cp(c, 0xA0 + arr) + ix * (cp(c, 0xB0 + arr) & 0xFF))
+}
+
+/// Reads one vertex at `p` into the input block. False when its position index marks it as skipped.
+@overflow(wrap)
+fn load_vertex(c: Cpu, p: u64, vat: u32) -> bool needs { std.Unsafe } {
+    let q = p
+    let lo = cp(c, 0x50)
+    let hi = cp(c, 0x60)
+    let a = cp(c, 0x70 + vat)
+    let ia = xf(c, 0x1018)
+    let ib = xf(c, 0x1019)
+    put(c, I_PMTX, ia & 63)
+    for k in 0..4u32 {
+        put(c, I_TMTX + k.to_u64() * 4, ia >> (6 + k * 6) & 63)
+        put(c, I_TMTX + 16 + k.to_u64() * 4, ib >> (k * 6) & 63)
+    }
+    if (lo & 1) != 0 {
+        put(c, I_PMTX, ld8(q).to_u32() & 63)
+        q += 1
+    }
+    if (lo & 0x1FE) != 0 {
+        for k in 0..8u32 {
+            if (lo >> (k + 1) & 1) != 0 {
+                put(c, I_TMTX + k.to_u64() * 4, ld8(q).to_u32() & 63)
+                q += 1
+            }
+        }
+    }
+    // Position.
+    let keep = true
+    let kind = lo >> 9 & 3
+    put(c, I_POS + 8, 0)
+    if kind != 0 {
+        let f = a >> 1 & 7
+        let n = (a & 1) + 2
+        let sz = comp_size(f)
+        if kind == 2 { keep = ld8(q) != 0xFF }
+        if kind == 3 { keep = ld16(q) != 0xFFFF }
+        let s = fetch(c, mut q, kind, 0, n * sz)
+        let scale = if f < 4 { inv_pow2(a >> 4 & 31) } else { 1.0f32 }
+        for k in 0..n { stf(c.st + I_POS + k.to_u64() * 4, comp(s + (k * sz).to_u64(), f) * scale) }
+    }
+    // Normal, tangent and binormal. Missing ones repeat the last vertex that had them.
+    let nk = lo >> 11 & 3
+    for k in 0..9u64 { put(c, I_NRM + k * 4, get(c, G_NCACHE + k * 4)) }
+    if nk != 0 {
+        let f = a >> 10 & 7
+        let sz = comp_size(f)
+        let ntb = (a >> 9 & 1) != 0
+        let scale = match f {
+            0 => 0.0078125f32,
+            1 => 0.015625f32,
+            2 => 0.000030517578125f32,
+            3 => 0.00006103515625f32,
+            _ => 1.0f32,
+        }
+        let n: u32 = if ntb { 9 } else { 3 }
+        if ntb && nk != 1 && (a >> 31) != 0 {
+            for v in 0..3u32 {
+                let s = fetch(c, mut q, nk, 1, 0)
+                for k in v * 3..v * 3 + 3 { stf(c.st + I_NRM + k.to_u64() * 4, comp(s + (k * sz).to_u64(), f) * scale) }
+            }
+        } else {
+            let s = fetch(c, mut q, nk, 1, n * sz)
+            for k in 0..n { stf(c.st + I_NRM + k.to_u64() * 4, comp(s + (k * sz).to_u64(), f) * scale) }
+        }
+    }
+    // Colours. A lone second colour takes the first one's place.
+    put(c, I_COL, 0xFFFF_FFFF)
+    put(c, I_COL + 4, 0xFFFF_FFFF)
+    for k in 0..2u32 {
+        let t = lo >> (13 + k * 2) & 3
+        if t != 0 {
+            let f = a >> (14 + k * 4) & 7
+            let v = color(fetch(c, mut q, t, 2 + k, color_size(f)), f)
+            put(c, I_COL + (if k == 1 && (lo >> 13 & 3) != 0 { 4 } else { 0 }), v)
+        }
+    }
+    // Texture coordinates.
+    for k in 0..8u32 {
+        let o = c.st + I_TEX + k.to_u64() * 8
+        st64(o, 0)
+        let t = hi >> (k * 2) & 3
+        if t != 0 {
+            let tf = tex_fmt(c, vat, k)
+            let f = tf >> 1 & 7
+            let sz = comp_size(f)
+            let n = (tf & 1) + 1
+            let s = fetch(c, mut q, t, 4 + k, n * sz)
+            let scale = if f < 4 { inv_pow2(tf >> 4) } else { 1.0f32 }
+            stf(o, comp(s, f) * scale)
+            if n == 2 { stf(o + 4, comp(s + sz.to_u64(), f) * scale) }
+        }
+    }
+    keep
+}
+
+// ---- Transform and lighting -----------------------------------------------------------------------
+
+@derive(Copy) struct V3 { x: f32, y: f32, z: f32 }
+
+@inline(always) fn ld3(a: u64) -> V3 needs { std.Unsafe } { V3 { x: ldf(a), y: ldf(a + 4), z: ldf(a + 8) } }
+@inline(always) fn st3(a: u64, v: V3) needs { std.Unsafe } {
+    stf(a, v.x)
+    stf(a + 4, v.y)
+    stf(a + 8, v.z)
+}
+@inline(always) fn dot(a: V3, b: V3) -> f32 { fma(a.z, b.z, fma(a.x, b.x, a.y * b.y)) }
+@inline(always) fn unit(a: V3) -> V3 {
+    let l = std.f32.sqrt(dot(a, a))
+    V3 { x: a.x / l, y: a.y / l, z: a.z / l }
+}
+@inline(always) fn max0(v: f32) -> f32 { if v > 0.0 { v } else { 0.0 } }
+/// Row `m` of a 3x4 matrix times (v, 1).
+@inline(always) fn row(m: u64, v: V3) -> f32 needs { std.Unsafe } { fma(ldf(m + 8), v.z, fma(ldf(m), v.x, ldf(m + 4) * v.y)) + ldf(m + 12) }
+/// Row `m` times (x, y, 1, 1).
+@inline(always) fn row2(m: u64, v: V3) -> f32 needs { std.Unsafe } { fma(ldf(m), v.x, ldf(m + 4) * v.y) + ldf(m + 8) + ldf(m + 12) }
+@inline(always) fn row3(m: u64, v: V3) -> f32 needs { std.Unsafe } { fma(ldf(m + 8), v.z, fma(ldf(m), v.x, ldf(m + 4) * v.y)) }
+@inline(always) fn nan1(v: f32) -> f32 { if v == v { v } else { 1.0 } }
+
+@overflow(wrap)
+fn transform(c: Cpu, o: u64) needs { std.Unsafe } {
+    let xfm = c.st + G_XF
+    let pos = ld3(c.st + I_POS)
+    let pm = get(c, I_PMTX)
+    let m = xfm + (pm * 16).to_u64()
+    let mv = V3 { x: row(m, pos), y: row(m + 16, pos), z: row(m + 32, pos) }
+    st3(o + V_MV, mv)
+    let p0 = xff(c, 0x1020)
+    let p1 = xff(c, 0x1021)
+    let p2 = xff(c, 0x1022)
+    let p3 = xff(c, 0x1023)
+    let p4 = xff(c, 0x1024)
+    let p5 = xff(c, 0x1025)
+    if xf(c, 0x1026) == 0 {
+        stf(o + V_PJ, fma(p0, mv.x, p1 * mv.z))
+        stf(o + V_PJ + 4, fma(p2, mv.y, p3 * mv.z))
+        stf(o + V_PJ + 8, fma(p4, mv.z, p5) * (1.0f32 - 0.0000001f32))
+        stf(o + V_PJ + 12, 0.0f32 - mv.z)
+    } else {
+        stf(o + V_PJ, fma(p0, mv.x, p1))
+        stf(o + V_PJ + 4, fma(p2, mv.y, p3))
+        stf(o + V_PJ + 8, fma(p4, mv.z, p5))
+        stf(o + V_PJ + 12, 1.0)
+    }
+    let nm = xfm + (0x400 + (pm & 31) * 3).to_u64() * 4
+    for k in 0..3u64 {
+        let n = ld3(c.st + I_NRM + k * 12)
+        let t = V3 { x: row3(nm, n), y: row3(nm + 12, n), z: row3(nm + 24, n) }
+        st3(o + V_N + k * 12, if k == 0 { unit(t) } else { t })
+    }
+    for ch in 0..2u32 { light_channel(c, o, ch) }
+    texgen(c, o)
+}
+
+/// Attenuation of light `l`; `d` is the vector to the light on entry and the direction on return.
+fn attenuation(l: u64, mut d: V3, n: V3, chan: u32) -> f32 needs { std.Unsafe } {
+    match chan >> 9 & 3 {
+        1 => {
+            d = unit(d)
+            let a = if dot(d, n) >= 0.0 { max0(dot(ld3(l + 52), n)) } else { 0.0 }
+            let len = V3 { x: 1.0, y: a, z: a * a }
+            let dist = ld3(l + 28)
+            if (chan >> 7 & 3) != 0 { dist = unit(dist) }
+            ratio(max0(dot(len, ld3(l + 16))), dot(len, dist))
+        }
+        3 => {
+            let d2 = dot(d, d)
+            let r = std.f32.sqrt(d2)
+            d = V3 { x: d.x / r, y: d.y / r, z: d.z / r }
+            let a = max0(dot(d, ld3(l + 52)))
+            let ca = ld3(l + 16)
+            let da = ld3(l + 28)
+            let cosine = fma(ca.z * a, a, fma(ca.y, a, ca.x))
+            let dist = fma(da.z, d2, fma(da.y, r, da.x))
+            ratio(max0(cosine), dist)
+        }
+        _ => {
+            d = unit(d)
+            if d.x == 0.0 && d.y == 0.0 && d.z == 0.0 { d = n }
+            1.0
+        }
+    }
+}
+@inline(always) fn ratio(n: f32, d: f32) -> f32 { if d == 0.0 { if n > 0.0 { 1.0 } else { 0.0 } } else { n / d } }
+
+@inline(always) @overflow(wrap)
+fn lit(m: u32, l: f32) -> u32 {
+    let v = l.to_i32()
+    let k = (if v < 0 { 0 } else if v > 255 { 255 } else { v }).to_u32()
+    m * (k + (k >> 7)) >> 8
+}
+
+@overflow(wrap)
+fn light_channel(c: Cpu, o: u64, ch: u32) needs { std.Unsafe } {
+    let src = get(c, I_COL + ch.to_u64() * 4)
+    let mat_reg = xf(c, 0x100C + ch)
+    let amb_reg = xf(c, 0x100A + ch)
+    let cc = xf(c, 0x100E + ch)
+    let ac = xf(c, 0x1010 + ch)
+    let mv = ld3(o + V_MV)
+    let n = ld3(o + V_N)
+    let mat = if (cc & 1) != 0 { src } else { mat_reg }
+    let r = mat >> 24
+    let g = mat >> 16 & 255
+    let b = mat >> 8 & 255
+    if (cc & 2) != 0 {
+        let amb = if (cc >> 6 & 1) != 0 { src } else { amb_reg }
+        let s = V3 { x: (amb >> 24).to_f32(), y: (amb >> 16 & 255).to_f32(), z: (amb >> 8 & 255).to_f32() }
+        let mask = (cc >> 2 & 15) | (cc >> 11 & 15) << 4
+        for i in 0..8u32 {
+            if (mask >> i & 1) != 0 {
+                let l = c.st + G_XF + (0x600 + i * 16).to_u64() * 4
+                let p = ld3(l + 40)
+                let d = V3 { x: p.x - mv.x, y: p.y - mv.y, z: p.z - mv.z }
+                let k = attenuation(l, mut d, n, cc)
+                let diff = dot(d, n)
+                match cc >> 7 & 3 {
+                    1 => { k = k * diff }
+                    2 => { k = k * max0(diff) }
+                    _ => (),
+                }
+                let col = ld32(l + 12)
+                s = V3 { x: fma((col >> 24).to_f32(), k, s.x), y: fma((col >> 16 & 255).to_f32(), k, s.y), z: fma((col >> 8 & 255).to_f32(), k, s.z) }
+            }
+        }
+        r = lit(r, s.x)
+        g = lit(g, s.y)
+        b = lit(b, s.z)
+    }
+    let a = (if (ac & 1) != 0 { src } else { mat_reg }) & 255
+    if (ac & 2) != 0 {
+        let s = ((if (ac >> 6 & 1) != 0 { src } else { amb_reg }) & 255).to_f32()
+        let mask = (ac >> 2 & 15) | (ac >> 11 & 15) << 4
+        for i in 0..8u32 {
+            if (mask >> i & 1) != 0 {
+                let l = c.st + G_XF + (0x600 + i * 16).to_u64() * 4
+                let p = ld3(l + 40)
+                let d = V3 { x: p.x - mv.x, y: p.y - mv.y, z: p.z - mv.z }
+                let k = attenuation(l, mut d, n, ac)
+                let diff = dot(d, n)
+                let col = (ld32(l + 12) & 255).to_f32()
+                s = match ac >> 7 & 3 {
+                    1 => fma(col * k, diff, s),
+                    2 => fma(col * k, max0(diff), s),
+                    _ => fma(col, k, s),
+                }
+            }
+        }
+        a = lit(a, s)
+    }
+    st32(o + V_COL + ch.to_u64() * 4, r | g << 8 | b << 16 | a << 24)
+}
+
+@overflow(wrap)
+fn texgen(c: Cpu, o: u64) needs { std.Unsafe } {
+    let n = xf(c, 0x103F) & 15
+    if n > 8 { n = 8 }
+    for k in 0..n {
+        let t = o + V_TX + k.to_u64() * 12
+        let info = xf(c, 0x1040 + k)
+        match info >> 4 & 7 {
+            0 => texgen_matrix(c, o, t, k, info),
+            1 => {
+                let l = c.st + G_XF + (0x600 + (info >> 15 & 7) * 16).to_u64() * 4
+                let p = ld3(l + 40)
+                let mv = ld3(o + V_MV)
+                let d = unit(V3 { x: p.x - mv.x, y: p.y - mv.y, z: p.z - mv.z })
+                let s = ld3(o + V_TX + (info >> 12 & 7).to_u64() * 12)
+                st3(t, V3 { x: s.x + dot(d, ld3(o + V_N + 12)), y: s.y + dot(d, ld3(o + V_N + 24)), z: s.z })
+            }
+            2 | 3 => {
+                let p = o + V_COL + (if (info >> 4 & 7) == 3 { 4 } else { 0 })
+                st3(t, V3 { x: ld8(p).to_f32() / 255.0, y: ld8(p + 1).to_f32() / 255.0, z: 1.0 })
+            }
+            _ => (),
+        }
+    }
+    // Scale to texels only once every coordinate exists: emboss maps read unscaled ones.
+    for k in 0..n {
+        let t = o + V_TX + k.to_u64() * 12
+        stf(t, ldf(t) * ((bp(c, 0x30 + k * 2) & 0xFFFF) + 1).to_f32())
+        stf(t + 4, ldf(t + 4) * ((bp(c, 0x31 + k * 2) & 0xFFFF) + 1).to_f32())
+    }
+}
+
+@overflow(wrap)
+fn texgen_matrix(c: Cpu, o: u64, t: u64, k: u32, info: u32) needs { std.Unsafe } {
+    let srow = info >> 7 & 31
+    let v = match srow {
+        0 => ld3(c.st + I_POS),
+        1 => ld3(c.st + I_NRM),
+        3 => ld3(c.st + I_NRM + 12),
+        4 => ld3(c.st + I_NRM + 24),
+        _ => {
+            let s = c.st + I_TEX + ((srow - 5) & 7).to_u64() * 8
+            V3 { x: ldf(s), y: ldf(s + 4), z: 1.0 }
+        }
+    }
+    v = V3 { x: nan1(v.x), y: nan1(v.y), z: nan1(v.z) }
+    let m = c.st + G_XF + (get(c, I_TMTX + k.to_u64() * 4) * 16).to_u64()
+    let stq = (info & 2) != 0
+    let r = if (info & 4) == 0 {
+        V3 { x: row2(m, v), y: row2(m + 16, v), z: if stq { row2(m + 32, v) } else { 1.0 } }
+    } else {
+        V3 { x: row(m, v), y: row(m + 16, v), z: if stq { row(m + 32, v) } else { 1.0 } }
+    }
+    if (xf(c, 0x1012) & 1) != 0 {
+        let post = xf(c, 0x1050 + k)
+        let pm = c.st + G_XF + (0x500 + (post & 63) * 4).to_u64() * 4
+        let w = if (post >> 8 & 1) != 0 { unit(r) } else { r }
+        r = V3 { x: row(pm, w), y: row(pm + 16, w), z: row(pm + 32, w) }
+    }
+    if r.z == 0.0 { r = V3 { x: half_unit(r.x), y: half_unit(r.y), z: r.z } }
+    st3(t, r)
+}
+@inline(always) fn half_unit(v: f32) -> f32 {
+    let h = v / 2.0
+    if h < -1.0 { -1.0 } else if h > 1.0 { 1.0 } else { h }
+}
+
+// ---- Primitive assembly ---------------------------------------------------------------------------
+
+/// Draws `n` vertices of `size` bytes at `p`. Primitive numbers follow the opcode (0 quads ... 7 points).
+@overflow(wrap)
+pub fn draw(c: Cpu, prim: u32, vat: u32, p: u64, n: u32, size: u32) needs { std.Unsafe, Pool } {
+    raster_begin(c)
+    put(c, G_DRAWS, get(c, G_DRAWS) + 1)
+    let nk = cp(c, 0x50) >> 11 & 3
+    let m: u32 = 0 // vertices that weren't skipped
+    for i in 0..n {
+        if !load_vertex(c, p + (i * size).to_u64(), vat) {
+            if i + 1 == n && nk != 0 { save_normals(c, vat) }
+            continue
+        }
+        if i + 1 == n && nk != 0 { save_normals(c, vat) }
+        // A list cycles through three slots and a fan keeps its first; the rest need the last four.
+        let slot = if prim == 2 { m % 3 } else if prim == 4 && m != 0 { 1 + (m & 1) } else { m & 3 }
+        transform(c, vtx(c, slot))
+        match prim {
+            0 | 1 => {
+                if (m & 3) == 3 {
+                    triangle(c, vtx(c, 0), vtx(c, 1), vtx(c, 2))
+                    triangle(c, vtx(c, 0), vtx(c, 2), vtx(c, 3))
+                }
+            }
+            2 => {
+                if slot == 2 { triangle(c, vtx(c, 0), vtx(c, 1), vtx(c, 2)) }
+            }
+            3 => {
+                if m >= 2 {
+                    let a = vtx(c, (m - 2) & 3)
+                    let b = vtx(c, (m - 1) & 3)
+                    if (m & 1) == 0 { triangle(c, a, b, vtx(c, slot)) } else { triangle(c, a, vtx(c, slot), b) }
+                }
+            }
+            4 => {
+                if m >= 2 { triangle(c, vtx(c, 0), vtx(c, 1 + ((m - 1) & 1)), vtx(c, slot)) }
+            }
+            5 => {
+                if (m & 1) == 1 { line(c, vtx(c, (m - 1) & 3), vtx(c, slot)) }
+            }
+            6 => {
+                if m >= 1 { line(c, vtx(c, (m - 1) & 3), vtx(c, slot)) }
+            }
+            _ => point(c, vtx(c, slot)),
+        }
+        m += 1
+    }
+    // Three left-over quad vertices still make a triangle.
+    if prim < 2 && (m & 3) == 3 { triangle(c, vtx(c, 0), vtx(c, 1), vtx(c, 2)) }
+    gpu_kick(c)
+}
+
+fn save_normals(c: Cpu, vat: u32) needs { std.Unsafe } {
+    let n: u64 = if (cp(c, 0x70 + vat) >> 9 & 1) != 0 { 9 } else { 3 }
+    for k in 0..n { put(c, G_NCACHE + k * 4, get(c, I_NRM + k * 4)) }
+}
+
+@inline(always) @overflow(wrap)
+fn move_vertex(d: u64, s: u64) needs { std.Unsafe } { for k in 0..VSZ / 8 { st64(d + k * 8, ld64(s + k * 8)) } }
+
+// ---- Clipping -------------------------------------------------------------------------------------
+
+@inline(always)
+fn clip_mask(v: u64) -> u32 needs { std.Unsafe } {
+    let x = ldf(v + V_PJ)
+    let y = ldf(v + V_PJ + 4)
+    let z = ldf(v + V_PJ + 8)
+    let w = ldf(v + V_PJ + 12)
+    let m: u32 = 0
+    if w - x < 0.0 { m |= 1 }
+    if x + w < 0.0 { m |= 2 }
+    if w - y < 0.0 { m |= 4 }
+    if y + w < 0.0 { m |= 8 }
+    if w * z > 0.0 { m |= 16 }
+    if z + w < 0.0 { m |= 32 }
+    m
+}
+
+/// Distance of `v` from clip plane `b`. The far plane tests w alone for triangles, as Dolphin does.
+@inline(always)
+fn plane(v: u64, b: u32, solid: bool) -> f32 needs { std.Unsafe } {
+    let x = ldf(v + V_PJ)
+    let y = ldf(v + V_PJ + 4)
+    let z = ldf(v + V_PJ + 8)
+    let w = ldf(v + V_PJ + 12)
+    match b {
+        0 => w - x,
+        1 => x + w,
+        2 => w - y,
+        3 => y + w,
+        4 => if solid { w } else { w - z },
+        _ => z + w,
+    }
+}
+
+/// C++'s std::lerp.
+@inline(always)
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    if (a <= 0.0 && b >= 0.0) || (a >= 0.0 && b <= 0.0) { return fma(t, b, (1.0f32 - t) * a) }
+    if t == 1.0 { return b }
+    let x = fma(t, b - a, a)
+    if (t > 1.0) == (b > a) { if b < x { x } else { b } } else { if x < b { x } else { b } }
+}
+@inline(always)
+fn lerp8(a: u8, b: u8, t: f32) -> u8 {
+    let p = a.to_f64()
+    let q = b.to_f64()
+    let s = t.to_f64()
+    if p == 0.0 || q == 0.0 { return std.f64.fma(s, q, (1.0f64 - s) * p).to_i32().to_u8() }
+    if s == 1.0 { return b }
+    let x = std.f64.fma(s, q - p, p)
+    (if (s > 1.0) == (q > p) { if q < x { x } else { q } } else { if x < q { x } else { q } }).to_i32().to_u8()
+}
+
+@overflow(wrap)
+fn mix(d: u64, t: f32, a: u64, b: u64) needs { std.Unsafe } {
+    for k in 0..45u64 {
+        // Clip-space position uses the plain formula; colours are bytes.
+        if k >= 3 && k < 7 {
+            let p = ldf(a + k * 4)
+            stf(d + k * 4, fma(ldf(b + k * 4) - p, t, p))
+        } else if k < 19 || k >= 21 {
+            stf(d + k * 4, lerp(ldf(a + k * 4), ldf(b + k * 4), t))
+        }
+    }
+    for k in 0..8u64 { st8(d + V_COL + k, lerp8(ld8(a + V_COL + k), ld8(b + V_COL + k), t)) }
+}
+
+fn divide(c: Cpu, v: u64) needs { std.Unsafe } {
+    let inv = 1.0f32 / ldf(v + V_PJ + 12)
+    stf(v + V_SC, fma(ldf(v + V_PJ) * inv, xff(c, 0x101A), xff(c, 0x101D)))
+    stf(v + V_SC + 4, fma(ldf(v + V_PJ + 4) * inv, xff(c, 0x101B), xff(c, 0x101E)))
+    stf(v + V_SC + 8, fma(ldf(v + V_PJ + 8) * inv, xff(c, 0x101C), xff(c, 0x101F)))
+}
+
+@overflow(wrap)
+fn triangle(c: Cpu, a: u64, p1: u64, p2: u64) needs { std.Unsafe, Pool } {
+    let ma = clip_mask(a)
+    let mb = clip_mask(p1)
+    let mc = clip_mask(p2)
+    if (ma & mb & mc) != 0 { return }
+    let b = p1
+    let d = p2
+    let x0 = ldf(a + V_PJ)
+    let y0 = ldf(a + V_PJ + 4)
+    let w0 = ldf(a + V_PJ + 12)
+    let x1 = ldf(b + V_PJ)
+    let y1 = ldf(b + V_PJ + 4)
+    let w1 = ldf(b + V_PJ + 12)
+    let x2 = ldf(d + V_PJ)
+    let y2 = ldf(d + V_PJ + 4)
+    let w2 = ldf(d + V_PJ + 12)
+    let e0 = fma(x0, w2, 0.0f32 - x2 * w0)
+    let e1 = fma(x2, y0, 0.0f32 - x0 * y2)
+    let e2 = fma(y2, w0, 0.0f32 - y0 * w2)
+    let back = fma(e2, x1, fma(e0, y1, e1 * w1)) <= 0.0
+    if xff(c, 0x101B) > 0.0 { back = !back }
+    let cull = bp(c, 0) >> 14 & 3
+    if back {
+        b = p2
+        d = p1
+    }
+    // Culled triangles still set the depth slope that zfreeze reuses.
+    if (cull & (if back { 2 } else { 1 })) != 0 {
+        divide(c, a)
+        divide(c, b)
+        divide(c, d)
+        cull_slope(c, a, b, d)
+        return
+    }
+    let mask = ma | mb | mc
+    if (xf(c, 0x1005) & 1) != 0 && w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 { mask = 0 }
+    if mask == 0 {
+        divide(c, a)
+        divide(c, b)
+        divide(c, d)
+        raster(c, a, b, d)
+        return
+    }
+    // Sutherland-Hodgman against each plane some vertex is outside of.
+    let src = c.st + L_A
+    let dst = c.st + L_B
+    st64(src, a)
+    st64(src + 8, b)
+    st64(src + 16, d)
+    let n: u64 = 3
+    let made = V_CLIP
+    for pl in 0..6u32 {
+        if (mask >> pl & 1) == 0 { continue }
+        let prev = ld64(src)
+        let dp = plane(prev, pl, true)
+        let out: u64 = 0
+        st64(src + n * 8, prev)
+        for j in 1..n + 1 {
+            let cur = ld64(src + j * 8)
+            let dc = plane(cur, pl, true)
+            if dp >= 0.0 {
+                st64(dst + out * 8, prev)
+                out += 1
+            }
+            if (dc <= 0.0 && dp > 0.0) || (dc > 0.0 && dp <= 0.0) {
+                let nv = vtx(c, made)
+                made += 1
+                if dc < 0.0 { mix(nv, dc / (dc - dp), cur, prev) } else { mix(nv, dp / (dp - dc), prev, cur) }
+                st64(dst + out * 8, nv)
+                out += 1
+            }
+            prev = cur
+            dp = dc
+        }
+        if out < 3 { return }
+        let t = src
+        src = dst
+        dst = t
+        n = out
+    }
+    for j in 2..n {
+        let v0 = ld64(src)
+        let v1 = ld64(src + (j - 1) * 8)
+        let v2 = ld64(src + j * 8)
+        divide(c, v0)
+        divide(c, v1)
+        divide(c, v2)
+        raster(c, v0, v1, v2)
+    }
+}
+
+/// Texture coordinate offset selected by a 3-bit line or point field.
+fn lp_offset(k: u32) -> f32 {
+    match k {
+        0 => 0.0,
+        1 => 0.0625,
+        2 => 0.125,
+        3 => 0.25,
+        4 => 0.5,
+        _ => 1.0,
+    }
+}
+
+/// Copies `s` to `d`, moved by (px, py) radii.
+@overflow(wrap)
+fn corner(d: u64, s: u64, px: f32, py: f32, r: f32) needs { std.Unsafe } {
+    move_vertex(d, s)
+    stf(d + V_SC, fma(px, r, ldf(s + V_SC)))
+    stf(d + V_SC + 4, fma(py, r, ldf(s + V_SC + 4)))
+}
+
+@overflow(wrap)
+fn line_tex(c: Cpu, v: u64) needs { std.Unsafe } {
+    let k = lp_offset(bp(c, 0x22) >> 16 & 7)
+    if k == 0.0 { return }
+    for i in 0..xf(c, 0x103F) & 15 {
+        let s = bp(c, 0x30 + i * 2)
+        let t = v + V_TX + i.to_u64() * 12
+        if (s >> 18 & 1) != 0 { stf(t, fma(((s & 0xFFFF) + 1).to_f32(), k, ldf(t))) }
+    }
+}
+
+@overflow(wrap)
+fn line(c: Cpu, a: u64, b: u64) needs { std.Unsafe, Pool } {
+    let ma = clip_mask(a)
+    let mb = clip_mask(b)
+    let mask = ma | mb
+    let t0: f32 = 0.0
+    let t1: f32 = 0.0
+    for pl in 0..6u32 {
+        if (mask >> pl & 1) == 0 { continue }
+        let d0 = plane(a, pl, false)
+        let d1 = plane(b, pl, false)
+        if d0 < 0.0 && d1 < 0.0 { return }
+        if d1 < 0.0 {
+            let t = d1 / (d1 - d0)
+            if t > t1 { t1 = t }
+        } else if d0 < 0.0 {
+            let t = d0 / (d0 - d1)
+            if t > t0 { t0 = t }
+        }
+    }
+    let v0 = a
+    let v1 = b
+    if ma != 0 {
+        v0 = vtx(c, V_CLIP)
+        mix(v0, t0, a, b)
+    }
+    if mb != 0 {
+        v1 = vtx(c, V_CLIP + 1)
+        mix(v1, t1, b, a)
+    }
+    divide(c, v0)
+    divide(c, v1)
+    let dx = ldf(v1 + V_SC) - ldf(v0 + V_SC)
+    let dy = ldf(v1 + V_SC + 4) - ldf(v0 + V_SC + 4)
+    let px: f32 = 0.0
+    let py: f32 = 0.0
+    // Line ends are cut along an axis, whichever is closer to square with the line.
+    if std.f32.abs(dx) > std.f32.abs(dy) { py = if dx > 0.0 { -1.0 } else { 1.0 } } else { px = if dy > 0.0 { 1.0 } else { -1.0 } }
+    let r = (bp(c, 0x22) & 255).to_f32() / 12.0f32
+    let q0 = vtx(c, V_QUAD)
+    let q1 = vtx(c, V_QUAD + 1)
+    let q2 = vtx(c, V_QUAD + 2)
+    corner(q0, v0, px, py, r)
+    corner(q1, v1, px, py, r)
+    corner(q2, v1, 0.0f32 - px, 0.0f32 - py, r)
+    line_tex(c, q2)
+    raster(c, q2, q1, q0)
+    corner(q1, v0, 0.0f32 - px, 0.0f32 - py, r)
+    line_tex(c, q1)
+    raster(c, q0, q1, q2)
+}
+
+@overflow(wrap)
+fn point(c: Cpu, v: u64) needs { std.Unsafe, Pool } {
+    divide(c, v)
+    let r = (bp(c, 0x22) >> 8 & 255).to_f32() / 12.0f32
+    let k = lp_offset(bp(c, 0x22) >> 19 & 7)
+    for q in 0..4u32 {
+        let d = vtx(c, V_QUAD + q)
+        let right = (q & 1) != 0
+        let down = (q & 2) != 0
+        corner(d, v, if right { 1.0 } else { -1.0 }, if down { 1.0 } else { -1.0 }, r)
+        if k == 0.0 { continue }
+        for i in 0..xf(c, 0x103F) & 15 {
+            let s = bp(c, 0x30 + i * 2)
+            let t = bp(c, 0x31 + i * 2)
+            let o = d + V_TX + i.to_u64() * 12
+            if (s >> 19 & 1) != 0 {
+                if right { stf(o, fma(((s & 0xFFFF) + 1).to_f32(), k, ldf(o))) }
+                if down { stf(o + 4, fma(((t & 0xFFFF) + 1).to_f32(), k, ldf(o + 4))) }
+            }
+        }
+    }
+    raster(c, vtx(c, V_QUAD), vtx(c, V_QUAD + 2), vtx(c, V_QUAD + 1))
+    raster(c, vtx(c, V_QUAD + 3), vtx(c, V_QUAD + 1), vtx(c, V_QUAD + 2))
+}

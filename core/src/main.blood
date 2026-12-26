@@ -1,0 +1,322 @@
+/// Command line: `gekko [options] FILE`. Run it without arguments for the options.
+///
+/// FILE is a DOL, or a disc image: ISO/GCM, CISO, GCZ, WIA or RVZ.
+namespace gekko
+
+pub extern service Host {
+    fn arena(ram: u64) -> u64 = "host_arena";
+    fn zeroed(len: u64) -> u64 = "host_zeroed";
+    fn copy_in(dst: u64, bytes: [u8]) = "host_copy_in";
+    fn log(p: u64, n: u64) = "host_log";
+    fn code_map(len: u64) -> u64 = "host_code_map";
+    fn code_writable(on: i32) = "host_code_writable";
+    fn code_flush(p: u64, n: u64) = "host_code_flush";
+    fn file_map(path: [u8]) -> u64 = "host_file_map";
+    fn file_size() -> u64 = "host_file_size";
+    fn card_map(path: [u8], len: u64) -> u64 = "host_card_map";
+    fn file_new() -> i32 = "host_file_new";
+    fn fonts(sjis: u64, west: u64) = "host_fonts";
+    fn file_write(path: [u8], bytes: [u8]) -> i32 = "host_file_write";
+    fn make_dir(path: [u8]) -> i32 = "host_make_dir";
+    fn local_seconds() -> u64 = "host_local_seconds";
+}
+
+@derive(Copy, Show) pub enum BootError { NoMemory, NoFile, BadDol, BadDisc, BadApploader }
+
+fn be32(b: [u8], o: u64) -> u32 { b[o].to_u32() << 24 | b[o + 1].to_u32() << 16 | b[o + 2].to_u32() << 8 | b[o + 3].to_u32() }
+
+/// Powers on a machine in the state Dolphin's HLE boot leaves it, with nothing loaded. A disc sets
+/// its own region; `pal` decides for programs.
+pub fn power_on(pal: bool) -> Cpu needs { std.Unsafe, Host, Pool } fails { BootError } {
+    let st = Host.zeroed(STATE_SIZE)
+    let mem = Host.arena(RAM_SIZE.to_u64())
+    let images = Host.zeroed(CACHE_SIZE)
+    if st == 0 || mem == 0 || images == 0 { fail .NoMemory }
+    let c = Cpu { st, mem }
+    cache_reset(c, images)
+    put(c, O_MSR, 0x2032)
+    set_spr(c, 287, 0x0008_3214)
+    set_spr(c, 1008, 0x0011_C464)
+    set_spr(c, 1009, 0x8000_0000)
+    set_spr(c, 920, 0xE000_0000)
+    set_spr(c, 528, 0x8000_1FFF)
+    set_spr(c, 529, 2)
+    set_spr(c, 536, 0x8000_1FFF)
+    set_spr(c, 537, 2)
+    set_spr(c, 538, 0xC000_1FFF)
+    set_spr(c, 539, 0x2A)
+    set_gpr(c, 1, 0x816F_FFF0)
+    set_cr_masked(c, 0, 0xFF)
+    // Low memory globals left by the boot ROM.
+    wr32(c, 0x8000_0020, 0x0D15_EA5E)
+    wr32(c, 0x8000_0024, 1)
+    wr32(c, 0x8000_0028, RAM_SIZE)
+    wr32(c, 0x8000_002C, 0x1000_0006)
+    wr32(c, 0x8000_0034, 0x817F_EC60)
+    wr32(c, 0x8000_00D0, 0x0100_0000)
+    wr32(c, 0x8000_00F0, RAM_SIZE)
+    wr32(c, 0x8000_00F8, 162_000_000)
+    wr32(c, 0x8000_00FC, 486_000_000)
+    for v in [0x300u32, 0x800, 0xC00] { wr32(c, 0x8000_0000 | v, 0x4C00_0064) }
+    wr32(c, 0x8000_00CC, if pal { 1 } else { 0 })
+    hw_reset(c, pal)
+    c
+}
+
+/// Copies a DOL's sections into memory and points PC at its entry.
+pub fn load_dol(c: Cpu, b: [u8]) needs { std.Unsafe, Host } fails { BootError } {
+    if b.len() < 0x100 { fail .BadDol }
+    for s in 0..18u64 {
+        let off = be32(b, s * 4).to_u64()
+        let addr = be32(b, 0x48 + s * 4)
+        let len = be32(b, 0x90 + s * 4).to_u64()
+        if len == 0 { continue }
+        if off + len > b.len() || (addr & 0x01FF_FFFF).to_u64() + len > RAM_SIZE.to_u64() { fail .BadDol }
+        Host.copy_in(host(c, addr), b[off..off + len])
+    }
+    put(c, O_PC, be32(b, 0xE0))
+}
+
+pub fn drain_log(c: Cpu) needs { std.Unsafe, Host } {
+    let n = get(c, H_LOG)
+    if n != 0 {
+        Host.log(c.st + H_LOGBUF, n.to_u64())
+        put(c, H_LOG, 0)
+    }
+}
+
+/// Runs with the interpreter until the guest stops or `fields` video fields pass (0 = no limit).
+pub fn run_interp(c: Cpu, fields: u32) needs { std.Unsafe, Host, Pool } {
+    while get(c, O_STOP) == 0 && (fields == 0 || get(c, H_FRAMES) < fields) {
+        next_slice(c)
+        while get(c, O_DOWN).to_i32() > 0 { step(c) }
+        drain_log(c)
+    }
+}
+
+/// Appends the frames that a ring gained since frame `from`; returns the new position.
+@overflow(wrap)
+fn take_sound(c: Cpu, count: u64, ring: u64, from: u32, mut out: Vec<u8>) -> u32 needs { std.Unsafe } {
+    let at = from
+    while at != get(c, count) {
+        let w = ld32(c.st + ring + (at % A_CAP).to_u64() * 4)
+        for k in 0..4u32 { out.push((w >> (k * 8)).to_u8()) }
+        at += 1
+    }
+    at
+}
+fn le32(mut out: Vec<u8>, v: u32) { for k in 0..4u32 { out.push((v >> (k * 8)).to_u8()) } }
+/// A 16-bit stereo WAV file holding `sound`.
+fn wav_file(rate: u32, sound: Vec<u8>) -> Vec<u8> {
+    let n = sound.len().to_u32()
+    let out: Vec<u8> = []
+    for v in [0x4646_4952u32, n + 36, 0x4556_4157, 0x2074_6D66, 16, 0x0002_0001, rate, rate * 4, 0x0010_0004, 0x6174_6164, n] { le32(mut out, v) }
+    for b in sound { out.push(b) }
+    out
+}
+
+/// Reads a number in base 16, ignoring anything that is not a digit.
+@overflow(wrap)
+fn base16(s: str) -> u32 {
+    let v: u32 = 0
+    for b in std.bytes.of_str(s) {
+        let d = b.to_u32()
+        if d >= 48 && d <= 57 { v = v << 4 | d - 48 } else if (d | 32) >= 97 && (d | 32) <= 102 { v = v << 4 | (d | 32) - 87 }
+    }
+    v
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
+    let path = ""
+    let wav = ""
+    let cards = ["", ""]
+    let sram = ""
+    let held = (0x8080u32, 0x8080_0000u32)
+    let pal = false
+    let save = ""
+    let save_at: u32 = 0
+    let resume = ""
+    let hash = false
+    let clock: u32 = 0
+    let threads: Option<u32> = .None
+    let fields: u32 = 0
+    let args = std.os.args()
+    let interp = false
+    let lock: u64 = 0
+    let rounds: u64 = 0
+    let seed: u64 = 1
+    let k: u64 = 0
+    while k < args.len() {
+        if args[k] == "--interp" {
+            interp = true
+            k += 1
+            continue
+        }
+        if args[k] == "--lockstep" && k + 1 < args.len() {
+            lock = std.num.parse_u64(args[k + 1]) ?? 0
+            k += 2
+            continue
+        }
+        if args[k] == "--fuzz" && k + 2 < args.len() {
+            rounds = std.num.parse_u64(args[k + 1]) ?? 0
+            seed = std.num.parse_u64(args[k + 2]) ?? 1
+            k += 3
+            continue
+        }
+        if args[k] == "--fields" && k + 1 < args.len() {
+            fields = (std.num.parse_u64(args[k + 1]) ?? 0).to_u32()
+            k += 2
+            continue
+        }
+        if args[k] == "--wav" && k + 1 < args.len() {
+            wav = args[k + 1].clone()
+            k += 2
+            continue
+        }
+        if args[k] == "--pad" && k + 2 < args.len() {
+            held = (base16(args[k + 1]), base16(args[k + 2]))
+            k += 3
+            continue
+        }
+        if args[k] == "--save-state" && k + 2 < args.len() {
+            save = args[k + 1].clone()
+            save_at = (std.num.parse_u64(args[k + 2]) ?? 0).to_u32()
+            k += 3
+            continue
+        }
+        if args[k] == "--load-state" && k + 1 < args.len() {
+            resume = args[k + 1].clone()
+            k += 2
+            continue
+        }
+        if args[k] == "--clock" && k + 1 < args.len() {
+            clock = (std.num.parse_u64(args[k + 1]) ?? 0).to_u32()
+            k += 2
+            continue
+        }
+        if args[k] == "--threads" && k + 1 < args.len() {
+            threads = .Some((std.num.parse_u64(args[k + 1]) ?? 0).to_u32())
+            k += 2
+            continue
+        }
+        if args[k] == "--hash" {
+            hash = true
+            k += 1
+            continue
+        }
+        if args[k] == "--pal" {
+            pal = true
+            k += 1
+            continue
+        }
+        if (args[k] == "--card-a" || args[k] == "--card-b") && k + 1 < args.len() {
+            cards[if args[k] == "--card-a" { 0u64 } else { 1 }] = args[k + 1].clone()
+            k += 2
+            continue
+        }
+        if args[k] == "--sram" && k + 1 < args.len() {
+            sram = args[k + 1].clone()
+            k += 2
+            continue
+        }
+        path = args[k].clone()
+        k += 1
+    }
+    if path == "" {
+        std.sys.Stdio.eprintln("usage: gekko [--interp] [--pal] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--sram FILE] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--hash] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
+        return 2
+    }
+    provide { std.Unsafe } {
+        provide { Host, Code, Sym, Pool, PoolSym } {
+            let t0 = std.perf.now_ns()
+            let c = try {
+                let m = power_on(pal)?
+                load_file(m, path)?
+                m
+            } catch {
+                e => {
+                    std.sys.Stdio.eprintln("boot failed: $e")
+                    return 1
+                }
+            }
+            // Drawing threads: as many as suit this computer unless told; 0 draws on the machine's own.
+            if (threads ?? 1) != 0 { gpu_threads(c, threads ?? 0) }
+            if sram != "" { load_sram(c, std.sys.Fs.read(sram) catch { _ => std.bytes.of_str("") }) }
+            if clock != 0 { put(c, X_CLOCK, clock) }
+            set_pad(c, 0, held.0, held.1, 0)
+            for n in 0..2u64 {
+                if cards[n] != "" && !use_card(c, n.to_u32(), cards[n]) { std.sys.Stdio.eprintln("could not use the memory card ${cards[n]}") }
+            }
+            if resume != "" && !load_state(c, std.sys.Fs.read(resume) catch { _ => std.bytes.of_str("") }) {
+                std.sys.Stdio.eprintln("could not load the state $resume")
+                return 1
+            }
+            if interp {
+                let sound: Vec<u8> = []
+                let heard: u32 = 0
+                let f: u32 = 0
+                while !stopped(c) && (fields == 0 || f < fields) {
+                    f += 1
+                    run_interp(c, f)
+                    heard = take_sound(c, A_FRAMES, A_RING, heard, mut sound)
+                }
+                if wav != "" {
+                    std.sys.Fs.write(wav, wav_file(speaker_rate(c), sound)) catch { _ => std.sys.Stdio.eprintln("could not write $wav") }
+                }
+            } else {
+                let j = Jit.new(c) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("jit failed: $e")
+                        return 1
+                    }
+                }
+                if lock != 0 || rounds != 0 {
+                    let b = try {
+                        let m = power_on(pal)?
+                        load_file(m, path)?
+                        m
+                    } catch { _ => return 1 }
+                    if rounds != 0 {
+                        if fuzz(mut j, b, rounds, seed) is .Some(n) {
+                            std.sys.Stdio.eprintln("fuzz ok: $n of $rounds programs compared to the end")
+                            return 0
+                        }
+                        return 1
+                    }
+                    let same = lockstep(mut j, b, lock)
+                    std.sys.Stdio.eprintln(if same { "lockstep ok" } else { "lockstep MISMATCH" })
+                    return if same { 0 } else { 1 }
+                }
+                if save != "" {
+                    run_jit(mut j, save_at)
+                    std.sys.Fs.write(save, save_state(c)) catch { _ => std.sys.Stdio.eprintln("could not write $save") }
+                }
+                if wav == "" {
+                    run_jit(mut j, fields)
+                } else {
+                    let sound: Vec<u8> = []
+                    let heard: u32 = 0
+                    let music: Vec<u8> = []
+                    let played: u32 = 0
+                    let f: u32 = 0
+                    while !stopped(c) && (fields == 0 || f < fields) {
+                        f += 1
+                        run_jit(mut j, f)
+                        heard = take_sound(c, A_FRAMES, A_RING, heard, mut sound)
+                        played = take_sound(c, D_FRAMES, D_RING, played, mut music)
+                    }
+                    std.sys.Fs.write("$wav.disc.wav", wav_file(stream_rate(c), music)) catch { _ => () }
+                    std.sys.Fs.write(wav, wav_file(speaker_rate(c), sound)) catch { _ => std.sys.Stdio.eprintln("could not write $wav") }
+                }
+                std.sys.Stdio.eprintln("${j.compiled} blocks, ${(j.p - j.base) / 1024} KiB of code")
+            }
+            if sram != "" { std.sys.Fs.write(sram, save_sram(c)) catch { _ => std.sys.Stdio.eprintln("could not write $sram") } }
+            gpu_finish(c)
+            if hash { std.sys.Stdio.eprintln("gpu draws ${get(c, G_DRAWS)} pixels ${get(c, G_PERF + 16)}") }
+            if hash { std.sys.Stdio.eprintln("state ${state_hash(c)}") }
+            let ms = (std.perf.now_ns() - t0) / 1_000_000
+            std.sys.Stdio.eprintln("ran ${cycles(c) / 1_000_000}M cycles in $ms ms, ${get(c, H_FRAMES)} fields, pc ${get(c, O_PC)}")
+        }
+    }
+    0
+}

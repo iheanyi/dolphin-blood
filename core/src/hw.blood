@@ -1,0 +1,180 @@
+/// Memory-mapped hardware: register dispatch, interrupts and scheduling. Registers without
+/// behaviour here just hold what was written.
+///
+/// Video is in `vi.blood`, controllers in `si.blood`, expansion devices in `exi.blood`, the GPU in
+/// `gx.blood`, audio in `audio.blood` and the disc drive in `disc.blood`.
+namespace gekko
+
+// Interrupt causes in PI_INTSR.
+const INT_SI: u32 = 0x8
+const INT_EXI: u32 = 0x10
+const INT_DSP: u32 = 0x40
+const INT_VI: u32 = 0x100
+const INT_PE_FINISH: u32 = 0x400
+
+/// Longest slice, in cycles.
+const MAX_SLICE: u64 = 30888
+
+// Private state beside the 64 KiB register file.
+const H: u64 = O_HW + 0x10000
+const H_CAUSE: u64 = H
+pub const H_FRAMES: u64 = H + 36 // completed fields
+pub const H_LOG: u64 = H + 48 // characters waiting in H_LOGBUF
+pub const H_LOGBUF: u64 = H + 0x100
+pub const LOG_CAP: u32 = 0x1000
+
+@inline(always) @overflow(wrap) fn reg(c: Cpu, ea: u32) -> u64 { c.st + O_HW + (ea & 0xFFFF).to_u64() }
+fn r32(c: Cpu, off: u32) -> u32 needs { std.Unsafe } { ld32(reg(c, off)).swap_bytes() }
+fn w32(c: Cpu, off: u32, v: u32) needs { std.Unsafe } { st32(reg(c, off), v.swap_bytes()) }
+fn r16(c: Cpu, off: u32) -> u32 needs { std.Unsafe } { ld16(reg(c, off)).swap_bytes().to_u32() }
+fn w16(c: Cpu, off: u32, v: u32) needs { std.Unsafe } { st16(reg(c, off), v.to_u16().swap_bytes()) }
+
+pub fn irq_line(c: Cpu) -> bool needs { std.Unsafe } { (get(c, H_CAUSE) & r32(c, 0x3004)) != 0 }
+
+fn set_cause(c: Cpu, bit: u32, on: bool) needs { std.Unsafe } {
+    let v = get(c, H_CAUSE)
+    put(c, H_CAUSE, if on { v | bit } else { v & ~bit })
+    if on { end_slice(c) }
+}
+
+@overflow(wrap)
+pub fn hw_reset(c: Cpu, pal: bool) needs { std.Unsafe, Host } {
+    put(c, H_CAUSE, 0x1_0000)
+    w32(c, 0x302C, 0x2465_00B1)
+    vi_reset(c, pal)
+    si_reset(c)
+    exi_reset(c, pal)
+    gx_reset(c)
+    audio_reset(c)
+    di_reset(c)
+    // Dolphin counts one whole slice before the first instruction.
+    put64(c, O_CYCLES, 20000)
+}
+
+/// Switches to the video system and boot ROM of a disc's region.
+fn hw_region(c: Cpu, pal: bool, japan: bool) needs { std.Unsafe, Pool } {
+    wr32(c, 0x8000_00CC, if pal { 1 } else { 0 })
+    vi_reset(c, pal)
+    if japan { w16(c, 0x206E, 2) }
+    rom_name(c, pal)
+}
+
+pub fn mmio_read(c: Cpu, ea: u32, n: u32) -> u32 needs { std.Unsafe, Pool } {
+    if (ea & 0x0C00_0000) == 0x0800_0000 { return efb_peek(c, ea) }
+    let o = ea & 0xFFFF
+    if o < 0x2000 {
+        if gx_read(c, o) is .Some(v) { return v }
+    }
+    if (o & 0xFC00) == 0x5000 { return audio_read(c, o, n) }
+    if (o & 0xFF00) == 0x6C00 { return ai_read(c, o & 0xFFFC) }
+    let word = o & 0xFFFC
+    if word == 0x202C {
+        if n == 4 { return vi_beam(c, 0x202C) << 16 | vi_beam(c, 0x202E) }
+        return vi_beam(c, o & 0xFFFE) >> (if n == 1 && (o & 1) == 0 { 8u32 } else { 0 }) & (if n == 1 { 0xFFu32 } else { 0xFFFF })
+    }
+    if word == 0x3000 { return get(c, H_CAUSE) }
+    if word >= 0x6400 && word < 0x6430 { si_ack(c, word) }
+    if word == 0x6800 || word == 0x6814 { return exi_status(c, word) }
+    match n {
+        1 => ld8(reg(c, o)).to_u32(),
+        2 => r16(c, o),
+        _ => r32(c, o),
+    }
+}
+
+@overflow(wrap)
+pub fn mmio_write(c: Cpu, ea: u32, v: u32, n: u32) needs { std.Unsafe, Pool } {
+    if (ea & 0x0C00_0000) == 0x0800_0000 {
+        efb_poke(c, ea, v)
+        return
+    }
+    let o = ea & 0xFFFF
+    if (o & 0xF000) == 0x8000 {
+        gather(c, v, n)
+        return
+    }
+    if (o & 0xFC00) == 0x5000 {
+        audio_write(c, o, v, n)
+        return
+    }
+    if (o & 0xFF00) == 0x6C00 {
+        ai_write(c, o & 0xFFFC, v)
+        return
+    }
+    if (o & 0xFFC0) == 0x6000 {
+        let shift = (4 - n - (o & 3)) * 8
+        let mask: u32 = if n == 4 { 0xFFFF_FFFF } else { ((1u32 << (n * 8)) - 1) << shift }
+        di_write(c, o & 0xFFFC, r32(c, o & 0xFFFC) & ~mask | v << shift & mask)
+        return
+    }
+    if (o & 0xFF00) == 0x2000 {
+        vi_write(c, o, v, n)
+        return
+    }
+    // Two 16-bit halves of these 32-bit registers can be written separately.
+    let old = r32(c, o & 0xFFFC)
+    match n {
+        1 => st8(reg(c, o), v.to_u8()),
+        2 => w16(c, o, v),
+        _ => w32(c, o, v),
+    }
+    if o < 0x2000 {
+        gx_write(c, o, v)
+        return
+    }
+    let word = o & 0xFFFC
+    if word == 0x3000 {
+        set_cause(c, v, false)
+    } else if word == 0x3004 {
+        end_slice(c)
+    } else if word == 0x300C || word == 0x3010 || word == 0x3014 {
+        w32(c, word, v & 0x03FF_FFE0)
+    } else if word == 0x3018 {
+        if (v & 1) != 0 { fifo_abort(c) }
+    } else if word == 0x3024 {
+        put(c, O_STOP, 1)
+        end_slice(c)
+    } else if word >= 0x6400 && word <= 0x6440 {
+        si_write(c, word, old)
+    } else if word >= 0x6800 && word <= 0x6838 {
+        exi_write(c, word, old)
+    }
+}
+
+// ---- Scheduling --------------------------------------------------------------------------------
+
+/// Settles the finished slice: advances the beam and decrementer, delivers interrupts and grants
+/// the next slice. Slices never cross a half line or the decrementer deadline.
+@overflow(wrap)
+pub fn next_slice(c: Cpu) needs { std.Unsafe } {
+    let now = cycles(c)
+    put64(c, O_CYCLES, now)
+    put(c, O_SLICE, 0)
+    put(c, O_DOWN, 0)
+    let beam = vi_poll(c, now)
+    let card = exi_poll(c, now)
+    reset_poll(c, now)
+    let event = pe_poll(c, now)
+    let audio = audio_poll(c, now)
+    let disc = di_poll(c, now)
+    let tb = now / 12 + get64(c, O_TBADJ)
+    let dec = get64(c, O_DECAT)
+    if dec != 0 && tb >= dec {
+        put(c, O_DECPEND, 1)
+        put64(c, O_DECAT, dec + 0x1_0000_0000)
+        dec = dec + 0x1_0000_0000
+    }
+    put(c, O_NPC, get(c, O_PC))
+    check_interrupts(c)
+    put(c, O_PC, get(c, O_NPC))
+    let grant = std.num.min(beam, card)
+    if event != 0 && event < grant { grant = event }
+    if audio < grant { grant = audio }
+    if disc < grant { grant = disc }
+    if dec != 0 {
+        let left = (dec - tb) * 12
+        if left < grant { grant = left }
+    }
+    put(c, O_SLICE, grant.to_u32())
+    put(c, O_DOWN, grant.to_u32())
+}

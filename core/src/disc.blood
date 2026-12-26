@@ -1,0 +1,460 @@
+/// The disc drive (0x6000): commands, their timing, and audio streamed straight from the disc.
+///
+/// Timing follows Dolphin's model of a real drive: head seeks, rotational latency, a read speed that
+/// grows towards the rim and a 1 MiB read-ahead buffer. That matters, because games that load data in
+/// the background are tuned for it.
+namespace gekko
+
+const INT_DI: u32 = 0x4
+
+const D: u64 = DISC + 0x100
+const D_STATE: u64 = D // drive state, as reported by the error command (plus one)
+const D_ERR: u64 = D + 4
+const D_CMDINT: u64 = D + 8 // interrupt (DISR bit) that ends the running command
+const D_BLOCKS: u64 = D + 12 // streamed blocks due at D_TDTK
+const D_STREAM: u64 = D + 16
+const D_LASTTRACK: u64 = D + 20
+const D_DTK: u64 = D + 24 // streaming allowed
+const D_READN: u64 = D + 28 // chunks in the current read
+const D_READK: u64 = D + 32 // chunks delivered
+const D_READTO: u64 = D + 36 // RAM address of the next chunk
+const D_READLEFT: u64 = D + 40
+const D_TRACKLEN: u64 = D + 44
+const D_NEXTLEN: u64 = D + 48
+const D_DTKLEN: u64 = D + 52 // bytes the pending streaming read covers
+pub const D_FRAMES: u64 = D + 56 // streamed stereo frames since power on
+const D_HIST: u64 = D + 64 // i32 x 4: decoder history, left then right
+const D_TCMD: u64 = D + 80 // u64 cycle at which a command without data ends, or 0
+const D_TDTK: u64 = D + 88 // u64 cycle of the next streaming step
+const D_READAT: u64 = D + 96 // u64 disc offset of the next chunk
+const D_AUDIOAT: u64 = D + 104
+const D_TRACK: u64 = D + 112
+const D_NEXT: u64 = D + 120
+const D_DTKAT: u64 = D + 128
+const D_BUFSTART: u64 = D + 136 // read-ahead: offsets, and the cycles they are reached
+const D_BUFEND: u64 = D + 144
+const D_BUFT0: u64 = D + 152
+const D_BUFT1: u64 = D + 160
+const D_END: u64 = D + 168
+const D_TIMES: u64 = DISC + 0x1000 // u64 x READ_MAX: when each chunk arrives
+pub const D_RING: u64 = 0xD4_0000 // the last D_CAP streamed frames: i16 left, i16 right
+pub const D_CAP: u32 = 0x1_0000
+
+const READ_MAX: u32 = 2050
+const CPU_HZ: u64 = 486_000_000
+const ECC: u64 = 0x8000
+const AHEAD: u64 = 0x10_0000
+const MINI_DVD: u64 = 1_459_978_240
+
+const DS_READY: u32 = 0
+const DS_FRESH: u32 = 1 // ready, nothing read yet
+const DS_OPEN: u32 = 2
+const DS_CHANGED: u32 = 3
+const DS_STOPPED: u32 = 5
+const DS_NOID: u32 = 6
+
+const DE: u32 = 0x04
+const TC: u32 = 0x10
+
+pub fn di_reset(c: Cpu) needs { std.Unsafe } {
+    for k in 0..22u64 { put64(c, D + k * 8, 0) }
+    put(c, D_STATE, if has_disc(c) { DS_CHANGED } else { DS_OPEN })
+    w32(c, 0x6000, 0)
+    w32(c, 0x6004, if has_disc(c) { 4 } else { 1 }) // closing the lid leaves an interrupt pending
+    w32(c, 0x6024, 1)
+    let size = get64(c, B_SIZE)
+    let end = if size <= MINI_DVD || get64(c, B_EXACT) == 0 { MINI_DVD } else if size <= 4_699_979_776 { 4_699_979_776u64 } else { 8_511_160_320 }
+    put64(c, D_END, end)
+}
+
+/// Leaves the drive as the boot ROM does once it has read the disc's header.
+pub fn di_booted(c: Cpu, stream: bool) needs { std.Unsafe } {
+    put(c, D_STATE, DS_FRESH)
+    put(c, D_DTK, if stream { 1 } else { 0 })
+}
+
+fn di_irq(c: Cpu) needs { std.Unsafe } {
+    let s = r32(c, 0x6000)
+    let v = r32(c, 0x6004)
+    set_cause(c, INT_DI, (s >> 1 & s & 0x2A) != 0 || (v >> 1 & v & 2) != 0)
+}
+
+pub fn di_write(c: Cpu, o: u32, v: u32) needs { std.Unsafe } {
+    match o {
+        0x6000 => {
+            let old = r32(c, o)
+            w32(c, o, old & 0x54 & ~v | v & 0x2B)
+            di_irq(c)
+        }
+        0x6004 => {
+            let old = r32(c, o)
+            w32(c, o, old & 1 | old & 4 & ~v | v & 2)
+            di_irq(c)
+        }
+        0x6014 => w32(c, o, v & 0x03FF_FFE0),
+        0x6018 => w32(c, o, v & ~0x1Fu32),
+        0x601C => {
+            w32(c, o, v & 7)
+            if (v & 1) != 0 { di_command(c) }
+        }
+        0x6024 => (),
+        _ => w32(c, o, v),
+    }
+}
+
+/// Whether the disc can be read; records the error if not.
+fn di_ready(c: Cpu) -> bool needs { std.Unsafe } {
+    let e: u32 = match get(c, D_STATE) {
+        0 | 1 => 0,
+        3 => 0x62800,
+        5 => 0x20400,
+        6 => 0x20401,
+        _ => 0x23A00,
+    }
+    if e != 0 { put(c, D_ERR, e) }
+    e == 0
+}
+fn di_fail(c: Cpu, e: u32) -> u32 needs { std.Unsafe } {
+    put(c, D_ERR, e)
+    DE
+}
+
+@overflow(wrap)
+fn di_command(c: Cpu) needs { std.Unsafe } {
+    let cmd = r32(c, 0x6008)
+    let op = cmd >> 24
+    if op != 0xE0 { put(c, D_ERR, 0) }
+    let state = get(c, D_STATE)
+    let done: u32 = match op {
+        0x12 => {
+            let p = phys(c, r32(c, 0x6014))
+            st32(p, 0x0000_0002u32.swap_bytes())
+            st32(p + 4, 0x2006_0526u32.swap_bytes())
+            st32(p + 8, 0x4100_0000u32.swap_bytes())
+            TC
+        }
+        0xA8 => match cmd & 0xFF {
+            0x00 => {
+                if state == DS_FRESH { put(c, D_STATE, DS_READY) }
+                di_read(c, r32(c, 0x600C).to_u64() << 2, r32(c, 0x6010))
+            }
+            0x40 => {
+                if state == DS_NOID { put(c, D_STATE, DS_FRESH) } else if state == DS_FRESH { put(c, D_STATE, DS_READY) }
+                di_read(c, 0, 0x20)
+            }
+            _ => TC,
+        },
+        0xAB => TC,
+        0xDA => {
+            let p = phys(c, r32(c, 0x6014))
+            mem_zero(p, 0x40)
+            st8(p + 0x33, 1)
+            TC
+        }
+        0xE0 => {
+            let s: u32 = if state == DS_READY { 0 } else { state - 1 }
+            w32(c, 0x6020, s << 24 | get(c, D_ERR))
+            put(c, D_ERR, 0)
+            TC
+        }
+        0xE1 => if !di_ready(c) { DE } else if get(c, D_DTK) == 0 { di_fail(c, 0x52001) } else {
+            if state == DS_FRESH { put(c, D_STATE, DS_READY) }
+            di_stream(c, cmd >> 16 & 0xFF)
+        },
+        0xE2 => if !di_ready(c) { DE } else if get(c, D_DTK) == 0 { di_fail(c, 0x52001) } else {
+            match cmd >> 16 & 0xFF {
+                0 => w32(c, 0x6020, get(c, D_STREAM)),
+                1 => w32(c, 0x6020, ((get64(c, D_AUDIOAT) & ~0x7FFFu64) >> 2).to_u32()),
+                2 => w32(c, 0x6020, (get64(c, D_TRACK) >> 2).to_u32()),
+                3 => w32(c, 0x6020, get(c, D_TRACKLEN)),
+                _ => put(c, D_ERR, 0x52401),
+            }
+            if get(c, D_ERR) != 0 { DE } else { TC }
+        },
+        0xE3 => {
+            if state == DS_READY || state == DS_FRESH || state == DS_NOID { put(c, D_STATE, DS_STOPPED) }
+            TC
+        }
+        0xE4 => if !di_ready(c) { DE } else if state == DS_READY { di_fail(c, 0x52402) } else {
+            put(c, D_DTK, cmd >> 16 & 1)
+            TC
+        },
+        0xFF => TC,
+        _ => di_fail(c, 0x52000),
+    }
+    if done == 0 { return }
+    put(c, D_CMDINT, done)
+    put64(c, D_TCMD, cycles(c) + 300 * (CPU_HZ / 1_000_000))
+    end_slice(c)
+}
+
+fn di_stream(c: Cpu, sub: u32) -> u32 needs { std.Unsafe } {
+    if sub == 1 {
+        put(c, D_LASTTRACK, 0)
+        put(c, D_STREAM, 0)
+        return TC
+    }
+    if sub != 0 { return di_fail(c, 0x52401) }
+    let at = r32(c, 0x600C).to_u64() << 2
+    let len = r32(c, 0x6010)
+    if at == 0 && len == 0 {
+        put(c, D_LASTTRACK, 1)
+    } else if get(c, D_LASTTRACK) == 0 {
+        put64(c, D_NEXT, at)
+        put(c, D_NEXTLEN, len)
+        if get(c, D_STREAM) == 0 {
+            put64(c, D_TRACK, at)
+            put(c, D_TRACKLEN, len)
+            put64(c, D_AUDIOAT, at)
+            for k in 0..4u64 { put(c, D_HIST + k * 4, 0) }
+            put(c, D_STREAM, 1)
+        }
+    }
+    TC
+}
+
+// ---- Timing ----------------------------------------------------------------------------------------
+
+const LAYER: u64 = 0x1_1824_0000
+const INNER: f64 = 0.024
+const PITCH: f64 = 0.00000074
+
+/// Distance from the centre in metres.
+@overflow(wrap)
+fn disc_radius(offset: u64) -> f64 {
+    let o = offset % (LAYER * 2)
+    if o > LAYER { o = LAYER * 2 - o }
+    std.f64.sqrt(fma64(o.to_f64() / LAYER.to_f64(), 0.058 * 0.058 - INNER * INNER, INNER * INNER))
+}
+fn seek_time(from: u64, to: u64) -> f64 {
+    let d = disc_radius(from) - disc_radius(to)
+    if d < 0.0 { d = 0.0 - d }
+    if d < 0.001 { fma64(d, 50.0, 0.035) } else { fma64(d, 4.5, 0.075) }
+}
+fn fma64(a: f64, b: f64, d: f64) -> f64 { std.f64.fma(a, b, d) }
+fn fract(x: f64) -> f64 { x - std.f64.floor(x) }
+/// Seconds until the start of `offset` next passes under the head.
+fn spin_time(offset: u64, time: f64) -> f64 {
+    let target = fract(disc_radius(offset) / PITCH)
+    let start = fract(time * 28.5)
+    fract(target + 1.0 - start) / 28.5
+}
+@overflow(wrap)
+fn raw_read_time(offset: u64, len: u64) -> f64 {
+    let r = disc_radius(offset + len / 2)
+    let inner: f64 = 1048576.0 * 2.1
+    let outer: f64 = 1048576.0 * 3.325
+    len.to_f64() / fma64((r - INNER) / (0.038 - INNER), outer - inner, inner)
+}
+
+/// Starts a read into RAM; returns the interrupt to raise if it can't, else 0.
+@overflow(wrap)
+fn di_read(c: Cpu, at: u64, want: u32) -> u32 needs { std.Unsafe } {
+    if !di_ready(c) { return DE }
+    let len = std.num.min(std.num.min(want, r32(c, 0x6018)), 0x400_0000).to_u64()
+    if at + len > get64(c, D_END) { return di_fail(c, 0x52100) }
+    let now = cycles(c)
+    let hz = CPU_HZ.to_f64()
+
+    let lo: u64 = 0
+    let hi: u64 = 0
+    let head: u64 = 0
+    let t0 = get64(c, D_BUFT0)
+    let t1 = get64(c, D_BUFT1)
+    let s0 = get64(c, D_BUFSTART)
+    let s1 = get64(c, D_BUFEND)
+    let block = at & ~(ECC - 1)
+    let first = block
+    if t0 != t1 {
+        lo = if s1 > AHEAD { s1 - AHEAD } else { 0 }
+        hi = if now >= t1 { s1 } else { s0 + ((now - t0) * (s1 - s0) / (t1 - t0) & ~(ECC - 1)) }
+        head = hi
+        if block < lo {
+            lo = 0
+            hi = 0
+        }
+    }
+    let ticks = 600 * (CPU_HZ / 1_000_000)
+    let sought = false
+    let pos = at
+    let left = len
+    let n: u32 = 0
+    while true {
+        let part = std.num.min(ECC - pos % ECC, left)
+        if block >= lo && block < hi {
+            ticks += part * CPU_HZ / 0x200_0000
+        } else {
+            if block != head {
+                sought = true
+                ticks += (hz * seek_time(head, block)).to_u64()
+                let after = ((now + ticks) / CPU_HZ).to_f64()
+                ticks = fma64(hz, spin_time(block, after), ticks.to_f64()).to_u64()
+            } else {
+                ticks += (hz * raw_read_time(block, ECC)).to_u64()
+            }
+            head = block + ECC
+        }
+        put64(c, D_TIMES + n.to_u64() * 8, now + ticks)
+        n += 1
+        pos += part
+        left -= part
+        block += ECC
+        if left == 0 { break }
+    }
+    // Short hops back within the buffer leave it filling as it was.
+    if !(block - lo <= ECC * 2 && lo != hi) {
+        let start = if block >= hi { block } else { hi }
+        let end = block + AHEAD - ECC * 2
+        if sought { end = std.num.max(end, first + AHEAD) }
+        put64(c, D_BUFSTART, start)
+        put64(c, D_BUFEND, end)
+        put64(c, D_BUFT0, now + ticks)
+        put64(c, D_BUFT1, now + ticks + (hz * raw_read_time(start, end - start)).to_u64())
+    }
+    put(c, D_READN, n)
+    put(c, D_READK, 0)
+    put(c, D_READTO, r32(c, 0x6014))
+    put(c, D_READLEFT, len.to_u32())
+    put64(c, D_READAT, at)
+    end_slice(c)
+    0
+}
+
+/// Ends the running command with the DISR bit `bit`.
+fn di_finish(c: Cpu, bit: u32) needs { std.Unsafe } {
+    if bit == TC {
+        w32(c, 0x6014, r32(c, 0x6014) + r32(c, 0x6018))
+        w32(c, 0x6018, 0)
+    }
+    if (r32(c, 0x601C) & 1) != 0 {
+        w32(c, 0x601C, r32(c, 0x601C) & ~1u32)
+        w32(c, 0x6000, r32(c, 0x6000) | bit)
+        di_irq(c)
+    }
+}
+
+@overflow(wrap)
+fn di_chunk(c: Cpu) needs { std.Unsafe } {
+    let k = get(c, D_READK)
+    let at = get64(c, D_READAT)
+    let left = get(c, D_READLEFT)
+    let part = std.num.min((ECC - at % ECC).to_u32(), left)
+    let last = k + 1 == get(c, D_READN)
+    let to = get(c, D_READTO)
+    let ok = (to & 0x03FF_FFFF) + part <= RAM_SIZE && blob_read(c, at, part.to_u64(), phys(c, to))
+    if !ok { put(c, D_ERR, 0x31100) }
+    put(c, D_READK, if last { 0 } else { k + 1 })
+    if last { put(c, D_READN, 0) }
+    put64(c, D_READAT, at + part.to_u64())
+    put(c, D_READTO, to + part)
+    put(c, D_READLEFT, left - part)
+    if last {
+        di_finish(c, if ok { TC } else { DE })
+    } else if ok {
+        w32(c, 0x6014, r32(c, 0x6014) + part)
+        w32(c, 0x6018, r32(c, 0x6018) - part)
+    }
+}
+
+// ---- Streamed audio ----------------------------------------------------------------------------------
+
+@overflow(wrap)
+fn dtk_sample(c: Cpu, nibble: u32, q: u32, h: u64) -> i32 needs { std.Unsafe } {
+    let h1 = get(c, h).to_i32()
+    let h2 = get(c, h + 4).to_i32()
+    let p: i32 = match q >> 4 {
+        1 => h1 * 0x3C,
+        2 => h1 * 0x73 - h2 * 0x34,
+        3 => h1 * 0x62 - h2 * 0x37,
+        _ => 0,
+    }
+    p = std.num.max(std.num.min((p + 0x20) >> 6, 0x1F_FFFF), -0x20_0000)
+    let s = (nibble << 28).to_i32() >> 16
+    let cur = ((s >> (q & 15).to_i32()) << 6) + p
+    put(c, h + 4, h1.to_u32())
+    put(c, h, cur.to_u32())
+    std.num.max(std.num.min(cur >> 6, 0x7FFF), -0x8000)
+}
+/// Applies a volume register (0-255) to a sample.
+@overflow(wrap)
+fn scale(s: i32, vol: u32) -> u32 { (s * (vol + (vol >> 7)).to_i32() / 256).to_u32() & 0xFFFF }
+
+/// Plays the streamed blocks that are due and lines up the next ones.
+@overflow(wrap)
+fn dtk_step(c: Cpu) needs { std.Unsafe } {
+    let len = get(c, D_DTKLEN)
+    let buf: u64 = c.st + D + 0x200
+    let blocks = get(c, D_BLOCKS)
+    if len != 0 && !blob_read(c, get64(c, D_DTKAT), len.to_u64(), buf) { len = 0 }
+    let at = get(c, D_FRAMES)
+    let vol = r32(c, 0x6C04)
+    for b in 0..blocks {
+        let p = buf + (b * 32).to_u64()
+        for k in 0..28u32 {
+            let w: u32 = 0
+            if (b + 1) * 32 <= len {
+                let v = ld8(p + 4 + k.to_u64()).to_u32()
+                let right = dtk_sample(c, v & 15, ld8(p).to_u32(), D_HIST)
+                let left = dtk_sample(c, v >> 4, ld8(p + 1).to_u32(), D_HIST + 8)
+                w = scale(left, vol & 0xFF) | scale(right, vol >> 8 & 0xFF) << 16
+            }
+            st32(c.st + D_RING + ((at + b * 28 + k) % D_CAP).to_u64() * 4, w)
+        }
+    }
+    put(c, D_FRAMES, at + blocks * 28)
+    let most: u32 = if (get(c, A_AICR) & 2) != 0 { 6 } else { 4 }
+    let n = most
+    put(c, D_DTKLEN, 0)
+    if get(c, D_STREAM) != 0 && (get(c, A_AICR) & 1) != 0 {
+        put64(c, D_DTKAT, get64(c, D_AUDIOAT))
+        n = 0
+        while n < most {
+            if get64(c, D_AUDIOAT) >= get64(c, D_TRACK) + get(c, D_TRACKLEN).to_u64() {
+                let next = get64(c, D_NEXT)
+                put64(c, D_AUDIOAT, next)
+                put64(c, D_TRACK, next)
+                put(c, D_TRACKLEN, get(c, D_NEXTLEN))
+                if get(c, D_LASTTRACK) != 0 {
+                    put(c, D_LASTTRACK, 0)
+                    put(c, D_STREAM, 0)
+                    break
+                }
+                for k in 0..4u64 { put(c, D_HIST + k * 4, 0) }
+            }
+            put64(c, D_AUDIOAT, get64(c, D_AUDIOAT) + 32)
+            n += 1
+        }
+        put(c, D_DTKLEN, n * 32)
+    }
+    put(c, D_BLOCKS, n)
+    put64(c, D_TDTK, get64(c, D_TDTK) + (n * 28).to_u64() * ai_period(c))
+}
+
+/// Runs everything due and returns the cycles until the next event.
+@overflow(wrap)
+pub fn di_poll(c: Cpu, now: u64) -> u64 needs { std.Unsafe } {
+    let next = now + MAX_SLICE
+    let t = get64(c, D_TCMD)
+    if t != 0 {
+        if now >= t {
+            put64(c, D_TCMD, 0)
+            di_finish(c, get(c, D_CMDINT))
+        } else if t < next {
+            next = t
+        }
+    }
+    while get(c, D_READN) != 0 {
+        let due = get64(c, D_TIMES + get(c, D_READK).to_u64() * 8)
+        if now < due {
+            if due < next { next = due }
+            break
+        }
+        di_chunk(c)
+    }
+    for _ in 0..4u32 {
+        if now < get64(c, D_TDTK) { break }
+        dtk_step(c)
+    }
+    if get64(c, D_TDTK) < next { next = get64(c, D_TDTK) }
+    if next > now { next - now } else { 1 }
+}

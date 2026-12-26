@@ -1,0 +1,94 @@
+/// Runs the JIT and the interpreter side by side, one guest block at a time, and stops at the first
+/// difference in architectural state.
+namespace gekko
+
+fn differs(a: Cpu, b: Cpu, block: u32, n: u32) -> bool needs { std.Unsafe, std.sys.Stdio } {
+    let bad = false
+    for r in 0..32u32 {
+        if gpr(a, r) != gpr(b, r) {
+            std.sys.Stdio.eprintln("r$r jit ${hex(gpr(a, r).to_u64())} interp ${hex(gpr(b, r).to_u64())}")
+            bad = true
+        }
+    }
+    for r in 0..64u64 {
+        let x = get64(a, O_PS + r * 8)
+        let y = get64(b, O_PS + r * 8)
+        // NaN payloads may differ, as they do in Dolphin's JIT.
+        let nan = (x << 1) > 0xFFE0_0000_0000_0000 && (y << 1) > 0xFFE0_0000_0000_0000
+        if x != y && !nan {
+            std.sys.Stdio.eprintln("f${r / 2}.ps${r % 2} jit ${hex(x)} interp ${hex(y)}")
+            bad = true
+        }
+    }
+    let names = ["pc", "ca", "xer", "lr", "ctr", "msr"]
+    let at = [O_PC, O_CA, O_XER, O_LR, O_CTR, O_MSR]
+    for k in 0..names.len() {
+        if get(a, at[k]) != get(b, at[k]) {
+            std.sys.Stdio.eprintln("${names[k]} jit ${hex(get(a, at[k]).to_u64())} interp ${hex(get(b, at[k]).to_u64())}")
+            bad = true
+        }
+    }
+    if cr_all(a) != cr_all(b) {
+        std.sys.Stdio.eprintln("cr jit ${hex(cr_all(a).to_u64())} interp ${hex(cr_all(b).to_u64())}")
+        bad = true
+    }
+    if bad {
+        std.sys.Stdio.eprintln("in block ${hex(block.to_u64())}, $n instructions:")
+        for k in 0..n { std.sys.Stdio.eprintln("  ${hex((block + k * 4).to_u64())} ${hex(ld32(host(b, block + k * 4)).swap_bytes().to_u64())}") }
+    }
+    bad
+}
+
+fn hex(v: u64) -> str {
+    let out = ""
+    let k: u64 = if v >> 32 != 0 { 64 } else { 32 }
+    while k > 0 {
+        k -= 4
+        let d = v >> k & 15
+        out = "${out}${"0123456789abcdef"[d..d + 1]}"
+    }
+    out
+}
+
+@overflow(wrap)
+fn ram_differs(a: Cpu, b: Cpu) -> bool needs { std.Unsafe, std.sys.Stdio } {
+    let k: u64 = 0
+    while k < RAM_SIZE.to_u64() {
+        if ld64(a.mem + k) != ld64(b.mem + k) {
+            std.sys.Stdio.eprintln("ram at ${hex(k)} jit ${hex(ld64(a.mem + k))} interp ${hex(ld64(b.mem + k))}")
+            return true
+        }
+        k += 8
+    }
+    false
+}
+
+/// Compares `blocks` guest blocks; true when nothing differed. `b` must start identical to the JIT's machine.
+@overflow(wrap)
+pub fn lockstep(mut j: Jit, b: Cpu, blocks: u64) -> bool needs { std.Unsafe, Host, Code, std.sys.Stdio, Pool } {
+    let a = j.c
+    let done: u64 = 0
+    while done < blocks && get(a, O_STOP) == 0 {
+        for c in [a, b] {
+            next_slice(c)
+            put(c, O_SLICE, 1)
+            put(c, O_DOWN, 1)
+        }
+        if get(a, O_FLUSH) != 0 || j.p - j.base > CODE_SIZE - 0x10_0000 { reset(mut j) }
+        let pc = get(a, O_PC)
+        enter(mut j)
+        let used = get(a, O_SLICE) - get(a, O_DOWN)
+        // Both sides see the clock stand still inside a block.
+        for _ in 0..used {
+            put(b, O_SLICE, 1)
+            put(b, O_DOWN, 1)
+            step(b)
+        }
+        put(b, O_SLICE, get(a, O_SLICE))
+        put(b, O_DOWN, get(a, O_DOWN))
+        done += 1
+        if differs(a, b, pc, used) { return false }
+        if done % 0x40000 == 0 && ram_differs(a, b) { return false }
+    }
+    !ram_differs(a, b)
+}

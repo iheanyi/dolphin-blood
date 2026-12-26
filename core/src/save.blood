@@ -1,0 +1,106 @@
+/// Save states: everything the machine is, except what belongs to this run of the emulator (compiled
+/// code, the open disc image and the memory card files).
+///
+/// The format is only for the version of the emulator that wrote it, so it carries a version number.
+namespace gekko
+
+const SAVE_MAGIC: u64 = 0x3130_5354_4254_4447 // "GDBTST01"
+const SAVE_VERSION: u64 = 2
+const PAGE: u64 = 0x1000
+
+/// Parts of the state block that hold host addresses: (offset, length).
+const HOST_PARTS: [(u64, u64); 7] = [(O_TABLE, 8), (O_CB, 24), (G_CACHE, 8), (G_QUEUE, 8), (DISC, 0x100), (M, 16), (M + 256, 16)]
+
+fn page_empty(p: u64) -> bool needs { std.Unsafe } {
+    for k in 0..PAGE / 8 { if ld64(p + k * 8) != 0 { return false } }
+    true
+}
+
+/// Writes `n` bytes as a map of the pages that aren't blank, then those pages.
+@overflow(wrap)
+fn save_pages(mut out: Vec<u8>, p: u64, n: u64) needs { std.Unsafe } {
+    let at: u64 = 0
+    while at < n {
+        if page_empty(p + at) {
+            out.push(0)
+        } else {
+            out.push(1)
+            for b in bytes_at(p + at, PAGE) { out.push(b) }
+        }
+        at += PAGE
+    }
+}
+/// Reads what `save_pages` wrote; returns the position after it, or nothing if the data ran out.
+@overflow(wrap)
+fn load_pages(b: [u8], from: u64, p: u64, n: u64) -> Option<u64> needs { std.Unsafe } {
+    let k = from
+    let at: u64 = 0
+    while at < n {
+        if k >= b.len() { return .None }
+        k += 1
+        if b[k - 1] == 0 {
+            for i in 0..PAGE / 8 { st64(p + at + i * 8, 0) }
+        } else {
+            if k + PAGE > b.len() { return .None }
+            for i in 0..PAGE { st8(p + at + i, b[k + i]) }
+            k += PAGE
+        }
+        at += PAGE
+    }
+    .Some(k)
+}
+
+/// Which disc is in, so a state isn't loaded into another game.
+fn disc_name(c: Cpu) -> u64 needs { std.Unsafe } {
+    if !has_disc(c) { return 0 }
+    let p = c.st + DISC + 0x100 - 8 // unused tail of the disc header area
+    if !blob_read(c, 0, 8, p) { return 0 }
+    ld64(p)
+}
+
+/// The machine as bytes. Call between slices.
+pub fn save_state(c: Cpu) -> Vec<u8> needs { std.Unsafe, Pool } {
+    gpu_finish(c)
+    let out: Vec<u8> = []
+    for v in [SAVE_MAGIC, SAVE_VERSION, disc_name(c)] { for k in 0..8u64 { out.push((v >> (k * 8)).to_u8()) } }
+    save_pages(mut out, c.st, STATE_SIZE)
+    save_pages(mut out, c.mem, RAM_SIZE.to_u64())
+    save_pages(mut out, c.mem + 0xE000_0000, 0x4000)
+    out
+}
+
+/// Restores a machine from `save_state`'s bytes. The same disc must be in. A damaged file leaves the
+/// machine unusable, a wrong one leaves it alone.
+@overflow(wrap)
+pub fn load_state(c: Cpu, b: [u8]) -> bool needs { std.Unsafe, Pool } {
+    if b.len() < 24 { return false }
+    let head = [0u64; 3]
+    for k in 0..24u64 { head[k / 8] |= b[k].to_u64() << (k % 8 * 8) }
+    if head[0] != SAVE_MAGIC || head[1] != SAVE_VERSION || head[2] != disc_name(c) { return false }
+    gpu_finish(c)
+    let kept: Vec<u8> = []
+    for h in HOST_PARTS { for v in bytes_at(c.st + h.0, h.1) { kept.push(v) } }
+    let k = load_pages(b, 24, c.st, STATE_SIZE)
+    if k is .Some(n) { k = load_pages(b, n, c.mem, RAM_SIZE.to_u64()) }
+    if k is .Some(n) { k = load_pages(b, n, c.mem + 0xE000_0000, 0x4000) }
+    let from: u64 = 0
+    for h in HOST_PARTS {
+        for i in 0..h.1 { st8(c.st + h.0 + i, kept[from + i]) }
+        from += h.1
+    }
+    put(c, O_LINK, 0)
+    gx_dirty(c)
+    for k in 0..16u64 { put64(c, R_SEEN + k * 8, 0) }
+    cache_stale(c)
+    put(c, O_FLUSH, 1)
+    k is .Some(_)
+}
+
+/// Checksum of guest memory and the processor's registers.
+@overflow(wrap)
+pub fn state_hash(c: Cpu) -> u64 needs { std.Unsafe } {
+    let h: u64 = 0xCBF2_9CE4_8422_2325
+    for k in 0..RAM_SIZE.to_u64() / 8 { h = (h ^ ld64(c.mem + k * 8)) * 0x100_0000_01B3 ^ h >> 29 }
+    for k in 0..O_SPR / 8 { if k * 8 < O_TABLE { h = (h ^ ld64(c.st + k * 8)) * 0x100_0000_01B3 ^ h >> 29 } }
+    h
+}

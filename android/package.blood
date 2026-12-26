@@ -1,0 +1,11 @@
+/// The Android app's native library: the machine's run loop, and the window, sound and input glue.
+Package {
+    name: "droid"
+    src: "src"
+    entry: "droid"
+    deps: [Dep { name: "gekko", source: .Path { path: "../core" }, allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["front_*", "gekko_*", "JNI_OnLoad", "@indirect"]
+        common: Link { libs: ["android", "aaudio", "log"], c_sources: ["csrc/front.c"], c_flags: ["-std=gnu11", "-O3"] }
+    }
+}

@@ -1,0 +1,302 @@
+/// The CPU's side of audio: DSP mailboxes and control, auxiliary memory transfers, the DMA that
+/// feeds the speakers, and the streaming interface's sample counter.
+namespace gekko
+
+const INT_AI: u32 = 0x20
+
+const A: u64 = DSP + 0x800
+const A_CTRL: u64 = A // interrupt flags and masks of 0x500A; the DSP keeps the other bits
+const A_SLICE: u64 = A + 4 // CPU cycles the DSP may still run
+const A_TDSP: u64 = A + 8 // u64 cycle of the next DSP slice
+const A_TDMA: u64 = A + 16 // u64 cycle of the next speaker block
+const A_TAID: u64 = A + 24 // u64 cycle of the interrupt that follows starting the speaker DMA, or 0
+const A_TARAM: u64 = A + 32 // u64 cycle at which an ARAM transfer reports completion, or 0
+const A_TAI: u64 = A + 40 // u64 cycle of the next streaming counter update, or 0
+const A_AILAST: u64 = A + 48 // u64 cycle of the last one
+const A_CUR: u64 = A + 56 // speaker DMA position
+const A_LEFT: u64 = A + 60 // and blocks left
+pub const A_FRAMES: u64 = A + 64 // stereo frames sent to the speakers since power on
+pub const A_RING: u64 = 0xC2_0000 // the last A_CAP of them: i16 left, i16 right
+pub const A_CAP: u32 = 0x1_0000
+
+const DSP_PERIOD: u64 = 12600
+/// CPU cycles between mailbox polls that let the DSP catch up.
+const MAIL_SLICE: u32 = 72
+
+pub fn audio_reset(c: Cpu) needs { std.Unsafe } {
+    dsp_power_on(c)
+    w16(c, 0x5016, 1)
+    w16(c, 0x501A, 156)
+    put64(c, A_TDMA, dma_period(c))
+}
+
+/// Cycles per 8 frames sent to the speakers.
+fn dma_period(c: Cpu) -> u64 needs { std.Unsafe } { if speaker_rate(c) == 32000 { 121392 } else { 80928 } }
+/// Nominal speaker DMA rate in Hz.
+pub fn speaker_rate(c: Cpu) -> u32 needs { std.Unsafe } { if (get(c, A_AICR) & 0x40) != 0 { 32000 } else { 48000 } }
+/// Nominal rate in Hz of audio streamed from the disc.
+pub fn stream_rate(c: Cpu) -> u32 needs { std.Unsafe } { if ai_period(c) == 10116 { 48000 } else { 32000 } }
+/// Cycles per streaming sample.
+fn ai_period(c: Cpu) -> u64 needs { std.Unsafe } { if (get(c, A_AICR) & 2) != 0 { 10116 } else { 15174 } }
+
+fn dsp_irq(c: Cpu) needs { std.Unsafe } {
+    let v = get(c, A_CTRL)
+    set_cause(c, INT_DSP, (v >> 1 & v & 0xA8) != 0)
+}
+/// Raises DSP (0x80), ARAM (0x20) or speaker DMA (0x08) interrupts.
+pub fn dsp_raise(c: Cpu, bits: u32) needs { std.Unsafe } {
+    put(c, A_CTRL, get(c, A_CTRL) | bits)
+    dsp_irq(c)
+}
+
+/// Lets the DSP use part of its slice early, so a CPU spinning on a mailbox sees progress.
+@overflow(wrap)
+fn mail_catch_up(c: Cpu) needs { std.Unsafe } {
+    let s = get(c, A_SLICE)
+    if s > MAIL_SLICE {
+        dsp_run(c, MAIL_SLICE / 6)
+        put(c, A_SLICE, s - MAIL_SLICE)
+    }
+}
+
+fn audio_read16(c: Cpu, o: u32) -> u32 needs { std.Unsafe } {
+    match o {
+        0x5000 => {
+            mail_catch_up(c)
+            mail_high(c.st, 0)
+        }
+        0x5002 => mail_low(c.st, 0),
+        0x5004 => {
+            mail_catch_up(c)
+            mail_high(c.st, 1)
+        }
+        0x5006 => mail_low(c.st, 1),
+        0x500A => get(c, A_CTRL) & ~0xC07u32 | dsp_control_bits(c),
+        0x503A => {
+            let n = get(c, A_LEFT)
+            if n > 0 { n - 1 } else { 0 }
+        }
+        _ => r16(c, o),
+    }
+}
+@overflow(wrap)
+pub fn audio_read(c: Cpu, o: u32, n: u32) -> u32 needs { std.Unsafe } {
+    if n == 4 {
+        let hi = audio_read16(c, o)
+        return hi << 16 | audio_read16(c, o + 2)
+    }
+    let v = audio_read16(c, o & 0xFFFE)
+    if n == 2 { v } else if (o & 1) != 0 { v & 0xFF } else { v >> 8 }
+}
+
+@overflow(wrap)
+fn audio_write16(c: Cpu, o: u32, v: u32) needs { std.Unsafe } {
+    match o {
+        0x5000 => set_mail_high(c.st, 0, v),
+        0x5002 => set_mail_low(c.st, 0, v),
+        0x500A => {
+            dsp_set_control(c, v)
+            if (v & 1) != 0 { w16(c, 0x5036, 0) }
+            let old = get(c, A_CTRL)
+            put(c, A_CTRL, old & 0x200 | v & 0x150 | old & 0xA8 & ~v)
+            dsp_irq(c)
+        }
+        0x5012 => w16(c, o, v & 0x7F),
+        0x501A => w16(c, o, v & 0x7FF),
+        0x5020 | 0x5024 | 0x5030 => w16(c, o, v & 0x3FF),
+        0x5022 | 0x5026 | 0x5032 => w16(c, o, v & 0xFFE0),
+        0x5028 => w16(c, o, v & 0x83FF),
+        0x502A => {
+            w16(c, o, v & 0xFFE0)
+            aram_dma(c)
+        }
+        0x5036 => {
+            let was = r16(c, o)
+            w16(c, o, v)
+            if (was & 0x8000) == 0 && (v & 0x8000) != 0 {
+                put(c, A_CUR, r32(c, 0x5030))
+                put(c, A_LEFT, v & 0x7FFF)
+                put64(c, A_TAID, cycles(c) + 200)
+                end_slice(c)
+            }
+        }
+        _ => (),
+    }
+}
+@overflow(wrap)
+pub fn audio_write(c: Cpu, o: u32, v: u32, n: u32) needs { std.Unsafe } {
+    if n == 4 { audio_write16(c, o, v >> 16) }
+    audio_write16(c, if n == 4 { o + 2 } else { o & 0xFFFE }, v & 0xFFFF)
+}
+
+/// Copies between main and auxiliary memory at once; the interrupt follows after the real delay.
+@overflow(wrap)
+fn aram_dma(c: Cpu) needs { std.Unsafe } {
+    let mm = r32(c, 0x5020)
+    let ar = r32(c, 0x5024)
+    let cnt = r32(c, 0x5028)
+    let n = cnt & 0x7FFF_FFFF
+    put(c, A_CTRL, get(c, A_CTRL) | 0x200)
+    put64(c, A_TARAM, cycles(c) + (n / 32 * 246).to_u64())
+    end_slice(c)
+    // Nothing answers above the 16 MiB of memory (the high-speed port is empty).
+    if ar < ARAM_SIZE {
+        let wide = (r16(c, 0x5012) & 15) == 4
+        for k in 0..n / 8 {
+            let off = k * 8
+            let p = phys(c, mm + off)
+            let q = c.st + ARAM + (ar + off & (ARAM_SIZE - 1)).to_u64()
+            if (cnt >> 31) != 0 {
+                st64(p, ld64(q))
+            } else {
+                st64(q, ld64(p))
+                if wide && ar + off < 0x40_0000 { st64(q + 0x40_0000, ld64(p)) }
+            }
+        }
+    }
+    w32(c, 0x5020, mm + n)
+    w32(c, 0x5024, ar + n)
+    w32(c, 0x5028, cnt & 0x8000_0000)
+}
+
+/// Sends 8 frames to the speakers.
+@overflow(wrap)
+fn speaker_block(c: Cpu) needs { std.Unsafe } {
+    let at = get(c, A_FRAMES)
+    let ctl = r16(c, 0x5036)
+    let on = (ctl & 0x8000) != 0
+    let src = phys(c, get(c, A_CUR))
+    for k in 0..8u32 {
+        // Main memory holds big-endian right, left pairs.
+        let w = if on { ld32(src + k.to_u64() * 4).swap_bytes() } else { 0 }
+        st32(c.st + A_RING + ((at + k) % A_CAP).to_u64() * 4, w)
+    }
+    put(c, A_FRAMES, at + 8)
+    if !on { return }
+    let left = get(c, A_LEFT)
+    if left != 0 {
+        left -= 1
+        put(c, A_CUR, get(c, A_CUR) + 32)
+    }
+    if left == 0 {
+        put(c, A_CUR, r32(c, 0x5030))
+        left = ctl & 0x7FFF
+        dsp_raise(c, 0x08)
+    }
+    put(c, A_LEFT, left)
+}
+
+// ---- Streaming interface (0x6C00) ----------------------------------------------------------------------
+
+const A_AICR: u64 = A + 68
+
+fn ai_irq(c: Cpu) needs { std.Unsafe } { set_cause(c, INT_AI, (get(c, A_AICR) >> 1 & get(c, A_AICR) & 4) != 0) }
+
+/// Schedules the next look at the sample counter: at the interrupt, or a second away at most.
+@overflow(wrap)
+fn ai_schedule(c: Cpu, now: u64) needs { std.Unsafe } {
+    let per = ai_period(c)
+    let left = per * (r32(c, 0x6C0C) - r32(c, 0x6C08)).to_u64()
+    let sec: u64 = 485_999_892
+    put64(c, A_TAI, now + (if left == 0 || left > sec { sec } else { left }))
+    end_slice(c)
+}
+
+pub fn ai_read(c: Cpu, o: u32) -> u32 needs { std.Unsafe } {
+    match o {
+        0x6C00 => get(c, A_AICR),
+        0x6C08 => {
+            let last = get64(c, A_AILAST)
+            let ran = if (get(c, A_AICR) & 1) != 0 { cycles(c) - last } else { last }
+            r32(c, o) + (ran / ai_period(c)).to_u32()
+        }
+        _ => r32(c, o),
+    }
+}
+@overflow(wrap)
+pub fn ai_write(c: Cpu, o: u32, v: u32) needs { std.Unsafe } {
+    let now = cycles(c)
+    match o {
+        0x6C00 => {
+            let old = get(c, A_AICR)
+            // Bits: 0 playing, 1 stream rate, 2 interrupt mask, 3 interrupt, 4 interrupt valid,
+            // 5 counter reset, 6 speaker rate.
+            put(c, A_AICR, v & 0x57 | old & 8 & ~v)
+            if ((old ^ v) & 1) != 0 {
+                put64(c, A_AILAST, now)
+                ai_schedule(c, now)
+            }
+            if (v & 0x20) != 0 {
+                w32(c, 0x6C08, 0)
+                put64(c, A_AILAST, now)
+            }
+            ai_irq(c)
+        }
+        0x6C08 => {
+            w32(c, o, v)
+            put64(c, A_AILAST, now)
+            ai_schedule(c, now)
+        }
+        0x6C0C => {
+            w32(c, o, v)
+            ai_schedule(c, now)
+        }
+        _ => w32(c, o, v),
+    }
+}
+@overflow(wrap)
+fn ai_update(c: Cpu, now: u64) needs { std.Unsafe } {
+    put64(c, A_TAI, 0)
+    if (get(c, A_AICR) & 1) == 0 { return }
+    let per = ai_period(c)
+    let ran = now - get64(c, A_AILAST)
+    if ran > per {
+        let n = (ran / per).to_u32()
+        put64(c, A_AILAST, get64(c, A_AILAST) + n.to_u64() * per)
+        let first = r32(c, 0x6C08) + 1
+        let last = r32(c, 0x6C08) + n
+        w32(c, 0x6C08, last)
+        if r32(c, 0x6C0C) - first <= last - first {
+            put(c, A_AICR, get(c, A_AICR) | 8)
+            ai_irq(c)
+        }
+    }
+    ai_schedule(c, now)
+}
+
+// ---- Events ----------------------------------------------------------------------------------------------
+
+/// Runs everything due and returns the cycles until the next event.
+@overflow(wrap)
+pub fn audio_poll(c: Cpu, now: u64) -> u64 needs { std.Unsafe } {
+    let t = get64(c, A_TARAM)
+    if t != 0 && now >= t {
+        put64(c, A_TARAM, 0)
+        put(c, A_CTRL, get(c, A_CTRL) & ~0x200u32)
+        dsp_raise(c, 0x20)
+    }
+    t = get64(c, A_TAID)
+    if t != 0 && now >= t {
+        put64(c, A_TAID, 0)
+        dsp_raise(c, 0x08)
+    }
+    while now >= get64(c, A_TDMA) {
+        speaker_block(c)
+        put64(c, A_TDMA, get64(c, A_TDMA) + dma_period(c))
+    }
+    while now >= get64(c, A_TDSP) {
+        let due = get64(c, A_TDSP)
+        let s = get(c, A_SLICE)
+        dsp_run(c, s / 6)
+        put(c, A_SLICE, s % 6 + (DSP_PERIOD - std.num.min(now - due, DSP_PERIOD)).to_u32())
+        put64(c, A_TDSP, due + DSP_PERIOD)
+    }
+    t = get64(c, A_TAI)
+    if t != 0 && now >= t { ai_update(c, now) }
+    let next = std.num.min(get64(c, A_TDSP), get64(c, A_TDMA))
+    for at in [A_TARAM, A_TAID, A_TAI] {
+        let x = get64(c, at)
+        if x != 0 && x < next { next = x }
+    }
+    if next > now { next - now } else { 1 }
+}

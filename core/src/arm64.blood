@@ -1,0 +1,143 @@
+/// ARM64 instruction encoders. Each returns one instruction word; register arguments are numbers.
+namespace gekko.a64
+
+pub const EQ: u32 = 0
+pub const NE: u32 = 1
+pub const MI: u32 = 4
+pub const PL: u32 = 5
+pub const VS: u32 = 6
+pub const VC: u32 = 7
+pub const LS: u32 = 9
+pub const GE: u32 = 10
+pub const LT: u32 = 11
+pub const GT: u32 = 12
+pub const LE: u32 = 13
+pub const X: u32 = 0x8000_0000 // or into a W-form word for its X form
+pub const ZR: u32 = 31
+
+@inline pub fn r3(op: u32, d: u32, n: u32, m: u32) -> u32 { op | m << 16 | n << 5 | d }
+@inline pub fn r2(op: u32, d: u32, n: u32) -> u32 { op | n << 5 | d }
+@inline pub fn r4(op: u32, d: u32, n: u32, m: u32, a: u32) -> u32 { op | m << 16 | a << 10 | n << 5 | d }
+/// Immediate add/sub family; `v` must be below 4096.
+@inline pub fn imm12(op: u32, d: u32, n: u32, v: u32) -> u32 { op | v << 10 | n << 5 | d }
+@inline pub fn sh12(op: u32, d: u32, n: u32, v: u32) -> u32 { op | 1 << 22 | v << 10 | n << 5 | d }
+
+pub const ADDI: u32 = 0x1100_0000
+pub const ADDSI: u32 = 0x3100_0000
+pub const SUBI: u32 = 0x5100_0000
+pub const SUBSI: u32 = 0x7100_0000
+pub const ADD: u32 = 0x0B00_0000
+pub const ADDS: u32 = 0x2B00_0000
+pub const SUB: u32 = 0x4B00_0000
+pub const SUBS: u32 = 0x6B00_0000
+pub const ADCS: u32 = 0x3A00_0000
+pub const AND: u32 = 0x0A00_0000
+pub const BIC: u32 = 0x0A20_0000
+pub const ORR: u32 = 0x2A00_0000
+pub const ORN: u32 = 0x2A20_0000
+pub const EOR: u32 = 0x4A00_0000
+pub const EON: u32 = 0x4A20_0000
+pub const LSLV: u32 = 0x9AC0_2000 // X form: a 6-bit PowerPC shift count needs no fix-up
+pub const LSRV: u32 = 0x9AC0_2400
+pub const RORV: u32 = 0x1AC0_2C00
+pub const MUL: u32 = 0x1B00_7C00
+pub const SMULL: u32 = 0x9B20_7C00
+pub const UMULL: u32 = 0x9BA0_7C00
+pub const SDIV: u32 = 0x1AC0_0C00
+pub const UDIV: u32 = 0x1AC0_0800
+pub const CLZ: u32 = 0x5AC0_1000
+pub const REV: u32 = 0x5AC0_0800
+pub const REV16: u32 = 0x5AC0_0400
+pub const SXTB: u32 = 0x1300_1C00
+pub const SXTH: u32 = 0x1300_3C00
+pub const SXTW: u32 = 0x9340_7C00
+pub const RET: u32 = 0xD65F_03C0
+
+@inline pub fn mov(d: u32, n: u32) -> u32 { r3(ORR, d, ZR, n) }
+@inline pub fn movz(d: u32, v: u32) -> u32 { 0x5280_0000 | v << 5 | d }
+@inline pub fn movk16(d: u32, v: u32) -> u32 { 0x72A0_0000 | v << 5 | d }
+@inline pub fn ror(d: u32, n: u32, s: u32) -> u32 { 0x1380_0000 | n << 16 | s << 10 | n << 5 | d }
+@inline pub fn ubfm(d: u32, n: u32, immr: u32, imms: u32) -> u32 { 0x5300_0000 | immr << 16 | imms << 10 | n << 5 | d }
+@inline pub fn bfm(d: u32, n: u32, immr: u32, imms: u32) -> u32 { 0x3300_0000 | immr << 16 | imms << 10 | n << 5 | d }
+@inline pub fn asr(d: u32, n: u32, s: u32) -> u32 { 0x1300_7C00 | s << 16 | n << 5 | d }
+@inline pub fn lsr_x(d: u32, n: u32, s: u32) -> u32 { 0xD340_FC00 | s << 16 | n << 5 | d }
+@inline pub fn cset(d: u32, cond: u32) -> u32 { 0x1A9F_07E0 | (cond ^ 1) << 12 | d }
+
+/// `N:immr:imms` for a 32-bit mask made of one run of ones (possibly wrapping), else none.
+@overflow(wrap)
+pub fn bitmask(m: u32) -> Option<u32> {
+    if m == 0 || m == 0xFFFF_FFFF { return .None }
+    let ones = m.popcount()
+    let r: u32 = 0
+    while r < 32 {
+        if (0xFFFF_FFFFu32 >> (32 - ones)).rotate_right(r) == m { return .Some(r << 16 | (ones - 1) << 10) }
+        r += 1
+    }
+    .None
+}
+pub const ANDI: u32 = 0x1200_0000
+pub const ORRI: u32 = 0x3200_0000
+pub const EORI: u32 = 0x5200_0000
+
+@inline pub fn ldr(t: u32, n: u32, off: u64) -> u32 { 0xB940_0000 | (off >> 2).to_u32() << 10 | n << 5 | t }
+@inline pub fn str(t: u32, n: u32, off: u64) -> u32 { 0xB900_0000 | (off >> 2).to_u32() << 10 | n << 5 | t }
+@inline pub fn ldr_x(t: u32, n: u32, off: u64) -> u32 { 0xF940_0000 | (off >> 3).to_u32() << 10 | n << 5 | t }
+@inline pub fn str_x(t: u32, n: u32, off: u64) -> u32 { 0xF900_0000 | (off >> 3).to_u32() << 10 | n << 5 | t }
+@inline pub fn ldr_d(t: u32, n: u32, off: u64) -> u32 { 0xFD40_0000 | (off >> 3).to_u32() << 10 | n << 5 | t }
+@inline pub fn str_d(t: u32, n: u32, off: u64) -> u32 { 0xFD00_0000 | (off >> 3).to_u32() << 10 | n << 5 | t }
+@inline pub fn ldr_q(t: u32, n: u32, off: u64) -> u32 { 0x3DC0_0000 | (off >> 4).to_u32() << 10 | n << 5 | t }
+@inline pub fn str_q(t: u32, n: u32, off: u64) -> u32 { 0x3D80_0000 | (off >> 4).to_u32() << 10 | n << 5 | t }
+
+@inline pub fn b_cond(cond: u32) -> u32 { 0x5400_0000 | cond }
+@inline pub fn cbz(t: u32) -> u32 { 0x3400_0000 | t }
+@inline pub fn cbnz(t: u32) -> u32 { 0x3500_0000 | t }
+@inline pub fn tbz(t: u32, bit: u32) -> u32 { 0x3600_0000 | (bit >> 5) << 31 | (bit & 31) << 19 | t }
+@inline pub fn tbnz(t: u32, bit: u32) -> u32 { 0x3700_0000 | (bit >> 5) << 31 | (bit & 31) << 19 | t }
+pub const B: u32 = 0x1400_0000
+pub const BL: u32 = 0x9400_0000
+
+/// Fills in the displacement of the branch word `w` at `at` so it reaches `to`.
+@overflow(wrap)
+pub fn aim(w: u32, at: u64, to: u64) -> u32 {
+    let d = ((to - at).to_i64() >> 2).to_u32()
+    if (w & 0x7C00_0000) == 0x1400_0000 { return (w & 0xFC00_0000) | (d & 0x03FF_FFFF) }
+    if (w & 0x7E00_0000) == 0x3600_0000 { return (w & 0xFFF8_001F) | (d & 0x3FFF) << 5 }
+    (w & 0xFF00_001F) | (d & 0x7_FFFF) << 5
+}
+
+// Floating point. D = double scalar, V2S / V2D = two-lane vectors.
+pub const FADD_D: u32 = 0x1E60_2800
+pub const FSUB_D: u32 = 0x1E60_3800
+pub const FMUL_D: u32 = 0x1E60_0800
+pub const FDIV_D: u32 = 0x1E60_1800
+pub const FMADD_D: u32 = 0x1F40_0000
+pub const FNMSUB_D: u32 = 0x1F60_8000
+pub const FNEG_D: u32 = 0x1E61_4000
+pub const FABS_D: u32 = 0x1E60_C000
+pub const FMOV_D: u32 = 0x1E60_4000
+pub const FCMP_D: u32 = 0x1E60_2000
+pub const FCMP_S: u32 = 0x1E20_2000
+pub const FCVT_DS: u32 = 0x1E22_C000 // double from single
+pub const FCVT_SD: u32 = 0x1E62_4000 // single from double
+pub const FCVTL: u32 = 0x0E61_7800 // V2D from V2S
+pub const FCVTN: u32 = 0x0E61_6800 // V2S from V2D
+pub const FCVTZS_WD: u32 = 0x1E78_0000
+pub const FMOV_XD: u32 = 0x9E66_0000
+pub const FMOV_DX: u32 = 0x9E67_0000
+pub const FADD_2S: u32 = 0x0E20_D400
+pub const FSUB_2S: u32 = 0x0EA0_D400
+pub const FMUL_2S: u32 = 0x2E20_DC00
+pub const FDIV_2S: u32 = 0x2E20_FC00
+pub const FMLA_2S: u32 = 0x0E20_CC00
+pub const FNEG_2S: u32 = 0x2EA0_F800
+pub const FABS_2S: u32 = 0x0EA0_F800
+pub const DUP_S0: u32 = 0x0E04_0400
+pub const DUP_S1: u32 = 0x0E0C_0400
+pub const INS_D1_D0: u32 = 0x6E18_0400
+pub const INS_S0_S0: u32 = 0x6E04_0400
+pub const ZIP1_2S: u32 = 0x0E80_3800
+pub const ZIP2_2S: u32 = 0x0E80_7800
+pub const REV32_8B: u32 = 0x2E20_0800
+pub const REV64_8B: u32 = 0x0E20_0800
+@inline pub fn mov_v(d: u32, n: u32) -> u32 { r3(0x4EA0_1C00, d, n, n) }
+@inline pub fn ext4(d: u32, n: u32, m: u32) -> u32 { r3(0x2E00_2000, d, n, m) }

@@ -1,0 +1,169 @@
+/// Draws on several threads. The machine's own thread sets triangles up and queues them; each worker
+/// then fills its share of the framebuffer's rows from all of them, in order, so the result does not
+/// depend on timing. Textures come from the decoded image cache, so the game can move on meanwhile.
+namespace gekko
+
+pub extern service Pool {
+    fn load(p: u64) -> u64 = "host_sync_load";
+    fn store(p: u64, v: u64) = "host_sync_store";
+    fn post(p: u64, v: u64) = "host_pool_post";
+    fn wait(p: u64, seen: u64) = "host_pool_wait";
+    fn pause() = "host_sync_pause";
+    fn start(run: u64, queue: u64, mem: u64, count: u32) -> i32 = "host_pool_start";
+    fn cpus() -> u32 = "host_cpus";
+}
+pub extern service PoolSym { @c_symbol("gekko_work") fn work() -> std.ffi.CFn<fn(u64, u64, u32, u32)>; }
+
+pub const G_QUEUE: u64 = G_WORK + 0x4CA8 // host address of the queue, or 0 to draw on the machine's thread
+
+const Q_TAIL: u64 = 0 // u64 triangles handed to the workers
+const Q_NEXT: u64 = 128 // u64 triangles recorded; only the machine's thread uses it and the next three
+const Q_DONE: u64 = 136 // u64 triangles known to be finished
+const Q_STATE: u64 = 144 // u64 number of the newest copy of the pipeline state
+const Q_COUNT: u64 = 152 // u32 workers
+const Q_HEAD: u64 = 0x400 // u64 triangles finished by each worker, 128 bytes apart
+const Q_USED: u64 = 0x1000 // u64 x STATES: one past the last triangle using each state
+const Q_STATES: u64 = 0x2000
+const STATES: u64 = 128
+const STATE_BYTES: u64 = 0x2000
+const Q_RING: u64 = 0x20_0000
+const RING: u64 = 4096
+const Q_BLOCKS: u64 = 0x50_0000 // each worker's own state block, of which only the GPU's part is used
+const BLOCK: u64 = 0x4_0000
+const MOST: u32 = 8
+const T_STATE: u64 = TRI_SIZE // u64 state number, after the triangle
+const RECORD: u64 = TRI_SIZE + 32
+
+/// What `fill` reads and `raster_begin` writes: (offset, length). Leaves out what one pixel may see of
+/// the ones before it, which belongs to whoever drew them.
+const PIPELINE: [(u64, u64); 11] = [
+    (G_BP, 0x400), (G_XF + 0x101A * 4, 24), (G_TEX, 0x200), (R_IND, 24), (R_IND + 32, 24), (R_IND + 64, 24), (R_IND + 96, 24),
+    (R_SCN, 0x28), (R_STAGE, 0x1000), (R_V + 96, 544), (R_V + V_INIT, 128),
+]
+
+/// Starts `n` workers, or a number that suits this computer if `n` is 0.
+@overflow(wrap)
+pub fn gpu_threads(c: Cpu, n: u32) needs { std.Unsafe, Host, Pool, PoolSym } {
+    let count = if n != 0 { std.num.min(n, MOST) } else { limit(Pool.cpus().to_i32() - 3, 0, 7).to_u32() }
+    if count == 0 { return }
+    let q = Host.zeroed(Q_BLOCKS + BLOCK * count.to_u64())
+    if q == 0 { return }
+    st32(q + Q_COUNT, count)
+    for k in 0..count.to_u64() { clear_tally(Cpu { st: q + Q_BLOCKS + k * BLOCK, mem: 0 }) }
+    if Pool.start(std.ffi.CFn.raw(PoolSym.work()), q, c.mem, count) == 0 { return }
+    put64(c, G_QUEUE, q)
+}
+
+/// Pixel counts and bounding box of a worker that has drawn nothing.
+fn clear_tally(w: Cpu) needs { std.Unsafe } {
+    for k in 0..5u64 { put(w, G_PERF + k * 4, 0) }
+    put(w, G_BBOX, 0xFFFF)
+    put(w, G_BBOX + 4, 0)
+    put(w, G_BBOX + 8, 0xFFFF)
+    put(w, G_BBOX + 12, 0)
+}
+
+/// Copies the pipeline state between a machine or worker and slot `s` of the queue.
+@inline(always)
+fn move_state(w: Cpu, s: u64, save: bool) needs { std.Unsafe } {
+    let at = s
+    for p in PIPELINE {
+        if save { blit(at, w.st + p.0, p.1.to_u32()) } else { blit(w.st + p.0, at, p.1.to_u32()) }
+        at += p.1
+    }
+}
+
+/// Waits until every worker has finished `n` triangles.
+@overflow(wrap)
+fn catch_up(q: u64, n: u64) needs { std.Unsafe, Pool } {
+    if ld64(q + Q_DONE) >= n { return }
+    if ld64(q + Q_TAIL) < n { Pool.post(q + Q_TAIL, ld64(q + Q_NEXT)) }
+    for k in 0..ld32(q + Q_COUNT).to_u64() { while Pool.load(q + Q_HEAD + k * 128) < n { Pool.pause() } }
+    st64(q + Q_DONE, n)
+}
+
+/// Where to record the next triangle.
+@overflow(wrap)
+fn tri_slot(q: u64) -> u64 needs { std.Unsafe, Pool } {
+    let n = ld64(q + Q_NEXT)
+    // When the ring fills up, waiting for a quarter of it keeps the threads from taking turns.
+    if n - ld64(q + Q_DONE) >= RING { catch_up(q, n - RING * 3 / 4) }
+    q + Q_RING + n % RING * RECORD
+}
+
+/// Queues the triangle just recorded, to be drawn with the current pipeline state.
+@overflow(wrap)
+fn tri_push(c: Cpu, q: u64, r: u64) needs { std.Unsafe, Pool } {
+    let n = ld64(q + Q_NEXT) + 1
+    let s = ld64(q + Q_STATE)
+    if get(c, R_FRESH) != 0 {
+        put(c, R_FRESH, 0)
+        s += 1
+        catch_up(q, ld64(q + Q_USED + s % STATES * 8))
+        move_state(c, q + Q_STATES + s % STATES * STATE_BYTES, true)
+        st64(q + Q_STATE, s)
+    }
+    st64(r + T_STATE, s)
+    st64(q + Q_USED + s % STATES * 8, n)
+    st64(q + Q_NEXT, n)
+}
+
+/// Lets the workers start on everything recorded so far.
+@overflow(wrap)
+pub fn gpu_kick(c: Cpu) needs { std.Unsafe, Pool } {
+    let q = get64(c, G_QUEUE)
+    // Waking the workers costs more than a few triangles do.
+    if q != 0 && ld64(q + Q_NEXT) - ld64(q + Q_TAIL) >= 32 { Pool.post(q + Q_TAIL, ld64(q + Q_NEXT)) }
+}
+
+/// Waits for all drawing to finish and collects the workers' pixel counts and bounding boxes.
+@overflow(wrap)
+pub fn gpu_finish(c: Cpu) needs { std.Unsafe, Pool } {
+    let q = get64(c, G_QUEUE)
+    if q == 0 || ld64(q + Q_DONE) == ld64(q + Q_NEXT) { return }
+    catch_up(q, ld64(q + Q_NEXT))
+    for k in 0..ld32(q + Q_COUNT).to_u64() {
+        let w = Cpu { st: q + Q_BLOCKS + k * BLOCK, mem: c.mem }
+        for i in 0..5u64 { put(c, G_PERF + i * 4, get(c, G_PERF + i * 4) + get(w, G_PERF + i * 4)) }
+        for i in [0u64, 8] {
+            put(c, G_BBOX + i, std.num.min(get(c, G_BBOX + i), get(w, G_BBOX + i)))
+            put(c, G_BBOX + i + 4, std.num.max(get(c, G_BBOX + i + 4), get(w, G_BBOX + i + 4)))
+        }
+        clear_tally(w)
+        settle(w)
+        keep_leftovers(c, w)
+    }
+}
+
+@c_fn("gekko_work") @overflow(wrap)
+fn on_work(q: u64, mem: u64, index: u32, count: u32) {
+    provide { std.Unsafe, Pool } {
+        let w = Cpu { st: q + Q_BLOCKS + index.to_u64() * BLOCK, mem }
+        let head = q + Q_HEAD + index.to_u64() * 128
+        let n: u64 = 0
+        let state: u64 = 0
+        let idle: u32 = 0
+        while true {
+            let tail = Pool.load(q + Q_TAIL)
+            if tail == n {
+                idle += 1
+                if idle < 2000 { Pool.pause() } else { Pool.wait(q + Q_TAIL, n) }
+                continue
+            }
+            idle = 0
+            while n != tail {
+                let r = q + Q_RING + n % RING * RECORD
+                if touches(r, index, count) {
+                    if ld64(r + T_STATE) != state {
+                        state = ld64(r + T_STATE)
+                        settle(w)
+                        move_state(w, q + Q_STATES + state % STATES * STATE_BYTES, false)
+                    }
+                    fill(w, r, (n << 1 | 1) << 10, index, count)
+                }
+                n += 1
+                Pool.store(head, n)
+            }
+        }
+    }
+}

@@ -1,0 +1,1079 @@
+/// The GameCube's audio DSP: a 16-bit fixed-point core with 40-bit accumulators, interpreted.
+///
+/// Every main opcode from 0x3000 up carries a parallel load/store. It runs first; its register
+/// writes wait in a short log and land after the main operation, as in Dolphin's interpreter.
+namespace gekko
+
+pub const DSP: u64 = 0xC0_0000
+
+// Register file. The accumulators and product are single 64-bit words over their 16-bit parts.
+const D_AR: u64 = DSP // u16 x 4, then ix, wr and the four stack tops
+const D_IX: u64 = DSP + 8
+const D_WR: u64 = DSP + 16
+const D_ST: u64 = DSP + 24
+const D_CR: u64 = DSP + 32
+const D_SR: u64 = DSP + 34
+const D_PROD: u64 = DSP + 40 // l, m, h, m2
+const D_AX: u64 = DSP + 48 // {l, h} x 2
+const D_AC: u64 = DSP + 56 // i64 x 2, sign-extended from 40 bits
+const D_PC: u64 = DSP + 72
+const D_EXC: u64 = DSP + 76 // pending exceptions, one bit each
+pub const D_CTRL: u64 = DSP + 80
+const D_INITAT: u64 = DSP + 88 // u64 time base at which the init-code flag drops
+const D_SP: u64 = DSP + 96 // u32 x 4 stack pointers
+const D_LOGN: u64 = DSP + 112
+const D_LOG: u64 = DSP + 116 // {u16 register, u16 value} x 4
+const D_MAIL: u64 = DSP + 136 // u32 to the DSP, then from it
+// Accelerator.
+const D_ASTART: u64 = DSP + 144
+const D_AEND: u64 = DSP + 148
+const D_ACUR: u64 = DSP + 152
+const D_AFMT: u64 = DSP + 156
+const D_AGAIN: u64 = DSP + 160
+const D_AYN1: u64 = DSP + 164
+const D_AYN2: u64 = DSP + 168
+const D_APRED: u64 = DSP + 172
+const D_AIN: u64 = DSP + 176
+const D_ASTOP: u64 = DSP + 180
+const D_STACK: u64 = DSP + 0x100 // u16 x 32 x 4
+const D_IFX: u64 = DSP + 0x200 // u16 x 256
+const D_IRAM: u64 = DSP + 0x1000 // u16 x 4096 each
+const D_IROM: u64 = DSP + 0x3000
+const D_DRAM: u64 = DSP + 0x5000
+const D_COEF: u64 = DSP + 0x7000
+const D_FLAGS: u64 = DSP + 0x1_0000 // u8 x 65536: 1 ends a loop, 2 is an idle loop
+pub const ARAM: u64 = 0x100_0000
+pub const ARAM_SIZE: u32 = 0x100_0000
+
+const SR_LZ: u32 = 0x40
+const SR_40: u32 = 0x4000
+
+@inline(always) @overflow(wrap) fn g16(d: u64, off: u64) -> u32 needs { std.Unsafe } { ld16(d + off).to_u32() }
+@inline(always) @overflow(wrap) fn p16(d: u64, off: u64, v: u32) needs { std.Unsafe } { st16(d + off, v.to_u16()) }
+@inline(always) @overflow(wrap) fn g32(d: u64, off: u64) -> u32 needs { std.Unsafe } { ld32(d + off) }
+@inline(always) @overflow(wrap) fn p32(d: u64, off: u64, v: u32) needs { std.Unsafe } { st32(d + off, v) }
+@inline(always) fn s16(v: u32) -> i64 { v.to_u16().to_i16().to_i64() }
+
+// ---- Reset and code analysis ----------------------------------------------------------------------
+
+pub fn dsp_power_on(c: Cpu) needs { std.Unsafe } {
+    let d = c.st
+    for k in 0..4096u64 {
+        p16(d, D_IROM + k * 2, DSP_IROM[k].to_u32())
+        p16(d, D_IRAM + k * 2, 0x21)
+    }
+    for k in 0..2048u64 { p16(d, D_COEF + k * 2, DSP_COEF[k].to_u32()) }
+    p16(d, D_SR, 0xA00)
+    p32(d, D_CTRL, 0x804)
+    dsp_reset(d)
+}
+fn dsp_reset(d: u64) needs { std.Unsafe } {
+    p32(d, D_PC, 0x8000)
+    for k in 0..4u64 { p16(d, D_WR + k * 2, 0xFFFF) }
+    analyze(d)
+}
+
+/// Words taken by an instruction.
+fn words(op: u32) -> u32 {
+    if (op & 0xFFE0) == 0x80 || (op & 0xFFC0) == 0xC0 || (op & 0xFFE0) == 0x60 { return 2 }
+    if (op & 0xFF00) == 0x1600 || (op & 0xFF00) == 0x1100 { return 2 }
+    if (op & 0xFFF0) == 0x290 || (op & 0xFFF0) == 0x2B0 { return 2 }
+    if (op & 0xFE1F) == 0x200 && (op & 0xE0) != 0xE0 { return 2 }
+    1
+}
+
+@inline(always) @overflow(wrap)
+fn imem(d: u64, a: u32) -> u32 needs { std.Unsafe } {
+    let k = (a & 0xFFF).to_u64() * 2
+    match a >> 12 & 15 {
+        0 => g16(d, D_IRAM + k),
+        8 => g16(d, D_IROM + k),
+        _ => 0,
+    }
+}
+
+/// Finds loop ends and mailbox wait loops. A wait loop gives up the rest of its time slice.
+@overflow(wrap)
+fn analyze(d: u64) needs { std.Unsafe } {
+    for k in 0..0x2000u64 { st64(d + D_FLAGS + k * 8, 0) }
+    for start in [0u32, 0x8000u32] {
+        let a = start
+        while a < start + 0x1000 {
+            let op = imem(d, a)
+            let end: u32 = 0x1_0000
+            if (op & 0xFFE0) == 0x60 || (op & 0xFF00) == 0x1100 { end = imem(d, a + 1) }
+            if (op & 0xFFE0) == 0x40 || (op & 0xFF00) == 0x1000 { end = a + 1 & 0xFFFF }
+            if end < 0x1_0000 { flag(d, end, 1) }
+            a += words(op)
+        }
+        for p in start..start + 0x1000 {
+            let w0 = imem(d, p)
+            let w1 = imem(d, p + 1)
+            let w2 = imem(d, p + 2)
+            let w3 = imem(d, p + 3)
+            let idle = match w0 {
+                0x26FC => w2 == 0x8000 && (w1 == 0x02C0 && w3 == 0x029D || w1 == 0x02A0 && w3 == 0x029C),
+                0x27FC => w2 == 0x8000 && (w1 == 0x03C0 && w3 == 0x029D || w1 == 0x03A0 && w3 == 0x029C),
+                0x26FE => w1 == 0x02C0 && w2 == 0x8000 && w3 == 0x029C,
+                0x27FE => w1 == 0x03C0 && w2 == 0x8000 && w3 == 0x029C,
+                0x00DE => w1 == 0xFFFE && w2 == 0x02C0 && w3 == 0x8000 && imem(d, p + 4) == 0x029C,
+                0x00DA => w1 == 0x0352 && w2 == 0x8600 && w3 == 0x0295,
+                _ => false,
+            }
+            if idle { flag(d, p, 2) }
+        }
+    }
+}
+@overflow(wrap)
+fn flag(d: u64, a: u32, bit: u8) needs { std.Unsafe } { st8(d + D_FLAGS + a.to_u64(), ld8(d + D_FLAGS + a.to_u64()) | bit) }
+
+// ---- Running ----------------------------------------------------------------------------------------
+
+/// Runs up to `n` instructions; stops early when halted or waiting for mail.
+@overflow(wrap)
+pub fn dsp_run(c: Cpu, n: u32) needs { std.Unsafe } {
+    let d = c.st
+    let left = n
+    // The first eight run without looking for a wait loop, so that a wait makes progress.
+    let head: u32 = 8
+    while left > 0 {
+        for _ in 0..8u32 {
+            if (g32(d, D_CTRL) & 4) != 0 { return }
+            if head == 0 && (ld8(d + D_FLAGS + g32(d, D_PC).to_u64()) & 2) != 0 { return }
+            dsp_step(c, d)
+            left -= 1
+            if left == 0 { return }
+        }
+        if head != 0 {
+            head = 0
+            continue
+        }
+        for _ in 0..200u32 {
+            dsp_step(c, d)
+            left -= 1
+            if left == 0 { return }
+        }
+    }
+}
+
+@overflow(wrap)
+fn dsp_step(c: Cpu, d: u64) needs { std.Unsafe } {
+    if g32(d, D_EXC) != 0 { take_exception(d) }
+    let op = next_word(d)
+    if op >= 0x3000 {
+        parallel(c, d, if op < 0x4000 { op & 0x7F } else { op & 0xFF })
+        dsp_arith(d, op)
+        let n = g32(d, D_LOGN)
+        for k in 0..n.to_u64() {
+            let e = g32(d, D_LOG + k * 4)
+            set_reg(d, e & 31, e >> 16)
+        }
+        p32(d, D_LOGN, 0)
+    } else {
+        control(c, d, op)
+    }
+    let at = g32(d, D_PC)
+    if at != 0 && (ld8(d + D_FLAGS + (at - 1).to_u64()) & 1) != 0 {
+        let count = g16(d, D_ST + 6)
+        let end = g16(d, D_ST + 4)
+        if end != 0 && count != 0 && at - 1 == end {
+            p16(d, D_ST + 6, count - 1)
+            if count > 1 {
+                p32(d, D_PC, g16(d, D_ST))
+            } else {
+                let _ = pop(d, 0)
+                let _ = pop(d, 2)
+                let _ = pop(d, 3)
+            }
+        }
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn next_word(d: u64) -> u32 needs { std.Unsafe } {
+    let at = g32(d, D_PC)
+    p32(d, D_PC, at + 1 & 0xFFFF)
+    imem(d, at)
+}
+@overflow(wrap) fn skip(d: u64) needs { std.Unsafe } {
+    let at = g32(d, D_PC)
+    p32(d, D_PC, at + words(imem(d, at)) & 0xFFFF)
+}
+
+@overflow(wrap)
+fn push(d: u64, s: u64, v: u32) needs { std.Unsafe } {
+    let at = g32(d, D_SP + s * 4) + 1 & 31
+    p32(d, D_SP + s * 4, at)
+    p16(d, D_STACK + s * 64 + at.to_u64() * 2, g16(d, D_ST + s * 2))
+    p16(d, D_ST + s * 2, v)
+}
+@overflow(wrap)
+fn pop(d: u64, s: u64) -> u32 needs { std.Unsafe } {
+    let v = g16(d, D_ST + s * 2)
+    let at = g32(d, D_SP + s * 4)
+    p16(d, D_ST + s * 2, g16(d, D_STACK + s * 64 + at.to_u64() * 2))
+    p32(d, D_SP + s * 4, at - 1 & 31)
+    v
+}
+
+/// Takes the highest pending exception that is enabled.
+@overflow(wrap)
+fn take_exception(d: u64) needs { std.Unsafe } {
+    let e = g32(d, D_EXC)
+    let sr = g16(d, D_SR)
+    let k: u32 = 7
+    while k > 0 {
+        if (e >> k & 1) != 0 && ((sr & 0x200) != 0 || k == 7) {
+            push(d, 0, g32(d, D_PC))
+            push(d, 1, sr)
+            p32(d, D_PC, k * 2)
+            p32(d, D_EXC, e & ~(1u32 << k))
+            p16(d, D_SR, sr & ~(if k == 7 { 0x800u32 } else { 0x200u32 }))
+            return
+        }
+        k -= 1
+    }
+}
+fn dsp_except(d: u64, k: u32) needs { std.Unsafe } { p32(d, D_EXC, g32(d, D_EXC) | 1u32 << k) }
+
+// ---- Registers --------------------------------------------------------------------------------------
+
+@overflow(wrap)
+fn reg_at(r: u32) -> u64 {
+    let k = r.to_u64()
+    match r {
+        16 | 17 => D_AC + 4 + (k - 16) * 8,
+        18 | 19 => D_CR + (k - 18) * 2,
+        20 | 21 | 22 | 23 => D_PROD + (k - 20) * 2,
+        24 | 25 => D_AX + (k - 24) * 4,
+        26 | 27 => D_AX + 2 + (k - 26) * 4,
+        28 | 29 => D_AC + (k - 28) * 8,
+        30 | 31 => D_AC + 2 + (k - 30) * 8,
+        _ => D_AR + k * 2,
+    }
+}
+@overflow(wrap)
+fn get_reg(d: u64, r: u32) -> u32 needs { std.Unsafe } {
+    if r >= 12 && r < 16 { return pop(d, (r - 12).to_u64()) }
+    if r >= 30 && (g16(d, D_SR) & SR_40) != 0 {
+        let a = acc(d, r - 30)
+        if a != a.to_i32().to_i64() { return if a > 0 { 0x7FFF } else { 0x8000 } }
+    }
+    g16(d, reg_at(r))
+}
+@overflow(wrap)
+fn set_reg(d: u64, r: u32, v: u32) needs { std.Unsafe } {
+    match r {
+        12 | 13 | 14 | 15 => push(d, (r - 12).to_u64(), v),
+        16 | 17 => p32(d, reg_at(r), v.to_u8().to_i8().to_i32().to_u32()),
+        18 | 22 => p16(d, reg_at(r), v & 0xFF),
+        19 => p16(d, D_SR, v & ~0x100u32),
+        _ => p16(d, reg_at(r), v),
+    }
+}
+/// A load into an accumulator's middle word fills the whole accumulator in 40-bit mode.
+@overflow(wrap)
+fn load_reg(d: u64, r: u32, v: u32) needs { std.Unsafe } {
+    set_reg(d, r, v)
+    if r >= 30 && (g16(d, D_SR) & SR_40) != 0 { st64(d + D_AC + (r - 30).to_u64() * 8, (s16(v) << 16).to_u64()) }
+}
+
+@inline(always) @overflow(wrap) fn acc(d: u64, k: u32) -> i64 needs { std.Unsafe } { ld64(d + D_AC + k.to_u64() * 8).to_i64() }
+@inline(always) @overflow(wrap) fn ext40(v: i64) -> i64 { v << 24 >> 24 }
+@inline(always) @overflow(wrap) fn set_acc(d: u64, k: u32, v: i64) needs { std.Unsafe } { st64(d + D_AC + k.to_u64() * 8, ext40(v).to_u64()) }
+@inline(always) @overflow(wrap) fn accm(d: u64, k: u32) -> u32 needs { std.Unsafe } { g16(d, D_AC + 2 + k.to_u64() * 8) }
+@inline(always) @overflow(wrap) fn axl(d: u64, k: u32) -> u32 needs { std.Unsafe } { g16(d, D_AX + k.to_u64() * 4) }
+@inline(always) @overflow(wrap) fn axh(d: u64, k: u32) -> u32 needs { std.Unsafe } { g16(d, D_AX + 2 + k.to_u64() * 4) }
+@inline(always) @overflow(wrap) fn ax(d: u64, k: u32) -> i64 needs { std.Unsafe } { g32(d, D_AX + k.to_u64() * 4).to_i32().to_i64() }
+
+@inline(always) @overflow(wrap)
+fn product(d: u64) -> i64 needs { std.Unsafe } {
+    let p = ld64(d + D_PROD)
+    let hi = (p >> 32).to_u8().to_i8().to_i64() << 32
+    let mid = (p >> 16 & 0xFFFF) + (p >> 48)
+    hi + (mid << 16 | p & 0xFFFF).to_i64()
+}
+@inline(always) @overflow(wrap) fn rounded(p: i64) -> i64 { p + (if (p & 0x1_0000) != 0 { 0x8000 } else { 0x7FFF }) & ~0xFFFFi64 }
+@inline(always) fn set_product(d: u64, v: i64) needs { std.Unsafe } { st64(d + D_PROD, v.to_u64() & 0xFF_FFFF_FFFF) }
+
+/// `mode` 1: both unsigned, 2: only `a` unsigned, when the unsigned-multiply flag is set.
+@inline(always) @overflow(wrap)
+fn mult(d: u64, a: u32, b: u32, mode: u32) -> i64 needs { std.Unsafe } {
+    let sr = g16(d, D_SR)
+    let u = (sr & 0x8000) != 0
+    let p = if mode == 1 && u { (a * b).to_i64() } else if mode == 2 && u { a.to_i64() * s16(b) } else { s16(a) * s16(b) }
+    if (sr & 0x2000) == 0 { p << 1 } else { p }
+}
+
+// Address registers wrap within a power-of-two-aligned window set by WR.
+@inline(always) @overflow(wrap)
+fn ar_inc(d: u64, k: u64) -> u32 needs { std.Unsafe } {
+    let a = g16(d, D_AR + k * 2)
+    let w = g16(d, D_WR + k * 2)
+    let n = a + 1
+    (if (n ^ a) > (w | 1) << 1 { n - w - 1 } else { n }) & 0xFFFF
+}
+@overflow(wrap)
+fn ar_dec(d: u64, k: u64) -> u32 needs { std.Unsafe } {
+    let a = g16(d, D_AR + k * 2)
+    let w = g16(d, D_WR + k * 2)
+    let n = a + w
+    (if ((n ^ a) & (w | 1) << 1) > w { n - w - 1 } else { n }) & 0xFFFF
+}
+@overflow(wrap)
+fn ar_add(d: u64, k: u64, by: u32) -> u32 needs { std.Unsafe } {
+    let a = g16(d, D_AR + k * 2)
+    let w = g16(d, D_WR + k * 2)
+    let i = s16(by).to_i32().to_u32()
+    let n = a + i
+    let r = (n ^ a ^ i) & (w | 1) << 1
+    if i < 0x8000_0000 {
+        if r > w { n -= w + 1 }
+    } else if (((n + w + 1) ^ n) & r) <= w {
+        n += w + 1
+    }
+    n & 0xFFFF
+}
+@overflow(wrap)
+fn ar_sub(d: u64, k: u64, by: u32) -> u32 needs { std.Unsafe } {
+    let a = g16(d, D_AR + k * 2)
+    let w = g16(d, D_WR + k * 2)
+    let i = s16(by).to_i32().to_u32()
+    let n = a - i
+    let r = (n ^ a ^ ~i) & (w | 1) << 1
+    if i > 0xFFFF_8000 {
+        if r > w { n -= w + 1 }
+    } else if (((n + w + 1) ^ n) & r) <= w {
+        n += w + 1
+    }
+    n & 0xFFFF
+}
+@inline(always) @overflow(wrap) fn ix(d: u64, k: u64) -> u32 needs { std.Unsafe } { g16(d, D_IX + k * 2) }
+@inline(always) @overflow(wrap) fn ar(d: u64, k: u64) -> u32 needs { std.Unsafe } { g16(d, D_AR + k * 2) }
+@inline(always) @overflow(wrap) fn set_ar(d: u64, k: u64, v: u32) needs { std.Unsafe } { p16(d, D_AR + k * 2, v) }
+
+// ---- Flags ------------------------------------------------------------------------------------------
+
+@inline(always)
+fn flags64(d: u64, v: i64, carry: bool, over: bool) needs { std.Unsafe } {
+    let s = g16(d, D_SR) & ~0x3Fu32
+    if carry { s |= 1 }
+    if over { s |= 0x82 }
+    if v == 0 { s |= 4 }
+    if v < 0 { s |= 8 }
+    if v != v.to_i32().to_i64() { s |= 0x10 }
+    let top = v.to_u32() >> 30
+    if top == 0 || top == 3 { s |= 0x20 }
+    p16(d, D_SR, s)
+}
+@inline(always)
+fn flags16(d: u64, v: u32, wide: bool) needs { std.Unsafe } {
+    let s = g16(d, D_SR) & ~0x3Fu32
+    if v == 0 { s |= 4 }
+    if (v & 0x8000) != 0 { s |= 8 }
+    if wide { s |= 0x10 }
+    let top = v >> 14
+    if top == 0 || top == 3 { s |= 0x20 }
+    p16(d, D_SR, s)
+}
+@inline(always) @overflow(wrap)
+fn sum(d: u64, k: u32, a: i64, b: i64) needs { std.Unsafe } {
+    let r = ext40(a + b)
+    set_acc(d, k, r)
+    flags64(d, r, a.to_u64() > r.to_u64(), ((a ^ r) & (b ^ r)) < 0)
+}
+@inline(always) @overflow(wrap)
+fn compare40(d: u64, a: i64, b: i64) -> i64 needs { std.Unsafe } {
+    let r = ext40(a - b)
+    flags64(d, r, a.to_u64() >= r.to_u64(), ((a ^ r) & ((0 - b) ^ r)) < 0)
+    r
+}
+@inline(always) fn diff(d: u64, k: u32, a: i64, b: i64) needs { std.Unsafe } { set_acc(d, k, compare40(d, a, b)) }
+/// Stores a result and sets flags from its 40-bit value.
+@inline(always) fn keep(d: u64, k: u32, v: i64) needs { std.Unsafe } {
+    let r = ext40(v)
+    set_acc(d, k, r)
+    flags64(d, r, false, false)
+}
+/// Stores a product; its flags see bits above the fortieth.
+@inline(always) fn keep_wide(d: u64, k: u32, v: i64) needs { std.Unsafe } {
+    set_acc(d, k, v)
+    flags64(d, v, false, false)
+}
+@overflow(wrap)
+fn logic16(d: u64, k: u32, v: u32) needs { std.Unsafe } {
+    p16(d, D_AC + 2 + k.to_u64() * 8, v)
+    let a = acc(d, k)
+    flags16(d, v & 0xFFFF, a != a.to_i32().to_i64())
+}
+fn logic_zero(d: u64, on: bool) needs { std.Unsafe } {
+    let s = g16(d, D_SR)
+    p16(d, D_SR, if on { s | SR_LZ } else { s & ~SR_LZ })
+}
+
+@overflow(wrap)
+fn cond(d: u64, k: u32) -> bool needs { std.Unsafe } {
+    let s = g16(d, D_SR)
+    let less = (s >> 1 & 1) != (s >> 3 & 1)
+    let zero = (s & 4) != 0
+    let b = (s & 0x30) == 0 || zero
+    match k & 15 {
+        0 => !less,
+        1 => less,
+        2 => !less && !zero,
+        3 => less || zero,
+        4 => !zero,
+        5 => zero,
+        6 => (s & 1) == 0,
+        7 => (s & 1) != 0,
+        8 => (s & 0x10) == 0,
+        9 => (s & 0x10) != 0,
+        10 => !b,
+        11 => b,
+        12 => (s & SR_LZ) == 0,
+        13 => (s & SR_LZ) != 0,
+        14 => (s & 2) != 0,
+        _ => true,
+    }
+}
+
+// ---- Opcodes below 0x3000: control flow, moves, immediates ----------------------------------------------
+
+@overflow(wrap)
+fn begin_loop(d: u64, count: u32, end: u32) needs { std.Unsafe } {
+    if count != 0 {
+        push(d, 0, g32(d, D_PC))
+        push(d, 2, end)
+        push(d, 3, count)
+    } else {
+        p32(d, D_PC, end)
+        skip(d)
+    }
+}
+
+/// Shift amounts are 7-bit signed; `left` says which way a positive one goes.
+@overflow(wrap)
+fn shift_by(v: i64, amount: u32, left: bool, arith: bool) -> i64 {
+    let n = amount & 0x3F
+    if n == 0 { return if arith { v } else { v & 0xFF_FFFF_FFFF } }
+    let up = left
+    if (amount & 0x40) != 0 {
+        n = 0x40 - n
+        up = !left
+    }
+    let k = n.to_i64()
+    let base = if arith { v } else { v & 0xFF_FFFF_FFFF }
+    if up { base << k } else { base >> k }
+}
+
+@overflow(wrap)
+fn control(c: Cpu, d: u64, op: u32) needs { std.Unsafe } {
+    let r = op & 31
+    let k = op >> 8 & 1
+    match op >> 8 {
+        0x00 => match op >> 5 {
+            0 => {
+                let a = (op & 3).to_u64()
+                if op >= 0x10 {
+                    set_ar(d, a, ar_add(d, a, ix(d, (op >> 2 & 3).to_u64())))
+                } else if op >= 0x0C {
+                    set_ar(d, a, ar_sub(d, a, ix(d, a)))
+                } else if op >= 0x08 {
+                    set_ar(d, a, ar_inc(d, a))
+                } else if op >= 0x04 {
+                    set_ar(d, a, ar_dec(d, a))
+                }
+            }
+            1 => {
+                if op == 0x21 {
+                    p32(d, D_CTRL, g32(d, D_CTRL) | 4)
+                    p32(d, D_PC, g32(d, D_PC) - 1 & 0xFFFF)
+                }
+            }
+            2 => {
+                let n = get_reg(d, r)
+                begin_loop(d, n, g32(d, D_PC))
+            }
+            3 => {
+                let n = get_reg(d, r)
+                begin_loop(d, n, next_word(d))
+            }
+            4 => load_reg(d, r, next_word(d)),
+            6 => load_reg(d, r, dmem_read(c, d, next_word(d))),
+            7 => {
+                let a = next_word(d)
+                dmem_write(c, d, a, get_reg(d, r))
+            }
+            _ => (),
+        },
+        0x02 | 0x03 => immediate(d, op, k),
+        0x04 | 0x05 => sum(d, k, acc(d, k), (op & 0xFF).to_u8().to_i8().to_i64() << 16),
+        0x06 | 0x07 => {
+            let _ = compare40(d, acc(d, k), (op & 0xFF).to_u8().to_i8().to_i64() << 16)
+        }
+        0x08 | 0x09 | 0x0A | 0x0B | 0x0C | 0x0D | 0x0E | 0x0F => load_reg(d, (op >> 8 & 7) + 24, (op & 0xFF).to_u8().to_i8().to_i32().to_u32() & 0xFFFF),
+        0x10 => begin_loop(d, op & 0xFF, g32(d, D_PC)),
+        0x11 => begin_loop(d, op & 0xFF, next_word(d)),
+        0x12 => p16(d, D_SR, g16(d, D_SR) & ~(0x40u32 << (op & 7))),
+        0x13 => p16(d, D_SR, g16(d, D_SR) | 0x40u32 << (op & 7)),
+        0x14 | 0x15 => {
+            let n = (op & 0x3F).to_i64()
+            let a = acc(d, k)
+            let back = if n == 0 { 0 } else { 64 - n }
+            keep(d, k, match op >> 6 & 3 {
+                1 => (a & 0xFF_FFFF_FFFF) >> back,
+                3 => a >> back,
+                _ => a << n,
+            })
+        }
+        0x16 => {
+            let v = next_word(d)
+            dmem_write(c, d, (op & 0xFF).to_u8().to_i8().to_i32().to_u32() & 0xFFFF, v)
+        }
+        0x17 => {
+            if !cond(d, op) { return }
+            let to = g16(d, D_AR + (op >> 5 & 7).to_u64() * 2)
+            if (op & 0x10) != 0 { push(d, 0, g32(d, D_PC)) }
+            p32(d, D_PC, to)
+        }
+        0x18 | 0x19 => {
+            let a = (op >> 5 & 3).to_u64()
+            load_reg(d, r, dmem_read(c, d, ar(d, a)))
+            set_ar(d, a, step_ar(d, a, op >> 7 & 3))
+        }
+        0x1A | 0x1B => {
+            let a = (op >> 5 & 3).to_u64()
+            let to = ar(d, a)
+            dmem_write(c, d, to, get_reg(d, r))
+            set_ar(d, a, step_ar(d, a, op >> 7 & 3))
+        }
+        0x1C | 0x1D | 0x1E | 0x1F => load_reg(d, op >> 5 & 31, get_reg(d, r)),
+        0x20 | 0x21 | 0x22 | 0x23 | 0x24 | 0x25 | 0x26 | 0x27 =>
+            load_reg(d, (op >> 8 & 7) + 24, dmem_read(c, d, g16(d, D_CR) << 8 | op & 0xFF)),
+        0x28 | 0x29 => dmem_write(c, d, g16(d, D_CR) << 8 | op & 0xFF, get_reg(d, 16 + k)),
+        0x2C | 0x2D | 0x2E | 0x2F => dmem_write(c, d, g16(d, D_CR) << 8 | op & 0xFF, get_reg(d, 28 + (op >> 8 & 3))),
+        _ => (),
+    }
+}
+/// Address update after an access: 0 none, 1 decrement, 2 increment, 3 add the index register.
+@overflow(wrap)
+fn step_ar(d: u64, a: u64, how: u32) -> u32 needs { std.Unsafe } {
+    match how {
+        0 => ar(d, a),
+        1 => ar_dec(d, a),
+        2 => ar_inc(d, a),
+        _ => ar_add(d, a, ix(d, a)),
+    }
+}
+
+/// 0x02xx and 0x03xx.
+@overflow(wrap)
+fn immediate(d: u64, op: u32, k: u32) needs { std.Unsafe } {
+    let low = op & 0xFF
+    match low {
+        0x00 => sum(d, k, acc(d, k), s16(next_word(d)) << 16),
+        0x20 => logic16(d, k, accm(d, k) ^ next_word(d)),
+        0x40 => logic16(d, k, accm(d, k) & next_word(d)),
+        0x60 => logic16(d, k, accm(d, k) | next_word(d)),
+        0x80 => {
+            let _ = compare40(d, acc(d, k), s16(next_word(d)) << 16)
+        }
+        0xA0 => logic_zero(d, (accm(d, k) & next_word(d)) == 0),
+        0xC0 => {
+            let m = next_word(d)
+            logic_zero(d, (accm(d, k) & m) == m)
+        }
+        _ => {
+            if low >= 0x10 && low < 0x20 {
+                let a = (op & 3).to_u64()
+                load_reg(d, 30 + k, imem(d, ar(d, a)))
+                set_ar(d, a, step_ar(d, a, op >> 2 & 3))
+                return
+            }
+            if k != 0 { return }
+            match low >> 4 {
+                0x7 => {
+                    if !cond(d, op) { skip(d) }
+                }
+                0x9 => {
+                    let to = next_word(d)
+                    if cond(d, op) { p32(d, D_PC, to) }
+                }
+                0xB => {
+                    let to = next_word(d)
+                    if cond(d, op) {
+                        push(d, 0, g32(d, D_PC))
+                        p32(d, D_PC, to)
+                    }
+                }
+                0xC => {
+                    if low == 0xCA || low == 0xCB { keep(d, 0, shift_by(acc(d, 0), accm(d, 1), false, low == 0xCB)) }
+                }
+                0xD => {
+                    if cond(d, op) { p32(d, D_PC, pop(d, 0)) }
+                }
+                0xF => {
+                    if cond(d, op) {
+                        p16(d, D_SR, pop(d, 1))
+                        p32(d, D_PC, pop(d, 0))
+                    }
+                }
+                _ => (),
+            }
+        }
+    }
+}
+
+// ---- Opcodes from 0x3000: arithmetic ------------------------------------------------------------------
+
+/// Product factors of the MULX family: `op` bits select the low or high half of each AX register.
+@inline(always)
+fn mulx(d: u64, s: u32, t: u32) -> i64 needs { std.Unsafe } {
+    let a = if s == 0 { axl(d, 0) } else { axh(d, 0) }
+    let b = if t == 0 { axl(d, 1) } else { axh(d, 1) }
+    if s == 0 { mult(d, a, b, t + 1) } else if t == 0 { mult(d, b, a, 2) } else { mult(d, a, b, 0) }
+}
+/// Starts a new product and, by `how`, moves the old one: 0 leaves the accumulator, 1 stores it
+/// rounded, 2 adds it, 3 stores it.
+@inline(always) @overflow(wrap)
+fn next_product(d: u64, k: u32, how: u32, p: i64) needs { std.Unsafe } {
+    if how == 0 {
+        set_product(d, p)
+        return
+    }
+    let old = product(d)
+    let v = if how == 1 { rounded(old) } else if how == 2 { acc(d, k) + old } else { old }
+    set_product(d, p)
+    keep(d, k, v)
+}
+
+@overflow(wrap)
+fn dsp_arith(d: u64, op: u32) needs { std.Unsafe } {
+    let k = op >> 8 & 1
+    let j = op >> 9 & 1
+    let s = op >> 11 & 1
+    match op >> 9 {
+        0x18 | 0x19 => {
+            if (op & 0x80) == 0 {
+                logic16(d, k, accm(d, k) ^ axh(d, j))
+            } else {
+                logic16(d, k, accm(d, k) ^ (if j == 0 { accm(d, 1 - k) } else { 0xFFFF }))
+            }
+        }
+        0x1A | 0x1B => {
+            if (op & 0x80) == 0 { logic16(d, k, accm(d, k) & axh(d, j)) } else { keep(d, k, shift_by(acc(d, k), axh(d, j), true, false)) }
+        }
+        0x1C | 0x1D => {
+            if (op & 0x80) == 0 { logic16(d, k, accm(d, k) | axh(d, j)) } else { keep(d, k, shift_by(acc(d, k), axh(d, j), true, true)) }
+        }
+        0x1E | 0x1F => {
+            if (op & 0x80) != 0 {
+                keep(d, k, shift_by(acc(d, k), accm(d, 1 - k), true, j != 0))
+            } else {
+                logic16(d, k, if j == 0 { accm(d, k) & accm(d, 1 - k) } else { accm(d, k) | accm(d, 1 - k) })
+            }
+        }
+        0x20 | 0x21 | 0x22 | 0x23 => sum(d, k, acc(d, k), ax_half(d, op)),
+        0x24 | 0x25 => sum(d, k, acc(d, k), ax(d, j)),
+        0x26 => sum(d, k, acc(d, k), acc(d, 1 - k)),
+        0x27 => sum(d, k, acc(d, k), product(d)),
+        0x28 | 0x29 | 0x2A | 0x2B => diff(d, k, acc(d, k), ax_half(d, op)),
+        0x2C | 0x2D => diff(d, k, acc(d, k), ax(d, j)),
+        0x2E => diff(d, k, acc(d, k), acc(d, 1 - k)),
+        0x2F => diff(d, k, acc(d, k), product(d)),
+        0x30 | 0x31 | 0x32 | 0x33 => keep(d, k, ax_half(d, op)),
+        0x34 | 0x35 => keep(d, k, ax(d, j)),
+        0x36 => keep(d, k, acc(d, 1 - k)),
+        0x37 => keep_wide(d, k, product(d)),
+        0x38 | 0x39 => sum(d, k, acc(d, k), axl(d, j).to_i64()),
+        0x3A => sum(d, k, acc(d, k), 0x1_0000),
+        0x3B => sum(d, k, acc(d, k), 1),
+        0x3C => diff(d, k, acc(d, k), 0x1_0000),
+        0x3D => diff(d, k, acc(d, k), 1),
+        0x3E => diff(d, k, 0, acc(d, k)),
+        0x3F => keep_wide(d, k, 0 - product(d)),
+        0x40 | 0x41 | 0x42 | 0x43 | 0x44 | 0x45 | 0x46 | 0x47 => misc(d, op, s),
+        0x48 | 0x4C => {
+            if k == 0 { set_product(d, mult(d, axh(d, s), axl(d, s), 0)) } else { keep(d, s, acc(d, s) >> 16) }
+        }
+        0x49 | 0x4A | 0x4B | 0x4D | 0x4E | 0x4F => next_product(d, k, op >> 9 & 3, mult(d, axl(d, s), axh(d, s), 0)),
+        0x50 | 0x54 | 0x58 | 0x5C => {
+            if k == 0 {
+                set_product(d, mulx(d, op >> 12 & 1, s))
+            } else if (op & 0x1000) != 0 {
+                flags64(d, acc(d, s), false, false)
+            } else {
+                let a = acc(d, s)
+                keep(d, s, if a < 0 { 0 - a } else { a })
+            }
+        }
+        0x51 | 0x52 | 0x53 | 0x55 | 0x56 | 0x57 | 0x59 | 0x5A | 0x5B | 0x5D | 0x5E | 0x5F =>
+            next_product(d, k, op >> 9 & 3, mulx(d, op >> 12 & 1, s)),
+        0x60 | 0x64 | 0x68 | 0x6C => {
+            let t = op >> 12 & 1
+            if k == 0 {
+                set_product(d, mult(d, accm(d, t), axh(d, s), 0))
+            } else {
+                let _ = compare40(d, acc(d, s), s16(axh(d, t)) << 16)
+            }
+        }
+        0x61 | 0x62 | 0x63 | 0x65 | 0x66 | 0x67 | 0x69 | 0x6A | 0x6B | 0x6D | 0x6E | 0x6F =>
+            next_product(d, k, op >> 9 & 3, mult(d, accm(d, op >> 12 & 1), axh(d, s), 0)),
+        0x70 | 0x71 => set_product(d, product(d) + mulx_plain(d, j, k)),
+        0x72 | 0x73 => set_product(d, product(d) - mulx_plain(d, j, k)),
+        0x74 | 0x75 => set_product(d, product(d) + mult(d, accm(d, j), axh(d, k), 0)),
+        0x76 | 0x77 => set_product(d, product(d) - mult(d, accm(d, j), axh(d, k), 0)),
+        0x78 => keep(d, k, acc(d, k) << 16),
+        0x79 => set_product(d, product(d) + mult(d, axl(d, k), axh(d, k), 0)),
+        0x7A => keep(d, k, (acc(d, k) & 0xFF_FFFF_FFFF) >> 16),
+        0x7B => set_product(d, product(d) - mult(d, axl(d, k), axh(d, k), 0)),
+        0x7C | 0x7D => {
+            let p = product(d)
+            let r = ext40(rounded(p) + (ax(d, j) & ~0xFFFFi64))
+            set_acc(d, k, r)
+            flags64(d, r, p.to_u64() > r.to_u64(), false)
+        }
+        0x7E => keep_wide(d, k, rounded(acc(d, k))),
+        0x7F => keep_wide(d, k, rounded(product(d))),
+        _ => (),
+    }
+}
+@inline(always) @overflow(wrap)
+fn ax_half(d: u64, op: u32) -> i64 needs { std.Unsafe } {
+    let k = op >> 9 & 3
+    s16(if k < 2 { axl(d, k) } else { axh(d, k - 2) }) << 16
+}
+/// MADDX and MSUBX ignore the unsigned-multiply flag.
+@inline(always)
+fn mulx_plain(d: u64, s: u32, t: u32) -> i64 needs { std.Unsafe } {
+    mult(d, if s == 0 { axl(d, 0) } else { axh(d, 0) }, if t == 0 { axl(d, 1) } else { axh(d, 1) }, 0)
+}
+
+/// 0x8xxx.
+fn misc(d: u64, op: u32, s: u32) needs { std.Unsafe } {
+    let sr = g16(d, D_SR)
+    match op >> 8 {
+        0x81 | 0x89 => keep(d, s, 0),
+        0x82 => {
+            let _ = compare40(d, acc(d, 0), acc(d, 1))
+        }
+        0x83 => {
+            let v = axh(d, 0)
+            set_product(d, mult(d, v, v, 0))
+        }
+        // Not zero in every part, but the parts add up to zero.
+        0x84 => st64(d + D_PROD, 0x0010_00FF_FFF0_0000),
+        0x85 => flags64(d, product(d), false, false),
+        0x86 | 0x87 => flags16(d, axh(d, op >> 8 & 1), false),
+        0x8A => p16(d, D_SR, sr & ~0x2000u32),
+        0x8B => p16(d, D_SR, sr | 0x2000),
+        0x8C => p16(d, D_SR, sr & ~0x8000u32),
+        0x8D => p16(d, D_SR, sr | 0x8000),
+        0x8E => p16(d, D_SR, sr & ~0x4000u32),
+        0x8F => p16(d, D_SR, sr | 0x4000),
+        _ => (),
+    }
+}
+
+// ---- Parallel loads and stores ------------------------------------------------------------------------
+
+@inline(always) @overflow(wrap)
+fn later(d: u64, r: u32, v: u32) needs { std.Unsafe } {
+    let n = g32(d, D_LOGN)
+    p32(d, D_LOG + n.to_u64() * 4, v << 16 | r)
+    p32(d, D_LOGN, n + 1)
+}
+/// AR update by one, or by the index register.
+@inline(always) fn bump(d: u64, a: u64, by_ix: bool) -> u32 needs { std.Unsafe } { if by_ix { ar_add(d, a, ix(d, a)) } else { ar_inc(d, a) } }
+
+@overflow(wrap)
+fn parallel(c: Cpu, d: u64, x: u32) needs { std.Unsafe } {
+    let a = (x & 3).to_u64()
+    if x < 0x10 {
+        match x >> 2 {
+            1 => later(d, x & 3, ar_dec(d, a)),
+            2 => later(d, x & 3, ar_inc(d, a)),
+            3 => later(d, x & 3, ar_add(d, a, ix(d, a))),
+            _ => (),
+        }
+    } else if x < 0x20 {
+        later(d, (x >> 2 & 3) + 24, get_reg(d, 28 + (x & 3)))
+    } else if x < 0x40 {
+        dmem_write(c, d, ar(d, a), get_reg(d, 28 + (x >> 3 & 3)))
+        later(d, x & 3, bump(d, a, (x & 4) != 0))
+    } else if x < 0x80 {
+        let r = (x >> 3 & 7) + 24
+        let v = dmem_read(c, d, ar(d, a))
+        if r >= 30 && (g16(d, D_SR) & SR_40) != 0 {
+            later(d, r - 14, if (v & 0x8000) != 0 { 0xFFFF } else { 0 })
+            later(d, r, v)
+            later(d, r - 2, 0)
+        } else {
+            later(d, r, v)
+        }
+        later(d, x & 3, bump(d, a, (x & 4) != 0))
+    } else if x < 0xC0 {
+        // One of AR0/AR3 stores an accumulator while the other loads.
+        let sto: u64 = if (x & 2) != 0 { 0 } else { 3 }
+        dmem_write(c, d, ar(d, sto), get_reg(d, 30 + (x & 1)))
+        later(d, (x >> 4 & 3) + 24, dmem_read(c, d, ar(d, 3 - sto)))
+        later(d, 3, bump(d, 3, (x & 8) != 0))
+        later(d, 0, bump(d, 0, (x & 4) != 0))
+    } else {
+        // Two loads. When both addresses share a 1K page the second repeats the first.
+        let r = x >> 4 & 1
+        let from = a
+        let first = (x >> 5 & 1) * 2 + 24
+        let second = r * 2 + 25
+        if a == 3 {
+            from = (x >> 5 & 1).to_u64()
+            first = r + 26
+            second = r + 24
+        }
+        let p = ar(d, from)
+        let q = ar(d, 3)
+        later(d, first, dmem_read(c, d, p))
+        later(d, second, dmem_read(c, d, if p >> 10 == q >> 10 { p } else { q }))
+        later(d, from.to_u32(), bump(d, from, (x & 4) != 0))
+        later(d, 3, bump(d, 3, (x & 8) != 0))
+    }
+}
+
+// ---- Data memory and hardware registers -----------------------------------------------------------------
+
+@overflow(wrap)
+fn dmem_read(c: Cpu, d: u64, a: u32) -> u32 needs { std.Unsafe } {
+    match a >> 12 {
+        0 => g16(d, D_DRAM + (a & 0xFFF).to_u64() * 2),
+        1 => g16(d, D_COEF + (a & 0x7FF).to_u64() * 2),
+        15 => ifx_read(c, d, a & 0xFF),
+        _ => 0,
+    }
+}
+@overflow(wrap)
+fn dmem_write(c: Cpu, d: u64, a: u32, v: u32) needs { std.Unsafe } {
+    match a >> 12 {
+        0 => p16(d, D_DRAM + (a & 0xFFF).to_u64() * 2, v),
+        15 => ifx_write(c, d, a & 0xFF, v & 0xFFFF),
+        _ => (),
+    }
+}
+
+/// `box` 0 carries mail to the DSP, 1 from it. Bit 31 marks unread mail; reading the low half clears it.
+@overflow(wrap) pub fn mail_high(d: u64, box: u64) -> u32 needs { std.Unsafe } { g32(d, D_MAIL + box * 4) >> 16 }
+@overflow(wrap)
+pub fn mail_low(d: u64, box: u64) -> u32 needs { std.Unsafe } {
+    let m = g32(d, D_MAIL + box * 4)
+    p32(d, D_MAIL + box * 4, m & 0x7FFF_FFFF)
+    m & 0xFFFF
+}
+@overflow(wrap)
+pub fn set_mail_high(d: u64, box: u64, v: u32) needs { std.Unsafe } {
+    p32(d, D_MAIL + box * 4, (g32(d, D_MAIL + box * 4) & 0xFFFF | v << 16) & 0x7FFF_FFFF)
+}
+@overflow(wrap)
+pub fn set_mail_low(d: u64, box: u64, v: u32) needs { std.Unsafe } {
+    p32(d, D_MAIL + box * 4, g32(d, D_MAIL + box * 4) & 0xFFFF_0000 | v & 0xFFFF | 0x8000_0000)
+}
+
+@overflow(wrap)
+fn ifx_read(c: Cpu, d: u64, r: u32) -> u32 needs { std.Unsafe } {
+    match r {
+        0xFC => mail_high(d, 1),
+        0xFD => mail_low(d, 1),
+        0xFE => mail_high(d, 0),
+        0xFF => mail_low(d, 0),
+        0xD1 => g32(d, D_AFMT),
+        0xD3 => raw_read(d),
+        0xD4 => g32(d, D_ASTART) >> 16,
+        0xD5 => g32(d, D_ASTART) & 0xFFFF,
+        0xD6 => g32(d, D_AEND) >> 16,
+        0xD7 => g32(d, D_AEND) & 0xFFFF,
+        0xD8 => g32(d, D_ACUR) >> 16,
+        0xD9 => g32(d, D_ACUR) & 0xFFFF,
+        0xDA => g32(d, D_APRED),
+        0xDB => g32(d, D_AYN1) & 0xFFFF,
+        0xDC => g32(d, D_AYN2) & 0xFFFF,
+        0xDD => sample_read(d),
+        0xDE => g32(d, D_AGAIN) & 0xFFFF,
+        0xDF => g32(d, D_AIN),
+        _ => g16(d, D_IFX + r.to_u64() * 2),
+    }
+}
+
+@overflow(wrap)
+fn ifx_write(c: Cpu, d: u64, r: u32, v: u32) needs { std.Unsafe } {
+    match r {
+        0xFB => {
+            if (v & 1) != 0 { dsp_raise(c, 0x80) }
+        }
+        0xFC => set_mail_high(d, 1, v),
+        0xFD => set_mail_low(d, 1, v),
+        0xFE => set_mail_high(d, 0, v),
+        0xFF => set_mail_low(d, 0, v),
+        0xCB => {
+            if g16(d, D_IFX + 0xEF * 2) == 0 { dsp_dma(c, d, v) }
+            p16(d, D_IFX + 0xC9 * 2, g16(d, D_IFX + 0xC9 * 2) & ~4u32)
+            p16(d, D_IFX + 0xCB * 2, 0)
+        }
+        0xD1 => p32(d, D_AFMT, v),
+        0xD3 => raw_write(d, v),
+        0xD4 => p32(d, D_ASTART, (v << 16 | g32(d, D_ASTART) & 0xFFFF) & 0x3FFF_FFFF),
+        0xD5 => p32(d, D_ASTART, g32(d, D_ASTART) & 0xFFFF_0000 | v),
+        0xD6 => p32(d, D_AEND, (v << 16 | g32(d, D_AEND) & 0xFFFF) & 0x3FFF_FFFF),
+        0xD7 => p32(d, D_AEND, g32(d, D_AEND) & 0xFFFF_0000 | v),
+        0xD8 => p32(d, D_ACUR, (v << 16 | g32(d, D_ACUR) & 0xFFFF) & 0xBFFF_FFFF),
+        0xD9 => p32(d, D_ACUR, g32(d, D_ACUR) & 0xFFFF_0000 | v),
+        0xDA => p32(d, D_APRED, v & 0x7F),
+        0xDB => p32(d, D_AYN1, s16(v).to_i32().to_u32()),
+        0xDC => {
+            p32(d, D_AYN2, s16(v).to_i32().to_u32())
+            p32(d, D_ASTOP, 0)
+        }
+        0xDE => p32(d, D_AGAIN, s16(v).to_i32().to_u32()),
+        0xDF => p32(d, D_AIN, v),
+        _ => p16(d, D_IFX + r.to_u64() * 2, v),
+    }
+}
+
+/// Copies between main memory and the DSP's instruction or data memory, `n` bytes at once.
+@overflow(wrap)
+fn dsp_dma(c: Cpu, d: u64, n: u32) needs { std.Unsafe } {
+    let from = g16(d, D_IFX + 0xCE * 2) << 16 | g16(d, D_IFX + 0xCF * 2)
+    let ctl = g16(d, D_IFX + 0xC9 * 2)
+    let at = g16(d, D_IFX + 0xCD * 2)
+    let area = if (ctl & 2) != 0 { D_IRAM } else { D_DRAM }
+    if (ctl & 3) == 3 { return }
+    for k in 0..n / 2 {
+        let p = phys(c, from + k * 2)
+        let q = area + (at + k & 0xFFF).to_u64() * 2
+        if (ctl & 1) != 0 { st16(p, g16(d, q).to_u16().swap_bytes()) } else { p16(d, q, ld16(p).swap_bytes().to_u32()) }
+    }
+    if (ctl & 2) != 0 { analyze(d) }
+}
+
+// ---- Accelerator: sample fetch and ADPCM decoding from auxiliary memory --------------------------------------
+
+@inline(always) @overflow(wrap) fn aram_byte(d: u64, a: u32) -> u32 needs { std.Unsafe } { ld8(d + ARAM + (a & (ARAM_SIZE - 1)).to_u64()).to_u32() }
+
+@overflow(wrap)
+fn raw_sample(d: u64) -> u32 needs { std.Unsafe } {
+    let at = g32(d, D_ACUR)
+    match g32(d, D_AFMT) & 3 {
+        0 => aram_byte(d, at >> 1) >> (if (at & 1) != 0 { 0 } else { 4 }) & 15,
+        1 => aram_byte(d, at),
+        2 => aram_byte(d, at * 2) << 8 | aram_byte(d, at * 2 + 1),
+        _ => 0,
+    }
+}
+@overflow(wrap)
+fn raw_read(d: u64) -> u32 needs { std.Unsafe } {
+    let v = raw_sample(d)
+    let at = g32(d, D_ACUR)
+    let n = if (g32(d, D_AFMT) & 3) != 3 { at + 1 } else { at & ~3u32 | at + 1 & 3 }
+    if n - 1 == g32(d, D_AEND) {
+        n = g32(d, D_ASTART)
+        dsp_except(d, 3)
+    }
+    p32(d, D_ACUR, n & 0xBFFF_FFFF)
+    v
+}
+@overflow(wrap)
+fn raw_write(d: u64, v: u32) needs { std.Unsafe } {
+    let at = g32(d, D_ACUR)
+    if (at & 0x8000_0000) == 0 { return }
+    st8(d + ARAM + (at * 2 & (ARAM_SIZE - 1)).to_u64(), (v >> 8).to_u8())
+    st8(d + ARAM + (at * 2 + 1 & (ARAM_SIZE - 1)).to_u64(), v.to_u8())
+    p32(d, D_ACUR, at + 1)
+    dsp_except(d, 4)
+}
+@overflow(wrap)
+fn sample_read(d: u64) -> u32 needs { std.Unsafe } {
+    if g32(d, D_ASTOP) != 0 { return 0 }
+    let f = g32(d, D_AFMT)
+    let mode = f >> 2 & 3
+    let raw = s16(if (mode & 1) != 0 { g32(d, D_AIN) } else { raw_sample(d) }).to_i32()
+    let pred = g32(d, D_APRED)
+    let set = D_IFX + 0xA0 * 2 + (pred >> 4 & 7).to_u64() * 4
+    let yn1 = g32(d, D_AYN1).to_i32()
+    let yn2 = g32(d, D_AYN2).to_i32()
+    let c1 = s16(g16(d, set)).to_i32() * yn1
+    let c2 = s16(g16(d, set + 2)).to_i32() * yn2
+    let at = g32(d, D_ACUR)
+    let start = g32(d, D_ASTART)
+    let end = g32(d, D_AEND)
+    let step: u32 = 2
+    let out: i32 = 0
+    if mode == 0 {
+        let nib = raw & 15
+        if nib >= 8 { nib -= 16 }
+        out = (nib << (pred & 15).to_i32()) + ((0x400 + c1 + c2) >> 11)
+        if out > 32767 { out = 32767 }
+        if out < -32768 { out = -32768 }
+        at += 1
+        if (end & 15) == 0 && at == end {
+            at = start + 1
+        } else if (end & 15) == 1 && at == end - 1 {
+            at = start
+        } else if (at & 15) == 0 {
+            p32(d, D_APRED, aram_byte(d, at >> 1))
+            at += 2
+            step = 4
+        }
+    } else {
+        let sh: i32 = match f >> 4 & 3 {
+            0 => 11,
+            2 => 16,
+            _ => 0,
+        }
+        let v = ((g32(d, D_AGAIN).to_i32() * raw) >> sh) + (c1 >> sh) + (c2 >> sh)
+        out = s16(v.to_u32()).to_i32()
+        if mode != 1 { at += 1 }
+    }
+    p32(d, D_AYN2, yn1.to_u32())
+    p32(d, D_AYN1, out.to_u32())
+    if at == end + step - 1 {
+        at = start
+        p32(d, D_ASTOP, 1)
+        dsp_except(d, 5)
+    }
+    p32(d, D_ACUR, at & 0xBFFF_FFFF)
+    out.to_u32() & 0xFFFF
+}
+
+// ---- Control register ---------------------------------------------------------------------------------
+
+@overflow(wrap)
+pub fn dsp_set_control(c: Cpu, v: u32) needs { std.Unsafe } {
+    let d = c.st
+    let n = v & 0xFFFF
+    if (n & 1) != 0 {
+        dsp_reset(d)
+        n &= ~1u32
+    }
+    if (g32(d, D_CTRL) & 0x800) != 0 && (n & 0x800) == 0 {
+        // The initialisation program is copied from the 16 MiB mark of main memory.
+        p32(d, D_PC, 0)
+        for k in 0..0x800u64 { p16(d, D_IRAM + k * 2, ld16(phys(c, 0x0100_0000) + k * 2).swap_bytes().to_u32()) }
+        analyze(d)
+        n |= 0x400
+        st64(d + D_INITAT, timebase(c) + 130)
+    }
+    p32(d, D_CTRL, n)
+    if (n & 2) != 0 {
+        if (g16(d, D_SR) & 0x800) != 0 {
+            dsp_except(d, 7)
+            p32(d, D_CTRL, n & ~2u32)
+        }
+        if g32(d, D_EXC) != 0 { take_exception(d) }
+    }
+}
+pub fn dsp_control_bits(c: Cpu) -> u32 needs { std.Unsafe } {
+    let d = c.st
+    let v = g32(d, D_CTRL)
+    if (v & 0x400) != 0 && timebase(c) >= ld64(d + D_INITAT) {
+        v &= ~0x400u32
+        p32(d, D_CTRL, v)
+    }
+    v & 0xC07
+}

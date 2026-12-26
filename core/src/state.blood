@@ -1,0 +1,167 @@
+/// Guest CPU state and memory. Both live in raw host memory so that interpreted code, JIT code
+/// and hardware callbacks share one layout.
+namespace gekko
+
+/// Handle to a running machine: `st` is the state block, `mem` the 4 GiB guest address arena.
+@derive(Copy) pub struct Cpu { st: u64, mem: u64 }
+
+// State block layout, in bytes. `jit.blood` addresses these directly.
+pub const O_GPR: u64 = 0x000 // u32 x 32
+pub const O_PS: u64 = 0x080 // {f64 ps0, f64 ps1} x 32
+pub const O_CR: u64 = 0x280 // u64 x 8, see `cr_pack`
+pub const O_PC: u64 = 0x2C0
+pub const O_NPC: u64 = 0x2C4
+pub const O_CA: u64 = 0x2C8 // XER[CA] as 0 or 1
+pub const O_XER: u64 = 0x2CC // XER without CA
+pub const O_LR: u64 = 0x2D0
+pub const O_CTR: u64 = 0x2D4
+pub const O_MSR: u64 = 0x2D8
+pub const O_FPSCR: u64 = 0x2DC
+pub const O_DOWN: u64 = 0x2E0 // i32 cycles left in this slice
+pub const O_SLICE: u64 = 0x2E4 // i32 cycles granted to this slice
+pub const O_CYCLES: u64 = 0x2E8 // u64 cycles completed before this slice
+pub const O_RES: u64 = 0x2F0 // lwarx reservation: valid, address
+pub const O_STOP: u64 = 0x2F8 // nonzero ends the run
+pub const O_FLUSH: u64 = 0x2FC // nonzero asks the JIT to drop its code
+pub const O_TBADJ: u64 = 0x300 // u64 added to the cycle-derived time base
+pub const O_DECAT: u64 = 0x308 // u64 time base at which DEC crosses zero
+pub const O_DECPEND: u64 = 0x310
+pub const O_TABLE: u64 = 0x318 // u64 JIT block table
+pub const O_FPCR: u64 = 0x320 // host FPCR matching the guest FPSCR
+pub const O_SPR: u64 = 0x400 // u32 x 1024
+pub const O_HW: u64 = 0x2000 // hardware registers, see `hw.blood`
+pub const STATE_SIZE: u64 = 0x200_0000 // GPU from 0x20000 (`gx.blood`), DSP from 0xC0_0000 (`dsp.blood`)
+
+pub const RAM_SIZE: u32 = 0x0180_0000
+
+@inline(always) pub fn ld8(a: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(a).read() }
+@inline(always) pub fn ld16(a: u64) -> u16 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(a).read() }
+@inline(always) pub fn ld32(a: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(a).read() }
+@inline(always) pub fn ld64(a: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(a).read() }
+@inline(always) pub fn st8(a: u64, v: u8) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(a).write(v) }
+@inline(always) pub fn st16(a: u64, v: u16) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(a).write(v) }
+@inline(always) pub fn st32(a: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(a).write(v) }
+@inline(always) pub fn st64(a: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(a).write(v) }
+
+@inline(always) @overflow(wrap) pub fn get(c: Cpu, off: u64) -> u32 needs { std.Unsafe } { ld32(c.st + off) }
+@inline(always) @overflow(wrap) pub fn put(c: Cpu, off: u64, v: u32) needs { std.Unsafe } { st32(c.st + off, v) }
+@inline(always) @overflow(wrap) pub fn get64(c: Cpu, off: u64) -> u64 needs { std.Unsafe } { ld64(c.st + off) }
+@inline(always) @overflow(wrap) pub fn put64(c: Cpu, off: u64, v: u64) needs { std.Unsafe } { st64(c.st + off, v) }
+
+@inline(always) @overflow(wrap) pub fn gpr(c: Cpu, n: u32) -> u32 needs { std.Unsafe } { ld32(c.st + n.to_u64() * 4) }
+@inline(always) @overflow(wrap) pub fn set_gpr(c: Cpu, n: u32, v: u32) needs { std.Unsafe } { st32(c.st + n.to_u64() * 4, v) }
+@inline(always) @overflow(wrap) pub fn spr(c: Cpu, n: u32) -> u32 needs { std.Unsafe } { ld32(c.st + O_SPR + n.to_u64() * 4) }
+@inline(always) @overflow(wrap) pub fn set_spr(c: Cpu, n: u32, v: u32) needs { std.Unsafe } { st32(c.st + O_SPR + n.to_u64() * 4, v) }
+
+@inline(always) @overflow(wrap) pub fn ps0b(c: Cpu, n: u32) -> u64 needs { std.Unsafe } { ld64(c.st + O_PS + n.to_u64() * 16) }
+@inline(always) @overflow(wrap) pub fn ps1b(c: Cpu, n: u32) -> u64 needs { std.Unsafe } { ld64(c.st + O_PS + 8 + n.to_u64() * 16) }
+@inline(always) @overflow(wrap) pub fn set_ps0b(c: Cpu, n: u32, v: u64) needs { std.Unsafe } { st64(c.st + O_PS + n.to_u64() * 16, v) }
+@inline(always) @overflow(wrap) pub fn set_ps1b(c: Cpu, n: u32, v: u64) needs { std.Unsafe } { st64(c.st + O_PS + 8 + n.to_u64() * 16, v) }
+@inline(always) pub fn ps0(c: Cpu, n: u32) -> f64 needs { std.Unsafe } { std.f64.from_bits(ps0b(c, n)) }
+@inline(always) pub fn ps1(c: Cpu, n: u32) -> f64 needs { std.Unsafe } { std.f64.from_bits(ps1b(c, n)) }
+
+// CR fields use Dolphin's 64-bit form so a compare is one subtraction:
+// LT = bit 62, GT = signed value > 0, EQ = low 32 bits are zero, SO = bit 59.
+pub const CR_SO: u64 = 0x0800_0000_0000_0000
+
+@inline(always) @overflow(wrap)
+pub fn cr_pack(nib: u32) -> u64 {
+    let v: u64 = 0x1_0000_0000
+    if (nib & 8) != 0 { v |= 1u64 << 62 }
+    if (nib & 4) == 0 { v |= 1u64 << 63 }
+    if (nib & 2) == 0 { v |= 1 }
+    if (nib & 1) != 0 { v |= CR_SO }
+    v
+}
+
+@inline(always)
+pub fn cr_unpack(v: u64) -> u32 {
+    let n: u32 = 0
+    if (v >> 62 & 1) != 0 { n |= 8 }
+    if v.to_i64() > 0 { n |= 4 }
+    if v.to_u32() == 0 { n |= 2 }
+    if (v & CR_SO) != 0 { n |= 1 }
+    n
+}
+
+@inline(always) @overflow(wrap) pub fn crf(c: Cpu, f: u32) -> u64 needs { std.Unsafe } { ld64(c.st + O_CR + f.to_u64() * 8) }
+@inline(always) @overflow(wrap) pub fn set_crf(c: Cpu, f: u32, v: u64) needs { std.Unsafe } { st64(c.st + O_CR + f.to_u64() * 8, v) }
+@inline(always) @overflow(wrap) pub fn cr_bit(c: Cpu, b: u32) -> u32 needs { std.Unsafe } { cr_unpack(crf(c, b >> 2)) >> (3 - (b & 3)) & 1 }
+
+pub fn cr_all(c: Cpu) -> u32 needs { std.Unsafe } {
+    let r: u32 = 0
+    for i in 0..8u32 { r = r << 4 | cr_unpack(crf(c, i)) }
+    r
+}
+pub fn set_cr_masked(c: Cpu, v: u32, mask: u32) needs { std.Unsafe } {
+    for i in 0..8u32 {
+        if (mask >> (7 - i) & 1) != 0 { set_crf(c, i, cr_pack(v >> (28 - i * 4) & 15)) }
+    }
+}
+
+@inline(always) pub fn xer(c: Cpu) -> u32 needs { std.Unsafe } { get(c, O_XER) | get(c, O_CA) << 29 }
+@inline(always) pub fn set_xer(c: Cpu, v: u32) needs { std.Unsafe } {
+    put(c, O_XER, v & 0xDFFF_FFFF)
+    put(c, O_CA, v >> 29 & 1)
+}
+
+/// CPU cycles since power on, including the part of the current slice already run.
+@overflow(wrap)
+pub fn cycles(c: Cpu) -> u64 needs { std.Unsafe } {
+    get64(c, O_CYCLES) + (get(c, O_SLICE).to_i32() - get(c, O_DOWN).to_i32()).to_i64().to_u64()
+}
+/// The time base ticks once every 12 CPU cycles (40.5 MHz).
+@overflow(wrap) pub fn timebase(c: Cpu) -> u64 needs { std.Unsafe } { cycles(c) / 12 + get64(c, O_TBADJ) }
+
+/// True for the hardware register window (and EFB), at any of its mirrors. RAM never sets this bit.
+@inline(always) pub fn is_mmio(ea: u32) -> bool { (ea & 0x0800_0000) != 0 }
+
+@inline(always) @overflow(wrap) pub fn host(c: Cpu, ea: u32) -> u64 { c.mem + ea.to_u64() }
+
+@inline(always) pub fn rd8(c: Cpu, ea: u32) -> u32 needs { std.Unsafe, Pool } {
+    if is_mmio(ea) { return mmio_read(c, ea, 1) }
+    ld8(host(c, ea)).to_u32()
+}
+@inline(always) pub fn rd16(c: Cpu, ea: u32) -> u32 needs { std.Unsafe, Pool } {
+    if is_mmio(ea) { return mmio_read(c, ea, 2) }
+    ld16(host(c, ea)).swap_bytes().to_u32()
+}
+@inline(always) pub fn rd32(c: Cpu, ea: u32) -> u32 needs { std.Unsafe, Pool } {
+    if is_mmio(ea) { return mmio_read(c, ea, 4) }
+    ld32(host(c, ea)).swap_bytes()
+}
+@inline(always) @overflow(wrap) pub fn rd64(c: Cpu, ea: u32) -> u64 needs { std.Unsafe, Pool } {
+    if is_mmio(ea) { return mmio_read(c, ea, 4).to_u64() << 32 | mmio_read(c, ea + 4, 4).to_u64() }
+    ld64(host(c, ea)).swap_bytes()
+}
+@inline(always) pub fn wr8(c: Cpu, ea: u32, v: u32) needs { std.Unsafe, Pool } {
+    if is_mmio(ea) {
+        mmio_write(c, ea, v & 0xFF, 1)
+        return
+    }
+    st8(host(c, ea), v.to_u8())
+}
+@inline(always) pub fn wr16(c: Cpu, ea: u32, v: u32) needs { std.Unsafe, Pool } {
+    if is_mmio(ea) {
+        mmio_write(c, ea, v & 0xFFFF, 2)
+        return
+    }
+    st16(host(c, ea), v.to_u16().swap_bytes())
+}
+@inline(always) pub fn wr32(c: Cpu, ea: u32, v: u32) needs { std.Unsafe, Pool } {
+    if is_mmio(ea) {
+        mmio_write(c, ea, v, 4)
+        return
+    }
+    st32(host(c, ea), v.swap_bytes())
+}
+@inline(always) @overflow(wrap) pub fn wr64(c: Cpu, ea: u32, v: u64) needs { std.Unsafe, Pool } {
+    if is_mmio(ea) {
+        mmio_write(c, ea, (v >> 32).to_u32(), 4)
+        mmio_write(c, ea + 4, v.to_u32(), 4)
+        return
+    }
+    st64(host(c, ea), v.swap_bytes())
+}
+
+pub fn stopped(c: Cpu) -> bool needs { std.Unsafe } { get(c, O_STOP) != 0 }

@@ -1,0 +1,10 @@
+/// dolphin-blood: a GameCube core in Blood. GPL-2.0-or-later (semantics ported from Dolphin).
+Package {
+    name: "gekko"
+    src: "src"
+    entry: "gekko.main"
+    ffi: Ffi {
+        symbols: ["host_*", "gekko_*", "@indirect"]
+        common: Link { c_sources: ["csrc/host.c", "csrc/fonts.c"], c_flags: ["-std=gnu11", "-O2"] }
+    }
+}

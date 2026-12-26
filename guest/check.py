@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Runs the test programs and compares them with what Dolphin (66d5cd2, LLE sound, software renderer) gave.
+
+guest/ref holds Dolphin's own output, except for sound.txt and state.txt: those are hashes of our output, the
+first of runs whose samples were compared with Dolphin's, the second only to notice a change."""
+import gzip, hashlib, os, random, re, subprocess, sys, tempfile
+here = os.path.dirname(os.path.abspath(__file__))
+gekko = os.path.join(here, '..', 'out', 'gekko')
+tmp = tempfile.mkdtemp()
+failed = False
+
+def report(name, ok, text):
+    global failed
+    failed |= not ok
+    print(f"{'ok  ' if ok else 'FAIL'} {name}: {text}", flush=True)
+
+def run(*args):
+    p = subprocess.run([gekko, *map(str, args)], capture_output=True)
+    return p.stdout.decode('latin-1') + p.stderr.decode('latin-1')
+
+def dol(name): return os.path.join(here, name)
+def ref(name): return gzip.open(os.path.join(here, 'ref', name), 'rt', encoding='latin-1').read()
+
+def bench(text):
+    return {m[1]: int(m[2], 16) for m in re.finditer(r'BENCH ([a-z]+[0-9a-f]{4}) ([0-9a-f]{8})', text)}
+
+def compare(name, want, got, known=(), slack=0):
+    """d, s, l and h are results; t (and h, a count of polls, for iotest) are times in ticks."""
+    a, b = bench(want), bench(got)
+    results = [k for k in a if k[0] in 'dsl']
+    bad = [k for k in results if a[k] != b.get(k)]
+    times = [abs(a[k] - b[k]) for k in a if k[0] in 'th' and k in b]
+    near = sum(t <= 10 for t in times)
+    report(name, len(results) > 0 and set(bad) <= set(known) and len(times) - near <= slack,
+           f"{len(results)} results, {len(bad)} differ {sorted(set(bad) - set(known))[:6]}; {len(times)} timings, {near} within 10 ticks")
+    return bad
+
+def cards():
+    out = []
+    for n in 'ab':
+        r = random.Random(n)
+        b = bytearray(b'\xff' * 0x80000)
+        b[:0x3000] = r.randbytes(0x3000)
+        out.append(os.path.join(tmp, f'card_{n}.raw'))
+        open(out[-1], 'wb').write(b)
+    return out
+
+def lines(text):
+    return {m[1]: m[2] for m in re.finditer(r'(?m)^(?:BENCH )?([cztxb][0-9a-f]{3}) +([0-9a-f]{8})', text)}
+
+def stored(name, key, value, update):
+    path = os.path.join(here, 'ref', name)
+    have = dict(l.split() for l in open(path)) if os.path.exists(path) else {}
+    if update: have[key] = value; open(path, 'w').write(''.join(f'{k} {v}\n' for k, v in sorted(have.items())))
+    return have.get(key) == value
+
+update = '--update' in sys.argv
+for region in 'ntsc', 'pal':
+    a, b = cards()
+    got = run(*(['--pal'] if region == 'pal' else []), '--pad', '0508C080', '80DF994D', '--fields', 3000, '--card-a', a, '--card-b', b,
+              '--sram', os.path.join(tmp, f'sram_{region}'), dol('iotest.dol'))
+    # Three results depend on the time of day, and one timing on when the machine started.
+    compare(f'devices, {region}', ref(f'io_{region}.txt.gz'), got, known=('d0164', 'd0165', 'd0166'), slack=1)
+# Seek times depend on where the last read ended to the nearest sector, hence the slack.
+compare('disc', ref('disc.txt.gz'), run(dol('disctest.iso')), slack=20)
+
+a, b = lines(ref('gx.txt.gz')), lines(run(dol('gxtest.dol')))
+bad = sorted(k for k in a if a[k] != b.get(k))
+report('graphics', len(a) == 12500 and len(bad) <= 2, f'{len(a)} hashes, {len(bad)} differ {bad[:6]} (2 known)')
+
+for n in 'mp3player', 'oggplayer', 'modplay':
+    wav = os.path.join(tmp, n + '.wav')
+    run('--fields', 480, '--wav', wav, dol(f'snd_{n}.dol'))
+    report('sound ' + n, stored('sound.txt', n, hashlib.sha256(open(wav, 'rb').read()).hexdigest(), update), 'same samples as before')
+for n in 'acube', 'lesson06', 'texturetest', 'triangle', 'gxSprites':
+    for how in [], ['--threads', 0]:
+        h = hashlib.sha256('\n'.join(l for l in run('--hash', '--fields', 200, *how, dol(n + '.dol')).splitlines() if l.startswith(('gpu', 'state'))).encode()).hexdigest()
+        report('state ' + n, stored('state.txt', n, h, update and not how), 'same as before' + (', one thread' if how else ''))
+t = run('--lockstep', 100000, dol('bench.dol'))
+report('translator against interpreter', 'ok' in t.lower() and 'mismatch' not in t.lower(), t.strip().splitlines()[-1][:120])
+t = run('--fuzz', 1000, 7, dol('bench.dol'))
+report('random instructions', 'mismatch' not in t.lower(), t.strip().splitlines()[-1][:120])
+sys.exit(failed)

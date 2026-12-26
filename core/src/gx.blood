@@ -1,0 +1,405 @@
+/// The graphics processor's front end: write-gather pipe, command FIFO, opcode decoding and the
+/// CP, XF and BP register files. Ported from Dolphin's GPFifo, CommandProcessor, OpcodeDecoding,
+/// BPStructs and PixelEngine.
+namespace gekko
+
+// GPU state lives in the machine's state block, after the hardware registers.
+const G: u64 = 0x20000
+pub const G_BP: u64 = G // u32 x 256, 24 bits used
+pub const G_XF: u64 = G + 0x400 // u32 x 0x1060, indexed by XF address
+pub const G_CP: u64 = G + 0x4800 // u32 x 256, indexed by CP command
+pub const G_TEVC: u64 = G + 0x4C00 // i32 rgba x 4 colour registers, then x 4 constants
+const G_MASK: u64 = G + 0x4C80 // write mask for the next BP register
+const G_GATHER: u64 = G + 0x4C84 // bytes waiting in the gather pipe
+const G_PIPE: u64 = G + 0x4C90 // the pipe itself, 64 bytes
+const G_LEN: u64 = G + 0x4CD0 // bytes waiting in the command buffer
+const G_INDL: u64 = G + 0x4CD4 // inside a display list
+const G_PETOK: u64 = G + 0x4CD8 // pending token, then flags: 1 token interrupt, 2 finish, 4 scheduled
+const G_PEFLAG: u64 = G + 0x4CDC
+const G_PEAT: u64 = G + 0x4CE0 // u64 cycle at which they arrive
+const G_PESIG: u64 = G + 0x4CE8 // 1 token interrupt raised, 2 finish raised
+pub const G_BBOX: u64 = G + 0x4CF0 // u32 left, right, top, bottom
+const G_BBOXON: u64 = G + 0x4D00
+pub const G_PERF: u64 = G + 0x4D10 // u32 pixel counts x 6
+pub const G_NCACHE: u64 = G + 0x4D30 // f32 x 9: last normal, tangent, binormal
+pub const G_DRAWS: u64 = G + 0x4D58
+pub const G_WORK: u64 = G + 0x5000 // scratch for `vertex.blood` and `raster.blood`
+pub const G_TMEM: u64 = 0x40000 // 1 MiB texture memory
+pub const G_EFBC: u64 = 0x140000 // u32 x 640 x 528, 24-bit colour in the current pixel format
+pub const G_EFBZ: u64 = 0x290000 // u32 x 640 x 528, 24-bit depth
+const G_CMDS: u64 = 0x400000
+const CMDS_CAP: u32 = 0x800000
+
+pub const EFB_W: i32 = 640
+pub const EFB_H: i32 = 528
+
+const INT_PE_TOKEN: u32 = 0x200
+const INT_CP: u32 = 0x800
+
+@inline(always) @overflow(wrap) pub fn bp(c: Cpu, n: u32) -> u32 needs { std.Unsafe } { get(c, G_BP + n.to_u64() * 4) }
+@inline(always) @overflow(wrap) pub fn xf(c: Cpu, n: u32) -> u32 needs { std.Unsafe } { get(c, G_XF + n.to_u64() * 4) }
+@inline(always) @overflow(wrap) pub fn xff(c: Cpu, n: u32) -> f32 needs { std.Unsafe } { std.f32.from_bits(xf(c, n)) }
+@inline(always) @overflow(wrap) pub fn cp(c: Cpu, n: u32) -> u32 needs { std.Unsafe } { get(c, G_CP + n.to_u64() * 4) }
+@inline(always) @overflow(wrap) pub fn bits(v: u32, at: u32, n: u32) -> u32 { v >> at & ((1 << n) - 1) }
+/// Sign-extends the `n`-bit field at `at`.
+@inline(always) @overflow(wrap) pub fn sbits(v: u32, at: u32, n: u32) -> i32 { (v << (32 - at - n)).to_i32() >> (32 - n).to_i32() }
+
+/// Host address of guest physical memory as the GPU sees it.
+@inline(always) @overflow(wrap) pub fn phys(c: Cpu, a: u32) -> u64 { c.mem + (a & 0x01FF_FFFF).to_u64() }
+
+@inline(always) fn be16(p: u64) -> u32 needs { std.Unsafe } { ld16(p).swap_bytes().to_u32() }
+@inline(always) fn be32p(p: u64) -> u32 needs { std.Unsafe } { ld32(p).swap_bytes() }
+
+pub fn gx_reset(c: Cpu) needs { std.Unsafe } {
+    put(c, G_MASK, 0xFF_FFFF)
+    gx_raster_reset(c)
+}
+
+// ---- Gather pipe and FIFO -----------------------------------------------------------------------
+
+/// Appends `n` bytes to the gather pipe and forwards every full 32-byte burst.
+@overflow(wrap)
+pub fn gather(c: Cpu, v: u32, n: u32) needs { std.Unsafe, Pool } {
+    let have = get(c, G_GATHER)
+    let p = c.st + G_PIPE + have.to_u64()
+    match n {
+        1 => st8(p, v.to_u8()),
+        2 => st16(p, v.to_u16().swap_bytes()),
+        _ => st32(p, v.swap_bytes()),
+    }
+    let now = have + n
+    if now < 32 {
+        put(c, G_GATHER, now)
+        return
+    }
+    let at = r32(c, 0x3014) & 0x03FF_FFE0
+    let src = c.st + G_PIPE
+    for k in 0..4u64 { st64(phys(c, at) + k * 8, ld64(src + k * 8)) }
+    st64(src, ld64(src + 32))
+    put(c, G_GATHER, now - 32)
+    w32(c, 0x3014, if at == r32(c, 0x3010) { r32(c, 0x300C) } else { at + 32 })
+    burst(c)
+}
+
+fn cp32(c: Cpu, lo: u32) -> u32 needs { std.Unsafe } { r16(c, lo) | r16(c, lo + 2) << 16 }
+fn set_cp32(c: Cpu, lo: u32, v: u32) needs { std.Unsafe } {
+    w16(c, lo, v & 0xFFFF)
+    w16(c, lo + 2, v >> 16)
+}
+
+@overflow(wrap)
+fn burst(c: Cpu) needs { std.Unsafe, Pool } {
+    let ctrl = r16(c, 0x0002)
+    if (ctrl & 0x10) != 0 {
+        let wp = cp32(c, 0x34)
+        let next = if wp == cp32(c, 0x24) { cp32(c, 0x20) } else { wp + 32 }
+        set_cp32(c, 0x34, next)
+        if (ctrl & 1) != 0 {
+            w32(c, 0x3014, next)
+            w32(c, 0x300C, cp32(c, 0x20))
+            w32(c, 0x3010, cp32(c, 0x24))
+        }
+        set_cp32(c, 0x30, cp32(c, 0x30) + 32)
+    }
+    run_fifo(c)
+}
+
+fn at_breakpoint(c: Cpu) -> bool needs { std.Unsafe } { (r16(c, 0x0002) & 0x2) != 0 && cp32(c, 0x38) == cp32(c, 0x3C) }
+
+/// Feeds the command decoder until the FIFO is empty, disabled or stopped at a breakpoint.
+@overflow(wrap)
+pub fn run_fifo(c: Cpu) needs { std.Unsafe, Pool } {
+    while (r16(c, 0x0002) & 1) != 0 && cp32(c, 0x30) != 0 && !at_breakpoint(c) {
+        let rp = cp32(c, 0x38)
+        let len = get(c, G_LEN)
+        if len + 32 > CMDS_CAP { len = 0 }
+        for k in 0..4u64 { st64(c.st + G_CMDS + len.to_u64() + k * 8, ld64(phys(c, rp) + k * 8)) }
+        len += 32
+        set_cp32(c, 0x38, if rp == cp32(c, 0x24) { cp32(c, 0x20) } else { rp + 32 })
+        set_cp32(c, 0x30, cp32(c, 0x30) - 32)
+        let used = decode(c, c.st + G_CMDS, len)
+        let rest = len - used
+        if used != 0 {
+            // The unused tail moves to the front; source is always ahead of the destination.
+            let k: u32 = 0
+            while k < rest {
+                st8(c.st + G_CMDS + k.to_u64(), ld8(c.st + G_CMDS + (used + k).to_u64()))
+                k += 1
+            }
+        }
+        put(c, G_LEN, rest)
+    }
+    cp_interrupt(c)
+}
+
+fn cp_status(c: Cpu) -> u32 needs { std.Unsafe } {
+    let dist = cp32(c, 0x30)
+    let v: u32 = 0
+    if dist > cp32(c, 0x28) { v |= 1 }
+    if dist < cp32(c, 0x2C) { v |= 2 }
+    if dist == 0 || cp32(c, 0x38) == cp32(c, 0x34) { v |= 4 }
+    if dist == 0 || at_breakpoint(c) || (r16(c, 0x0002) & 1) == 0 { v |= 8 }
+    if at_breakpoint(c) { v |= 0x10 }
+    v
+}
+
+fn cp_interrupt(c: Cpu) needs { std.Unsafe } {
+    let s = cp_status(c)
+    let k = r16(c, 0x0002)
+    let on = (k & 1) != 0 && (((s & 0x10) != 0 && (k & 0x20) != 0) || ((s & 1) != 0 && (k & 4) != 0) || ((s & 2) != 0 && (k & 8) != 0))
+    if on != ((get(c, H_CAUSE) & INT_CP) != 0) { set_cause(c, INT_CP, on) }
+}
+
+/// Reads of the command processor and pixel engine that aren't plain registers.
+pub fn gx_read(c: Cpu, o: u32) -> Option<u32> needs { std.Unsafe, Pool } {
+    match o {
+        0x0000 => .Some(cp_status(c)),
+        0x0004 => .Some(0),
+        0x0064 => .Some(4),
+        0x1010 | 0x1012 | 0x1014 | 0x1016 => {
+            gpu_finish(c)
+            .Some(get(c, G_BBOX + ((o - 0x1010) * 2).to_u64()))
+        }
+        k if k >= 0x1018 && k <= 0x102E => {
+            gpu_finish(c)
+            let v = get(c, G_PERF + ((o - 0x1018) / 4 * 4).to_u64()) / 3
+            .Some(if (o & 2) != 0 { v >> 16 } else { v & 0xFFFF })
+        }
+        _ => .None,
+    }
+}
+
+/// Side effects of a write to the CP (0x0000) or PE (0x1000) page, after it reached the register file.
+pub fn gx_write(c: Cpu, o: u32, v: u32) needs { std.Unsafe, Pool } {
+    if o < 0x1000 {
+        if o >= 0x20 && o < 0x40 {
+            // Pointers are 32-byte aligned physical addresses.
+            w16(c, o, r16(c, o) & (if (o & 2) != 0 { 0x03FF } else { 0xFFE0 }))
+        }
+        if o == 2 { w16(c, 2, v & 0x3F) }
+        run_fifo(c)
+        return
+    }
+    if o == 0x100A {
+        let sig = get(c, G_PESIG)
+        if (v & 4) != 0 { sig &= ~1u32 }
+        if (v & 8) != 0 { sig &= ~2u32 }
+        put(c, G_PESIG, sig)
+        w16(c, 0x100A, v & 3)
+        pe_interrupt(c)
+    }
+}
+
+/// GXAbortFrame: drops everything queued.
+pub fn fifo_abort(c: Cpu) needs { std.Unsafe } {
+    put(c, G_GATHER, 0)
+    put(c, G_LEN, 0)
+    w16(c, 2, 0x10)
+    set_cp32(c, 0x2C, 0)
+    set_cp32(c, 0x28, 0x03FF_FFE0)
+    set_cp32(c, 0x30, 0)
+}
+
+// ---- Pixel engine interrupts ----------------------------------------------------------------------
+
+fn pe_interrupt(c: Cpu) needs { std.Unsafe } {
+    let on = get(c, G_PESIG) & r16(c, 0x100A)
+    set_cause(c, INT_PE_TOKEN, (on & 1) != 0)
+    set_cause(c, INT_PE_FINISH, (on & 2) != 0)
+}
+
+@overflow(wrap)
+fn pe_raise(c: Cpu, flag: u32) needs { std.Unsafe } {
+    cache_stale(c)
+    let f = get(c, G_PEFLAG)
+    if (f & 4) == 0 {
+        // Dolphin leaves the game at least 500 cycles to set up its interrupt state.
+        put64(c, G_PEAT, cycles(c) + 500)
+        end_slice(c)
+    }
+    put(c, G_PEFLAG, f | flag | 4)
+}
+
+/// Delivers a due token or finish event; returns cycles until the next one, or 0 when idle.
+@overflow(wrap)
+pub fn pe_poll(c: Cpu, now: u64) -> u64 needs { std.Unsafe } {
+    let f = get(c, G_PEFLAG)
+    if (f & 4) == 0 { return 0 }
+    let at = get64(c, G_PEAT)
+    if now < at { return at - now }
+    put(c, G_PEFLAG, 0)
+    w16(c, 0x100E, get(c, G_PETOK))
+    put(c, G_PESIG, get(c, G_PESIG) | f & 3)
+    pe_interrupt(c)
+    0
+}
+
+// ---- Command decoding -----------------------------------------------------------------------------
+
+/// Runs complete commands from `p` and returns how many of the `len` bytes they took.
+@overflow(wrap)
+fn decode(c: Cpu, p: u64, len: u32) -> u32 needs { std.Unsafe, Pool } {
+    let at: u32 = 0
+    while at < len {
+        let q = p + at.to_u64()
+        let left = len - at
+        let op = ld8(q).to_u32()
+        if op == 0 {
+            at += 1
+            continue
+        }
+        if op == 0x61 {
+            if left < 5 { break }
+            load_bp(c, ld8(q + 1).to_u32(), be32p(q + 1) & 0xFF_FFFF)
+            at += 5
+            continue
+        }
+        if op >= 0x80 && op <= 0xBF {
+            if left < 3 { break }
+            let n = be16(q + 1)
+            let size = vertex_size(c, op & 7)
+            if left - 3 < n * size { break }
+            if n != 0 { draw(c, op >> 3 & 7, op & 7, q + 3, n, size) }
+            at += 3 + n * size
+            continue
+        }
+        match op {
+            0x08 => {
+                if left < 6 { break }
+                put(c, G_CP + ld8(q + 1).to_u64() * 4, be32p(q + 2))
+                at += 6
+            }
+            0x10 => {
+                if left < 5 { break }
+                let w = be32p(q + 1)
+                let n = (w >> 16 & 15) + 1
+                if left < 5 + n * 4 { break }
+                load_xf(c, w & 0xFFFF, n, q + 5)
+                at += 5 + n * 4
+            }
+            0x20 | 0x28 | 0x30 | 0x38 => {
+                if left < 5 { break }
+                let w = be32p(q + 1)
+                let arr = op / 8 + 8
+                load_xf(c, w & 0xFFF, (w >> 12 & 15) + 1, phys(c, cp(c, 0xA0 + arr) + (w >> 16) * cp(c, 0xB0 + arr)))
+                at += 5
+            }
+            0x40 => {
+                if left < 9 { break }
+                if get(c, G_INDL) == 0 {
+                    put(c, G_INDL, 1)
+                    let _ = decode(c, phys(c, be32p(q + 1) & ~31u32), be32p(q + 5) & 0x01FF_FFE0)
+                    put(c, G_INDL, 0)
+                }
+                at += 9
+            }
+            // Cache invalidation, metrics and the unknown opcodes hardware ignores.
+            _ => { at += 1 }
+        }
+    }
+    at
+}
+
+@overflow(wrap)
+fn load_xf(c: Cpu, addr: u32, n: u32, p: u64) needs { std.Unsafe } {
+    for k in 0..n {
+        let a = addr + k
+        if a >= 0x101A && a < 0x1020 { gx_dirty(c) }
+        if a < 0x1058 { put(c, G_XF + a.to_u64() * 4, be32p(p + k.to_u64() * 4)) }
+    }
+}
+
+@overflow(wrap)
+fn load_bp(c: Cpu, r: u32, raw: u32) needs { std.Unsafe, Pool } {
+    let v = raw
+    if r == 0xFE {
+        put(c, G_MASK, raw)
+    } else {
+        let mask = get(c, G_MASK)
+        if mask != 0xFF_FFFF {
+            v = (bp(c, r) & ~mask) | (raw & mask)
+            put(c, G_MASK, 0xFF_FFFF)
+        }
+    }
+    put(c, G_BP + r.to_u64() * 4, v)
+    gx_dirty(c)
+    match r {
+        0x45 => {
+            if (v & 0xFF) == 2 { pe_raise(c, 2) }
+        }
+        0x47 | 0x48 => {
+            put(c, G_PETOK, v & 0xFFFF)
+            pe_raise(c, if r == 0x48 { 1 } else { 0 })
+        }
+        0x52 => {
+            gpu_finish(c)
+            efb_copy(c, v)
+            cache_stale(c)
+        }
+        0x66 => cache_stale(c),
+        // Bounding box limits: x (0x55) and y (0x56).
+        0x55 | 0x56 => {
+            gpu_finish(c)
+            let o = G_BBOX + ((r - 0x55) * 8).to_u64()
+            put(c, o, v & 0x3FF)
+            put(c, o + 4, v >> 10 & 0x3FF)
+        }
+        0x57 => {
+            gpu_finish(c)
+            for k in 0..6u64 { put(c, G_PERF + k * 4, get(c, G_PERF + k * 4) % 3) }
+        }
+        0x63 => {
+            if v != 0 { preload(c, v) }
+            cache_stale(c)
+        }
+        0x65 => {
+            blit(c.st + G_TMEM + ((v & 0x3FF) << 9).to_u64(), phys(c, bp(c, 0x64) << 5), (v >> 10 & 0x7FF) * 32)
+            cache_stale(c)
+        }
+        k if k >= 0xE0 && k <= 0xE7 => {
+            let base = G_TEVC + ((r - 0xE0) / 2 * 16).to_u64() + (if (v >> 23) != 0 { 64 } else { 0 })
+            if (r & 1) == 0 {
+                put(c, base, sbits(v, 0, 11).to_u32())
+                put(c, base + 12, sbits(v, 12, 11).to_u32())
+            } else {
+                put(c, base + 8, sbits(v, 0, 11).to_u32())
+                put(c, base + 4, sbits(v, 12, 11).to_u32())
+            }
+        }
+        _ => (),
+    }
+}
+
+@overflow(wrap)
+pub fn blit(dst: u64, src: u64, n: u32) needs { std.Unsafe } {
+    let k: u64 = 0
+    let e = n.to_u64()
+    while k + 8 <= e {
+        st64(dst + k, ld64(src + k))
+        k += 8
+    }
+    while k < e {
+        st8(dst + k, ld8(src + k))
+        k += 1
+    }
+}
+
+/// GX_PreloadEntireTexture: copies tiles into texture memory, AR and GB halves of RGBA8 apart.
+@overflow(wrap)
+fn preload(c: Cpu, v: u32) needs { std.Unsafe } {
+    let src = bp(c, 0x60) << 5
+    let even = bp(c, 0x61) * 32
+    let odd = bp(c, 0x62) * 32
+    let n = v & 0x7FFF
+    if (v >> 15 & 3) != 3 {
+        if even < 0x10_0000 { blit(c.st + G_TMEM + even.to_u64(), phys(c, src), std.num.min(n * 32, 0x10_0000 - even)) }
+        return
+    }
+    for k in 0..n {
+        let e = even + k * 32
+        let o = odd + k * 32
+        if e + 32 > 0x10_0000 || o + 32 > 0x10_0000 { return }
+        blit(c.st + G_TMEM + e.to_u64(), phys(c, src + k * 64), 32)
+        blit(c.st + G_TMEM + o.to_u64(), phys(c, src + k * 64 + 32), 32)
+    }
+}

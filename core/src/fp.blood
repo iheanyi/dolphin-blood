@@ -1,0 +1,158 @@
+/// Gekko floating-point quirks, ported from Dolphin's Interpreter_FPUtils.h and FloatUtils.cpp.
+namespace gekko
+
+const SIGN: u64 = 0x8000_0000_0000_0000
+const EXPM: u64 = 0x7FF0_0000_0000_0000
+const FRAC: u64 = 0x000F_FFFF_FFFF_FFFF
+const QNAN: u64 = 0x7FF8_0000_0000_0000
+
+@inline(always) fn nan(b: u64) -> bool { (b & ~SIGN) > EXPM }
+@inline(always) fn quiet(b: u64) -> u64 { b | 0x0008_0000_0000_0000 }
+
+/// Result `r` of an operation on `a`, `b`, `d`, with Gekko's NaN choice: first NaN operand, else default.
+@inline(always)
+pub fn nan_pick(r: f64, a: u64, b: u64, d: u64) -> f64 {
+    if r == r { return r }
+    if nan(a) { return std.f64.from_bits(quiet(a)) }
+    if nan(b) { return std.f64.from_bits(quiet(b)) }
+    if nan(d) { return std.f64.from_bits(quiet(d)) }
+    std.f64.from_bits(QNAN)
+}
+
+/// Round to single precision; `ni` is FPSCR[NI], which flushes subnormals to zero.
+@inline(always)
+pub fn force_single(ni: bool, v: f64) -> f64 {
+    let b = v.to_bits()
+    if ni && (b & ~SIGN) < 0x3810_0000_0000_0000 { return std.f64.from_bits(b & SIGN) }
+    v.to_f32().to_f64()
+}
+@inline(always)
+pub fn force_double(ni: bool, v: f64) -> f64 {
+    let b = v.to_bits()
+    if ni && (b & EXPM) == 0 { return std.f64.from_bits(b & SIGN) }
+    v
+}
+
+/// Single-precision multiplies only see 25 bits of frC.
+@inline(always) @overflow(wrap)
+pub fn force25(v: f64) -> f64 {
+    let b = v.to_bits()
+    if (b & EXPM) == 0 && (b & FRAC) != 0 {
+        let shift = (b & FRAC).leading_zeros() - 11
+        let keep = (0xFFFF_FFFF_F800_0000u64.to_i64() >> shift.to_i64()).to_u64()
+        let round = 0x800_0000u64 >> shift
+        return std.f64.from_bits((b & keep) + (b & round))
+    }
+    std.f64.from_bits((b & 0xFFFF_FFFF_F800_0000) + (b & 0x800_0000))
+}
+
+/// a * c + b, rounded so that a later conversion to single rounds only once.
+@inline(always) @overflow(wrap)
+pub fn madd(a: f64, c: f64, b: f64, single: bool) -> f64 {
+    if !single { return nan_pick(std.f64.fma(a, c, b), a.to_bits(), b.to_bits(), c.to_bits()) }
+    let cr = force25(c)
+    let r = std.f64.fma(a, cr, b)
+    let bits = r.to_bits()
+    if (bits & 0x1FFF_FFFF) == 0x1000_0000 {
+        let ap = b - r
+        let bp = r + ap
+        let err = std.f64.fma(a, cr, ap) + (b - bp)
+        if err != 0.0 {
+            r = std.f64.from_bits(if (err > 0.0) == (r > 0.0) { bits + 1 } else { bits - 1 })
+        }
+    }
+    nan_pick(r, a.to_bits(), b.to_bits(), c.to_bits())
+}
+
+/// The bit pattern `stfs` writes for a register value.
+@inline(always) @overflow(wrap)
+pub fn to_single_bits(x: u64) -> u32 {
+    let e = (x >> 52 & 0x7FF).to_u32()
+    if e > 896 || (x & ~SIGN) == 0 || e < 874 {
+        return ((x >> 32) & 0xC000_0000).to_u32() | (x >> 29 & 0x3FFF_FFFF).to_u32()
+    }
+    let t = 0x8000_0000u32 | ((x & FRAC) >> 21).to_u32()
+    t >> (905 - e) | (x >> 32 & 0x8000_0000).to_u32()
+}
+@inline(always)
+pub fn from_single_bits(v: u32) -> u64 {
+    if (v & 0x7F80_0000) == 0x7F80_0000 {
+        // Infinity and NaN keep their payload, including signalling NaNs.
+        return (v.to_u64() & 0x8000_0000) << 32 | EXPM | (v.to_u64() & 0x7F_FFFF) << 29
+    }
+    std.f32.from_bits(v).to_f64().to_bits()
+}
+
+const RSQ_BASE: [u32; 32] = [
+    0x1a7e800, 0x17cb800, 0x1552800, 0x130c000, 0x10f2000, 0x0eff000, 0x0d2e000, 0x0b7c000,
+    0x09e5000, 0x0867000, 0x06ff000, 0x05ab800, 0x046a000, 0x0339800, 0x0218800, 0x0105800,
+    0x3ffa000, 0x3c29000, 0x38aa000, 0x3572000, 0x3279000, 0x2fb7000, 0x2d26000, 0x2ac0000,
+    0x2881000, 0x2665000, 0x2468000, 0x2287000, 0x20c1000, 0x1f12000, 0x1d79000, 0x1bf4000,
+]
+const RSQ_DEC: [u32; 32] = [
+    0x568, 0x4f3, 0x48d, 0x435, 0x3e7, 0x3a2, 0x365, 0x32e, 0x2fc, 0x2d0, 0x2a8, 0x283, 0x261, 0x243, 0x226, 0x20b,
+    0x7a4, 0x700, 0x670, 0x5f2, 0x584, 0x524, 0x4cc, 0x47e, 0x43a, 0x3fa, 0x3c2, 0x38e, 0x35e, 0x332, 0x30a, 0x2e6,
+]
+const RES_BASE: [u32; 32] = [
+    0x7ff800, 0x783800, 0x70ea00, 0x6a0800, 0x638800, 0x5d6200, 0x579000, 0x520800, 0x4cc800, 0x47ca00, 0x430800,
+    0x3e8000, 0x3a2c00, 0x360800, 0x321400, 0x2e4a00, 0x2aa800, 0x272c00, 0x23d600, 0x209e00, 0x1d8800, 0x1a9000,
+    0x17ae00, 0x14f800, 0x124400, 0x0fbe00, 0x0d3800, 0x0ade00, 0x088400, 0x065000, 0x041c00, 0x020c00,
+]
+const RES_DEC: [u32; 32] = [
+    0x3e1, 0x3a7, 0x371, 0x340, 0x313, 0x2ea, 0x2c4, 0x2a0, 0x27f, 0x261, 0x245, 0x22a, 0x212, 0x1fb, 0x1e5, 0x1d1,
+    0x1be, 0x1ac, 0x19b, 0x18b, 0x17c, 0x16e, 0x15b, 0x15b, 0x143, 0x143, 0x12d, 0x12d, 0x11a, 0x11a, 0x108, 0x106,
+]
+
+/// `frsqrte`: the hardware's table-driven reciprocal square root estimate.
+@overflow(wrap)
+pub fn rsqrte(v: f64) -> f64 {
+    let b = v.to_bits()
+    let m = b & FRAC
+    let e = (b & EXPM).to_i64()
+    if m == 0 && e == 0 { return std.f64.from_bits((b & SIGN) | EXPM) }
+    if e.to_u64() == EXPM {
+        if m != 0 { return std.f64.from_bits(quiet(b)) }
+        return if (b & SIGN) != 0 { std.f64.from_bits(QNAN) } else { 0.0 }
+    }
+    if (b & SIGN) != 0 { return std.f64.from_bits(QNAN) }
+    let one: i64 = 1i64 << 52
+    if e == 0 {
+        while (m & (1u64 << 52)) == 0 {
+            e -= one
+            m = m << 1
+        }
+        m &= FRAC
+        e += one
+    }
+    let lsb = (e & one).to_u64()
+    let ex = ((0x3FFi64 << 52) - (e - (0x3FEi64 << 52)) / 2) & (0x7FFi64 << 52)
+    let i = (lsb | m) >> 37
+    let k = i / 2048
+    let est = (RSQ_BASE[k].to_u64() - RSQ_DEC[k].to_u64() * (i % 2048)) << 26
+    std.f64.from_bits(ex.to_u64() | est)
+}
+
+/// `fres`: the hardware's table-driven reciprocal estimate.
+@overflow(wrap)
+pub fn fres(v: f64) -> f64 {
+    let b = v.to_bits()
+    let m = b & FRAC
+    let s = b & SIGN
+    let e = b & EXPM
+    if m == 0 && e == 0 { return std.f64.from_bits(s | EXPM) }
+    if e == EXPM { return std.f64.from_bits(if m == 0 { s } else { quiet(b) }) }
+    if e < 895u64 << 52 { return std.f64.from_bits(s | 0x47EF_FFFF_E000_0000) }
+    if e >= 1149u64 << 52 { return std.f64.from_bits(s) }
+    let i = m >> 37
+    let k = i / 1024
+    let est = (RES_BASE[k].to_u64() - (RES_DEC[k].to_u64() * (i % 1024) + 1) / 2) << 29
+    std.f64.from_bits(s | ((0x7FDu64 << 52) - e) | est)
+}
+
+/// Scale factor for a 6-bit GQR scale: 2^-s when loading, its inverse when storing.
+@inline(always) @overflow(wrap)
+pub fn quant_scale(s: u32, load: bool) -> f32 {
+    let signed = (s << 26).to_i32() >> 26
+    let e = if load { 127 - signed } else { 127 + signed }
+    std.f32.from_bits(e.to_u32() << 23)
+}

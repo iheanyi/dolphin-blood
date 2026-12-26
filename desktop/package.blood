@@ -1,0 +1,12 @@
+/// The SDL3 desktop window. Kept apart from the core so headless and Android builds don't need SDL.
+Package {
+    name: "desktop"
+    src: "src"
+    entry: "desktop.main"
+    deps: [Dep { name: "gekko", source: .Path { path: "../core" }, allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["SDL_*", "@indirect"]
+        macos: Link { libs: ["SDL3"], ld_flags: ["-L/opt/homebrew/lib"] }
+        linux: Link { libs: ["SDL3"] }
+    }
+}

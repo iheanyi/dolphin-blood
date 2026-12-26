@@ -1,0 +1,1648 @@
+/// PowerPC to ARM64 JIT.
+///
+/// Registers while guest code runs:
+///   x27 state block, x28 guest memory, w3 cycles left, w26 CTR, x0-x2 scratch, v0-v3 scratch,
+///   the rest hold guest registers for good (`HG`, `HF`), so block edges move nothing.
+///
+/// Each pinned float register is in one of four forms, tracked at compile time:
+///   P  two doubles          S   two singles
+///   SD two equal singles    L   one double, with ps1 parked in O_PSUP
+/// Blocks are compiled per (address, forms at entry), so loops settle into their natural forms and
+/// need no conversions at all. The dispatcher's table only holds the all-P version.
+namespace gekko
+
+const NOREG: u32 = 99
+/// Host register for each guest GPR.
+const HG: [u32; 32] = [
+    4, 5, 99, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 25, 24, 23, 22, 21, 20, 19, 17, 16,
+]
+/// Host vector register for each guest FPR.
+const HF: [u32; 32] = [
+    4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 99, 99, 99, 99, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+]
+const ST: u32 = 27
+const MEM: u32 = 28
+const CTR: u32 = 26
+const DOWN: u32 = 3
+
+const FP: u8 = 0
+const FS: u8 = 1
+const FSD: u8 = 2
+const FL: u8 = 3
+
+const O_LINK: u64 = 0x328 // 1 + index of the exit that wants linking
+const O_CB: u64 = 0x330 // callback addresses: interpret, load, store
+const O_HOST: u64 = 0x348 // saved host sp
+const O_X30: u64 = 0x350
+const O_PSUP: u64 = 0x1800 // parked ps1 of L-form registers
+const O_RAW: u64 = 0x1900 // raw vector registers across callbacks
+
+const CODE_SIZE: u64 = 64 * 1024 * 1024
+const TABLE_SIZE: u64 = 1 << 27
+const MAX_BLOCK: u32 = 100
+const MAX_VARIANTS: u32 = 12
+
+pub extern service Code { @indirect fn run(fp: u64, st: u64, mem: u64, code: u64) -> u64; }
+pub extern service Sym {
+    @c_symbol("gekko_interp") fn interp() -> std.ffi.CFn<fn(u64, u64, u32, u32)>;
+    @c_symbol("gekko_load") fn load() -> std.ffi.CFn<fn(u64, u64, u32, u32) -> u32>;
+    @c_symbol("gekko_store") fn store() -> std.ffi.CFn<fn(u64, u64, u32, u32, u32)>;
+}
+
+@c_fn("gekko_interp") @overflow(wrap)
+fn on_interp(st: u64, mem: u64, pc: u32, inst: u32) {
+    provide { std.Unsafe, Pool } {
+        let c = Cpu { st, mem }
+        put(c, O_PC, pc)
+        put(c, O_NPC, pc + 4)
+        exec_checked(c, inst)
+    }
+}
+@c_fn("gekko_load")
+fn on_load(st: u64, mem: u64, ea: u32, n: u32) -> u32 { provide { std.Unsafe, Pool } { mmio_read(Cpu { st, mem }, ea, n) } }
+@c_fn("gekko_store")
+fn on_store(st: u64, mem: u64, ea: u32, n: u32, v: u32) {
+    provide { std.Unsafe, Pool } { mmio_write(Cpu { st, mem }, ea, if n == 1 { v & 0xFF } else if n == 2 { v & 0xFFFF } else { v }, n) }
+}
+
+/// Work emitted after the block body, off the hot path.
+enum Far {
+    /// Device load of `n` bytes at w1 into host register `d`; `sx` sign-extends a halfword.
+    Load { site: u64, back: u64, n: u32, d: u32, sx: bool },
+    Store { site: u64, back: u64, n: u32, v: u32 },
+    /// Whole-instruction fallback for float accesses to devices.
+    Interp { site: u64, back: u64, pc: u32, inst: u32, forms: [u8; 32], after: u8 },
+    Exit { site: u64, to: u32, n: u32, forms: [u8; 32] },
+    /// Leaves through the address in NPC (exceptions).
+    Raise { site: u64, pc: u32, inst: u32, n: u32, forms: [u8; 32] },
+    /// Interprets the instruction, then continues in a fresh block (a GQR guess went wrong).
+    Bail { site: u64, pc: u32, inst: u32, n: u32, forms: [u8; 32] },
+    /// Returns to the dispatcher loop because cached code is stale.
+    Flush { site: u64, pc: u32, n: u32, forms: [u8; 32] },
+    /// Unordered float compare: writes the CR value and resumes.
+    Unordered { site: u64, back: u64, field: u32 },
+}
+
+@derive(Copy) struct Link { pc: u32, key: u64, site: u64, tail: u64 }
+
+pub struct Jit {
+    c: Cpu
+    base: u64
+    p: u64
+    start: u64 // first byte after the stubs
+    enter: u64
+    leave: u64
+    link_exit: u64
+    dispatch: u64
+    s_interp: u64
+    s_load: u64
+    s_store: u64
+    links: Vec<Link>
+    blocks: Map<u64, u64>
+    variants: Map<u32, u32>
+    far: Vec<Far>
+    first: u32 // guest address of the block being compiled
+    forms: [u8; 32]
+    flags: u32 // CR field the host flags describe, or NOREG
+    fpflags: bool
+    fpu_ok: bool
+    gqr: [u32; 8] // load/store types verified so far in this block, or NOREG
+    pub compiled: u64
+}
+
+@inline(always) @overflow(wrap) fn e(mut j: Jit, w: u32) needs { std.Unsafe } {
+    st32(j.p, w)
+    j.p += 4
+}
+@inline(always) @overflow(wrap) fn go(mut j: Jit, w: u32, to: u64) needs { std.Unsafe } { e(mut j, a64.aim(w, j.p, to)) }
+@inline(always) fn patch(at: u64, to: u64) needs { std.Unsafe } { st32(at, a64.aim(ld32(at), at, to)) }
+/// Emits a branch to be aimed later and returns its address.
+@inline(always) fn hole(mut j: Jit, w: u32) -> u64 needs { std.Unsafe } {
+    let at = j.p
+    e(mut j, w)
+    at
+}
+
+fn imm(mut j: Jit, d: u32, v: u32) needs { std.Unsafe } {
+    if v >> 16 == 0xFFFF {
+        e(mut j, 0x1280_0000 | (~v & 0xFFFF) << 5 | d)
+        return
+    }
+    if (v & 0xFFFF) == 0 && v != 0 {
+        e(mut j, 0x52A0_0000 | (v >> 16) << 5 | d)
+        return
+    }
+    e(mut j, a64.movz(d, v & 0xFFFF))
+    if v >> 16 != 0 { e(mut j, a64.movk16(d, v >> 16)) }
+}
+
+// ---- Guest register access ---------------------------------------------------------------------
+
+/// Host register holding guest GPR `r`, loading unpinned ones into `tmp`.
+@inline fn src(mut j: Jit, r: u32, tmp: u32) -> u32 needs { std.Unsafe } {
+    let h = HG[r.to_u64()]
+    if h != NOREG { return h }
+    e(mut j, a64.ldr(tmp, ST, r.to_u64() * 4))
+    tmp
+}
+@inline fn dst(r: u32, tmp: u32) -> u32 {
+    let h = HG[r.to_u64()]
+    if h != NOREG { h } else { tmp }
+}
+@inline fn done(mut j: Jit, r: u32, h: u32) needs { std.Unsafe } { if HG[r.to_u64()] == NOREG { e(mut j, a64.str(h, ST, r.to_u64() * 4)) } }
+
+/// d = n + signed 32-bit constant.
+@overflow(wrap)
+fn add_imm(mut j: Jit, d: u32, n: u32, v: u32) needs { std.Unsafe } {
+    let m = 0 - v
+    if v < 4096 {
+        if v != 0 || d != n { e(mut j, a64.imm12(a64.ADDI, d, n, v)) }
+    } else if m < 4096 {
+        e(mut j, a64.imm12(a64.SUBI, d, n, m))
+    } else if (v & 0xFFF) == 0 && v < 0x100_0000 {
+        e(mut j, a64.sh12(a64.ADDI, d, n, v >> 12))
+    } else if (m & 0xFFF) == 0 && m < 0x100_0000 {
+        e(mut j, a64.sh12(a64.SUBI, d, n, m >> 12))
+    } else {
+        imm(mut j, 2, v)
+        e(mut j, a64.r3(a64.ADD, d, n, 2))
+    }
+}
+
+/// Stores the comparison of guest value `h` with zero into CR0, leaving host flags describing it.
+fn record(mut j: Jit, h: u32) needs { std.Unsafe } {
+    e(mut j, a64.r2(a64.SXTW, 0, h))
+    e(mut j, a64.imm12(a64.SUBSI | a64.X, a64.ZR, 0, 0))
+    put_cr(mut j, 0)
+}
+/// x0 holds a fresh compare result and the flags match it.
+fn put_cr(mut j: Jit, f: u32) needs { std.Unsafe } {
+    e(mut j, 0x9200_0000 | 1 << 22 | 4 << 16 | 62 << 10) // and x0, x0, #~(1 << 59)
+    e(mut j, a64.str_x(0, ST, O_CR + f.to_u64() * 8))
+    j.flags = f
+    j.fpflags = false
+}
+
+// ---- Float forms -------------------------------------------------------------------------------
+
+fn form_key(f: [u8; 32]) -> u64 {
+    let k: u64 = 0
+    for i in 0..32u64 { k |= f[i].to_u64() << (i * 2) }
+    k
+}
+
+/// Converts one register to P form in place.
+fn to_pair(mut j: Jit, r: u64, f: u8) needs { std.Unsafe } {
+    let h = HF[r]
+    if f == FS || f == FSD {
+        e(mut j, a64.r2(a64.FCVTL, h, h))
+    } else if f == FL {
+        e(mut j, a64.ldr_d(0, ST, O_PSUP + r * 8))
+        e(mut j, a64.r2(a64.INS_D1_D0, h, 0))
+    }
+}
+fn all_pairs(mut j: Jit, f: [u8; 32]) needs { std.Unsafe } { for r in 0..32u64 { if f[r] != FP { to_pair(mut j, r, f[r]) } } }
+
+/// Scalar double view of ps0.
+fn dsrc(mut j: Jit, r: u32, tmp: u32) -> u32 needs { std.Unsafe } {
+    let k = r.to_u64()
+    if j.forms[k] == FP || j.forms[k] == FL { return HF[k] }
+    e(mut j, a64.r2(a64.FCVT_DS, tmp, HF[k]))
+    tmp
+}
+fn is_single(j: Jit, r: u32) -> bool { j.forms[r.to_u64()] == FS || j.forms[r.to_u64()] == FSD }
+
+/// Makes `r` ready to receive a scalar double, parking the ps1 it must keep.
+fn ddst(mut j: Jit, r: u32) -> u32 needs { std.Unsafe } {
+    let k = r.to_u64()
+    let h = HF[k]
+    let f = j.forms[k]
+    if f == FSD {
+        e(mut j, a64.r2(a64.FCVT_DS, 0, h))
+        e(mut j, a64.str_d(0, ST, O_PSUP + k * 8))
+    } else if f != FL {
+        let v = h
+        if f == FS {
+            e(mut j, a64.r2(a64.FCVTL, 0, h))
+            v = 0
+        }
+        e(mut j, a64.imm12(a64.ADDI | a64.X, 0, ST, (O_PSUP + k * 8).to_u32() & 0xFFF))
+        e(mut j, a64.sh12(a64.ADDI | a64.X, 0, 0, (O_PSUP + k * 8).to_u32() >> 12))
+        e(mut j, 0x4D00_8400 | v) // st1 {v.d}[1], [x0]
+    }
+    j.forms[k] = FL
+    h
+}
+
+// ---- Leaving a block ---------------------------------------------------------------------------
+
+/// Charges `n` cycles and jumps to guest address `to`, linking directly once it is compiled.
+/// The jump site starts out aimed at the slow path emitted by `exit_slow`.
+@overflow(wrap)
+fn exit_to(mut j: Jit, to: u32, n: u32) needs { std.Unsafe } {
+    e(mut j, a64.imm12(a64.SUBSI, DOWN, DOWN, n))
+    let le = hole(mut j, a64.b_cond(a64.LE))
+    let site = hole(mut j, a64.B)
+    let slow = j.p
+    patch(le, slow)
+    patch(site, slow)
+    let key = form_key(j.forms)
+    all_pairs(mut j, j.forms)
+    imm(mut j, 0, to)
+    imm(mut j, 1, j.links.len().to_u32() + 1)
+    let tail = j.p
+    go(mut j, a64.B, j.link_exit)
+    j.links.push(Link { pc: to, key, site, tail })
+    if j.blocks.lookup(block_key(to, key)) is .Some(code) { patch(site, code) }
+}
+@overflow(wrap) fn block_key(pc: u32, forms: u64) -> u64 {
+    if forms == 0 { return pc.to_u64() }
+    (forms * 0x9E37_79B9_7F4A_7C15).rotate_left(23) * 0xD6E8_FEB8_6659_FD93 ^ pc.to_u64() | 1
+}
+
+/// Charges `n` cycles and jumps to the guest address in w0.
+fn exit_indirect(mut j: Jit, n: u32) needs { std.Unsafe } {
+    all_pairs(mut j, j.forms)
+    e(mut j, a64.imm12(a64.SUBSI, DOWN, DOWN, n))
+    go(mut j, a64.B, j.dispatch)
+}
+
+// ---- Fallback ----------------------------------------------------------------------------------
+
+fn sync_fpr(mut j: Jit, r: u32) needs { std.Unsafe } {
+    let k = r.to_u64()
+    let h = HF[k]
+    if h == NOREG { return }
+    match j.forms[k] {
+        FP => e(mut j, a64.str_q(h, ST, O_PS + k * 16)),
+        FL => {
+            e(mut j, a64.ldr_d(0, ST, O_PSUP + k * 8))
+            e(mut j, a64.str_d(h, ST, O_PS + k * 16))
+            e(mut j, a64.str_d(0, ST, O_PS + k * 16 + 8))
+        }
+        _ => {
+            e(mut j, a64.r2(a64.FCVTL, 0, h))
+            e(mut j, a64.str_q(0, ST, O_PS + k * 16))
+        }
+    }
+}
+
+/// Runs one instruction in the interpreter. Float operands go through the state block; the result
+/// register comes back in form `after`.
+fn fallback(mut j: Jit, pc: u32, i: u32, after: u8) needs { std.Unsafe } {
+    let fpu = uses_fpu(i)
+    if fpu {
+        sync_fpr(mut j, i >> 21 & 31)
+        if i >> 26 == 4 || i >> 26 == 59 || i >> 26 == 63 {
+            sync_fpr(mut j, i >> 16 & 31)
+            sync_fpr(mut j, i >> 11 & 31)
+            sync_fpr(mut j, i >> 6 & 31)
+        }
+    }
+    imm(mut j, 0, pc)
+    imm(mut j, 1, i)
+    go(mut j, a64.BL, j.s_interp)
+    j.flags = NOREG
+    if fpu && HF[(i >> 21 & 31).to_u64()] != NOREG && writes_fpr(i) {
+        let k = (i >> 21 & 31).to_u64()
+        let h = HF[k]
+        match after {
+            FP => e(mut j, a64.ldr_q(h, ST, O_PS + k * 16)),
+            FL => {
+                e(mut j, a64.ldr_d(h, ST, O_PS + k * 16))
+                e(mut j, a64.ldr_d(0, ST, O_PS + k * 16 + 8))
+                e(mut j, a64.str_d(0, ST, O_PSUP + k * 8))
+            }
+            _ => {
+                e(mut j, a64.ldr_q(0, ST, O_PS + k * 16))
+                e(mut j, a64.r2(a64.FCVTN, h, 0))
+            }
+        }
+        j.forms[k] = after
+    }
+}
+fn writes_fpr(i: u32) -> bool {
+    let op = i >> 26
+    if op == 52 || op == 53 || op == 54 || op == 55 || op == 60 || op == 61 { return false }
+    let x = i >> 1 & 0x3FF
+    if op == 31 { return x < 663 }
+    if op == 4 { return x != 1014 && x != 0 && x != 32 && x != 64 && x != 96 && (x & 31) != 7 }
+    if op == 63 { return x != 0 && x != 32 && x != 64 }
+    true
+}
+/// The form a fallback should leave its result in: single-precision results are known to fit.
+fn result_form(i: u32) -> u8 {
+    let op = i >> 26
+    if op == 59 || op == 48 || op == 49 || (op == 63 && (i >> 1 & 0x3FF) == 12) { return FSD }
+    if op == 4 && (i >> 1 & 31) >= 10 && (i >> 1 & 31) != 16 && (i >> 1 & 31) != 23 { return FS }
+    if op == 31 && ((i >> 1 & 0x3FF) == 535 || (i >> 1 & 0x3FF) == 567) { return FSD }
+    if op == 56 || op == 57 { return FS }
+    FP
+}
+
+// ---- Memory ------------------------------------------------------------------------------------
+
+/// Puts the effective address in w1 for D-form (`x` false) or indexed accesses.
+@overflow(wrap)
+fn address(mut j: Jit, i: u32, x: bool, up: bool) needs { std.Unsafe } {
+    let a = i >> 16 & 31
+    if x {
+        let hb = src(mut j, i >> 11 & 31, 1)
+        if a == 0 && !up {
+            if hb != 1 { e(mut j, a64.mov(1, hb)) }
+        } else {
+            let ha = src(mut j, a, 0)
+            e(mut j, a64.r3(a64.ADD, 1, ha, hb))
+        }
+        return
+    }
+    let v = ((i << 16).to_i32() >> 16).to_u32()
+    if a == 0 && !up {
+        imm(mut j, 1, v)
+    } else {
+        let ha = src(mut j, a, 1)
+        add_imm(mut j, 1, ha, v)
+    }
+}
+fn update(mut j: Jit, i: u32) needs { std.Unsafe } {
+    let a = i >> 16 & 31
+    let h = dst(a, 1)
+    if h != 1 { e(mut j, a64.mov(h, 1)) }
+    done(mut j, a, h)
+}
+
+/// Integer load of `n` bytes from w1. `kind`: 0 zero-extend, 1 sign-extend, 2 byte-reversed.
+fn load(mut j: Jit, r: u32, n: u32, kind: u32) needs { std.Unsafe } {
+    let d = dst(r, 0)
+    let site = hole(mut j, a64.tbnz(1, 27))
+    match n {
+        1 => e(mut j, a64.r3(0x3860_4800, d, MEM, 1)),
+        2 => {
+            e(mut j, a64.r3(0x7860_4800, d, MEM, 1))
+            if kind != 2 { e(mut j, a64.r2(a64.REV16, d, d)) }
+            if kind == 1 { e(mut j, a64.r2(a64.SXTH, d, d)) }
+        }
+        _ => {
+            e(mut j, a64.r3(0xB860_4800, d, MEM, 1))
+            if kind != 2 { e(mut j, a64.r2(a64.REV, d, d)) }
+        }
+    }
+    j.far.push(.Load { site, back: j.p, n, d, sx: kind == 1 })
+    done(mut j, r, d)
+}
+fn store(mut j: Jit, r: u32, n: u32, raw: bool) needs { std.Unsafe } {
+    let v = src(mut j, r, 2)
+    let site = hole(mut j, a64.tbnz(1, 27))
+    match n {
+        1 => e(mut j, a64.r3(0x3820_4800, v, MEM, 1)),
+        2 => {
+            if !raw { e(mut j, a64.r2(a64.REV16, 0, v)) }
+            e(mut j, a64.r3(0x7820_4800, if raw { v } else { 0 }, MEM, 1))
+        }
+        _ => {
+            if !raw { e(mut j, a64.r2(a64.REV, 0, v)) }
+            e(mut j, a64.r3(0xB820_4800, if raw { v } else { 0 }, MEM, 1))
+        }
+    }
+    j.far.push(.Store { site, back: j.p, n, v })
+}
+
+/// Integer loads and stores: (bytes, load, kind, update) for D-form opcode or indexed extended opcode.
+fn int_access(i: u32) -> Option<(u32, bool, u32, bool)> {
+    let op = i >> 26
+    if op >= 32 && op < 46 {
+        let up = (op & 1) != 0
+        return .Some(match op & 62 {
+            32 => (4, true, 0, up),
+            34 => (1, true, 0, up),
+            36 => (4, false, 0, up),
+            38 => (1, false, 0, up),
+            40 => (2, true, 0, up),
+            42 => (2, true, 1, up),
+            _ => (2, false, 0, up),
+        })
+    }
+    match i >> 1 & 0x3FF {
+        23 => .Some((4, true, 0, false)),
+        55 => .Some((4, true, 0, true)),
+        87 => .Some((1, true, 0, false)),
+        119 => .Some((1, true, 0, true)),
+        279 => .Some((2, true, 0, false)),
+        311 => .Some((2, true, 0, true)),
+        343 => .Some((2, true, 1, false)),
+        375 => .Some((2, true, 1, true)),
+        151 => .Some((4, false, 0, false)),
+        183 => .Some((4, false, 0, true)),
+        215 => .Some((1, false, 0, false)),
+        247 => .Some((1, false, 0, true)),
+        407 => .Some((2, false, 0, false)),
+        439 => .Some((2, false, 0, true)),
+        _ => .None,
+    }
+}
+
+/// lfs, lfd, stfs, stfd and their update and indexed forms. `kind` as in `float_mem`.
+fn float_access(mut j: Jit, pc: u32, i: u32, kind: u32, x: bool, up: bool) needs { std.Unsafe } {
+    let r = i >> 21 & 31
+    let k = r.to_u64()
+    let h = HF[k]
+    if h == NOREG {
+        fallback(mut j, pc, i, FP)
+        return
+    }
+    if kind == 1 { let _ = ddst(mut j, r) }
+    address(mut j, i, x, up)
+    let site = hole(mut j, a64.tbnz(1, 27))
+    let forms = j.forms
+    let denormal: u64 = 0
+    match kind {
+        0 => {
+            e(mut j, a64.r3(0xBC60_4800, h, MEM, 1))
+            e(mut j, a64.r2(a64.REV32_8B, h, h))
+            e(mut j, a64.r2(a64.DUP_S0, h, h))
+            j.forms[k] = FSD
+        }
+        1 => {
+            e(mut j, a64.r3(0xFC60_4800, h, MEM, 1))
+            e(mut j, a64.r2(a64.REV64_8B, h, h))
+        }
+        2 => {
+            let v = h
+            if !is_single(j, r) {
+                // stfs truncates; values that become denormal singles go to the interpreter.
+                e(mut j, a64.r2(a64.FMOV_XD, 0, h))
+                e(mut j, 0xD374_F802) // ubfx x2, x0, #52, #11
+                e(mut j, a64.imm12(a64.SUBI, 2, 2, 1))
+                e(mut j, a64.imm12(a64.SUBSI, a64.ZR, 2, 896))
+                denormal = hole(mut j, a64.b_cond(3))
+                j.flags = NOREG
+                e(mut j, a64.lsr_x(2, 0, 62))
+                e(mut j, a64.lsr_x(0, 0, 29))
+                e(mut j, a64.bfm(0, 2, 2, 1)) // bfi w0, w2, #30, #2
+                e(mut j, 0x1E27_0000) // fmov s0, w0
+                v = 0
+            }
+            e(mut j, a64.r2(a64.REV32_8B, 0, v))
+            e(mut j, a64.r3(0xBC20_4800, 0, MEM, 1))
+        }
+        _ => {
+            let v = dsrc(mut j, r, 0)
+            e(mut j, a64.r2(a64.REV64_8B, 0, v))
+            e(mut j, a64.r3(0xFC20_4800, 0, MEM, 1))
+        }
+    }
+    if up { update(mut j, i) }
+    j.far.push(.Interp { site, back: j.p, pc, inst: i, forms, after: j.forms[k] })
+    if denormal != 0 { j.far.push(.Interp { site: denormal, back: j.p, pc, inst: i, forms, after: FP }) }
+}
+
+/// Paired-single quantized loads and stores, specialised on the GQR's current type.
+@overflow(wrap)
+fn quant_access(mut j: Jit, pc: u32, i: u32, n: u32) needs { std.Unsafe } {
+    let r = i >> 21 & 31
+    let k = r.to_u64()
+    let h = HF[k]
+    let op = i >> 26
+    let is_load = op < 60
+    let q = (i >> 12 & 7).to_u64()
+    let g = O_SPR + (912 + q) * 4
+    let w = (i & 0x8000) != 0
+    let live = spr(j.c, 912 + q.to_u32())
+    if h == NOREG || (live & 0x0007_0007) != 0 || (!is_load && !is_single(j, r)) {
+        fallback(mut j, pc, i, result_form(i))
+        return
+    }
+    let forms = j.forms
+    if j.gqr[q] != 0 {
+        // Guess that this GQR stays "float"; anything else takes the fallback.
+        e(mut j, a64.ldr(0, ST, g))
+        e(mut j, 0x1200_0000 | 0x00 << 16 | 2 << 10 | 0 << 5 | 2) // and w2, w0, #7
+        e(mut j, a64.ubfm(0, 0, 16, 18))
+        e(mut j, a64.r3(a64.ORR, 0, 0, 2))
+        let site = hole(mut j, a64.cbnz(0))
+        j.far.push(.Bail { site, pc, inst: i, n, forms })
+        j.gqr[q] = 0
+    }
+    let a = i >> 16 & 31
+    let up = (op & 1) != 0
+    let off = ((i << 20).to_i32() >> 20).to_u32()
+    if a == 0 && !up {
+        imm(mut j, 1, off)
+    } else {
+        let ha = src(mut j, a, 1)
+        add_imm(mut j, 1, ha, off)
+    }
+    let site = hole(mut j, a64.tbnz(1, 27))
+    if is_load {
+        if w {
+            e(mut j, a64.r3(0xBC60_4800, h, MEM, 1))
+            e(mut j, a64.r2(a64.REV32_8B, h, h))
+            e(mut j, 0x0F03_F600 | 1) // fmov v1.2s, #1.0
+            e(mut j, a64.r3(a64.ZIP1_2S, h, h, 1))
+        } else {
+            e(mut j, a64.r3(0xFC60_4800, h, MEM, 1))
+            e(mut j, a64.r2(a64.REV32_8B, h, h))
+        }
+        j.forms[k] = FS
+    } else {
+        e(mut j, a64.r2(a64.REV32_8B, 0, h))
+        e(mut j, a64.r3(if w { 0xBC20_4800 } else { 0xFC20_4800 }, 0, MEM, 1))
+    }
+    if up { update(mut j, i) }
+    j.far.push(.Interp { site, back: j.p, pc, inst: i, forms, after: j.forms[k] })
+}
+
+@overflow(wrap)
+fn multiple(mut j: Jit, i: u32) needs { std.Unsafe } {
+    let is_load = i >> 26 == 46
+    for r in (i >> 21 & 31)..32 {
+        if r == (i >> 21 & 31) {
+            address(mut j, i, false, false)
+            e(mut j, a64.str(1, ST, O_X30 + 8))
+        } else {
+            e(mut j, a64.ldr(1, ST, O_X30 + 8))
+            add_imm(mut j, 1, 1, (r - (i >> 21 & 31)) * 4)
+        }
+        if is_load { load(mut j, r, 4, 0) } else { store(mut j, r, 4, false) }
+    }
+}
+
+// ---- Float arithmetic --------------------------------------------------------------------------
+
+/// Vector single arithmetic on S-form inputs; `t` receives the result.
+fn vec_op(mut j: Jit, op: u32, t: u32, a: u32, b: u32, m: u32) needs { std.Unsafe } {
+    match op {
+        18 => e(mut j, a64.r3(a64.FDIV_2S, t, a, b)),
+        20 => e(mut j, a64.r3(a64.FSUB_2S, t, a, b)),
+        21 => e(mut j, a64.r3(a64.FADD_2S, t, a, b)),
+        25 => e(mut j, a64.r3(a64.FMUL_2S, t, a, m)),
+        _ => {
+            // b + a*m accumulates into its first operand; work in v0 and move the result over.
+            e(mut j, if op == 28 || op == 30 { a64.r2(a64.FNEG_2S, 0, b) } else { a64.mov_v(0, b) })
+            e(mut j, a64.r3(a64.FMLA_2S, 0, a, m))
+            e(mut j, if op >= 30 { a64.r2(a64.FNEG_2S, t, 0) } else { a64.mov_v(t, 0) })
+        }
+    }
+}
+
+/// Opcode 59 and 63 arithmetic. Returns false when the interpreter should take it.
+fn scalar_arith(mut j: Jit, pc: u32, i: u32, single: bool) -> bool needs { std.Unsafe } {
+    let op = i >> 1 & 31
+    if !(op == 18 || op == 20 || op == 21 || op == 25 || op >= 28) || (i & 1) != 0 { return false }
+    let d = i >> 21 & 31
+    let a = i >> 16 & 31
+    let b = i >> 11 & 31
+    let m = i >> 6 & 31
+    let has_b = op != 25
+    let has_m = op == 25 || op >= 28
+    if HF[d.to_u64()] == NOREG || HF[a.to_u64()] == NOREG || (has_b && HF[b.to_u64()] == NOREG) || (has_m && HF[m.to_u64()] == NOREG) {
+        return false
+    }
+    let hd = HF[d.to_u64()]
+    if single && is_single(j, a) && (!has_b || is_single(j, b)) && (!has_m || is_single(j, m)) {
+        vec_op(mut j, op, hd, HF[a.to_u64()], HF[b.to_u64()], HF[m.to_u64()])
+        let eq = j.forms[a.to_u64()] == FSD && (!has_b || j.forms[b.to_u64()] == FSD) && (!has_m || j.forms[m.to_u64()] == FSD)
+        if !eq { e(mut j, a64.r2(a64.DUP_S0, hd, hd)) }
+        j.forms[d.to_u64()] = FSD
+        return true
+    }
+    let va = dsrc(mut j, a, 1)
+    let vb = if has_b { dsrc(mut j, b, 2) } else { 2 }
+    let vm: u32 = 3
+    if has_m {
+        if single && !is_single(j, m) {
+            // Only 25 bits of frC take part in a single-precision multiply.
+            e(mut j, a64.r2(a64.FMOV_XD, 0, HF[m.to_u64()]))
+            e(mut j, 0x9265_9001) // and x1, x0, #0xfffffffff8000000
+            e(mut j, 0x9265_0000) // and x0, x0, #0x8000000
+            e(mut j, a64.r3(a64.ADD | a64.X, 0, 0, 1))
+            e(mut j, a64.r2(a64.FMOV_DX, 3, 0))
+        } else {
+            vm = dsrc(mut j, m, 3)
+        }
+    }
+    let t: u32 = 0
+    if !single {
+        // `ddst` may use v0, but only before the operation itself.
+        t = ddst(mut j, d)
+    }
+    match op {
+        18 => e(mut j, a64.r3(a64.FDIV_D, t, va, vb)),
+        20 => e(mut j, a64.r3(a64.FSUB_D, t, va, vb)),
+        21 => e(mut j, a64.r3(a64.FADD_D, t, va, vb)),
+        25 => e(mut j, a64.r3(a64.FMUL_D, t, va, vm)),
+        28 | 30 => e(mut j, a64.r4(a64.FNMSUB_D, t, va, vm, vb)),
+        _ => e(mut j, a64.r4(a64.FMADD_D, t, va, vm, vb)),
+    }
+    if op >= 30 { e(mut j, a64.r2(a64.FNEG_D, t, t)) }
+    if single {
+        let site: u64 = 0
+        let forms = j.forms
+        if op >= 28 {
+            // Rounding twice is only wrong when the double lands exactly halfway between singles.
+            e(mut j, a64.r2(a64.FMOV_XD, 0, 0))
+            e(mut j, 0x9240_7000 | 0 << 5 | 0) // and x0, x0, #0x1fffffff
+            e(mut j, a64.EORI | 4 << 16) // eor w0, w0, #0x10000000
+            site = hole(mut j, a64.cbz(0))
+        }
+        e(mut j, a64.r2(a64.FCVT_SD, 0, 0))
+        e(mut j, a64.r2(a64.DUP_S0, hd, 0))
+        if site != 0 { j.far.push(.Interp { site, back: j.p, pc, inst: i, forms, after: FSD }) }
+        j.forms[d.to_u64()] = FSD
+    }
+    true
+}
+
+/// Paired-single arithmetic and shuffles on S-form inputs.
+fn paired(mut j: Jit, i: u32) -> bool needs { std.Unsafe } {
+    if (i & 1) != 0 { return false }
+    let d = i >> 21 & 31
+    let a = i >> 16 & 31
+    let b = i >> 11 & 31
+    let m = i >> 6 & 31
+    let hd = HF[d.to_u64()]
+    if hd == NOREG { return false }
+    let sa = is_single(j, a)
+    let sb = is_single(j, b)
+    let sm = is_single(j, m)
+    let ha = HF[a.to_u64()]
+    let hb = HF[b.to_u64()]
+    let hm = HF[m.to_u64()]
+    let op = i >> 1 & 31
+    match op {
+        18 | 20 | 21 => {
+            if !(sa && sb) { return false }
+            vec_op(mut j, op, hd, ha, hb, 0)
+        }
+        25 => {
+            if !(sa && sm) { return false }
+            vec_op(mut j, op, hd, ha, 0, hm)
+        }
+        28 | 29 | 30 | 31 => {
+            if !(sa && sb && sm) { return false }
+            vec_op(mut j, op, hd, ha, hb, hm)
+        }
+        12 | 13 => {
+            if !(sa && sm) { return false }
+            e(mut j, a64.r2(if op == 12 { a64.DUP_S0 } else { a64.DUP_S1 }, 1, hm))
+            vec_op(mut j, 25, hd, ha, 0, 1)
+        }
+        14 | 15 => {
+            if !(sa && sb && sm) { return false }
+            e(mut j, a64.r2(if op == 14 { a64.DUP_S0 } else { a64.DUP_S1 }, 1, hm))
+            vec_op(mut j, 29, hd, ha, hb, 1)
+        }
+        10 | 11 => {
+            if !(sa && sb && sm) { return false }
+            e(mut j, a64.r2(a64.DUP_S1, 0, hb))
+            e(mut j, a64.r3(a64.FADD_2S, 0, 0, ha))
+            if op == 10 {
+                e(mut j, a64.r2(a64.DUP_S1, 1, hm))
+                e(mut j, a64.r3(a64.ZIP1_2S, hd, 0, 1))
+            } else {
+                e(mut j, a64.r3(a64.ZIP1_2S, hd, hm, 0))
+            }
+        }
+        0 | 8 | 16 => {
+            match i >> 1 & 0x3FF {
+                40 | 72 | 264 => {
+                    if !sb { return false }
+                    let x = i >> 1 & 0x3FF
+                    e(mut j, if x == 72 { a64.mov_v(hd, hb) } else { a64.r2(if x == 40 { a64.FNEG_2S } else { a64.FABS_2S }, hd, hb) })
+                    j.forms[d.to_u64()] = j.forms[b.to_u64()]
+                    return true
+                }
+                528 | 560 | 592 | 624 => {
+                    if !(sa && sb) { return false }
+                    match i >> 1 & 0x3FF {
+                        528 => e(mut j, a64.r3(a64.ZIP1_2S, hd, ha, hb)),
+                        624 => e(mut j, a64.r3(a64.ZIP2_2S, hd, ha, hb)),
+                        592 => e(mut j, a64.ext4(hd, ha, hb)),
+                        _ => {
+                            e(mut j, a64.r2(a64.DUP_S1, 0, hb))
+                            e(mut j, a64.r3(a64.ZIP1_2S, hd, ha, 0))
+                        }
+                    }
+                }
+                _ => return false,
+            }
+        }
+        _ => return false,
+    }
+    j.forms[d.to_u64()] = FS
+    true
+}
+
+/// Moves, sign changes, conversions and compares of opcode 63.
+fn scalar_misc(mut j: Jit, i: u32) -> bool needs { std.Unsafe } {
+    let x = i >> 1 & 0x3FF
+    let d = i >> 21 & 31
+    let a = i >> 16 & 31
+    let b = i >> 11 & 31
+    if HF[b.to_u64()] == NOREG { return false }
+    if x == 0 || x == 32 {
+        if HF[a.to_u64()] == NOREG { return false }
+        if is_single(j, a) && is_single(j, b) {
+            e(mut j, a64.r3(a64.FCMP_S, 0, HF[a.to_u64()], HF[b.to_u64()]))
+        } else {
+            let va = dsrc(mut j, a, 1)
+            let vb = dsrc(mut j, b, 2)
+            e(mut j, a64.r3(a64.FCMP_D, 0, va, vb))
+        }
+        let f = i >> 23 & 7
+        // 1 when greater, 0 when equal, all ones (minus SO) when less.
+        e(mut j, a64.cset(0, a64.GT))
+        e(mut j, a64.r3(0xDA80_0000 | a64.PL << 12, 0, 0, a64.ZR))
+        e(mut j, 0x9200_0000 | 1 << 22 | 4 << 16 | 62 << 10)
+        let site = hole(mut j, a64.b_cond(a64.VS))
+        e(mut j, a64.str_x(0, ST, O_CR + f.to_u64() * 8))
+        j.far.push(.Unordered { site, back: j.p, field: f })
+        j.flags = f
+        j.fpflags = true
+        return true
+    }
+    if (i & 1) != 0 || HF[d.to_u64()] == NOREG { return false }
+    let hd = HF[d.to_u64()]
+    match x {
+        72 | 40 | 264 => {
+            if is_single(j, b) && is_single(j, d) {
+                // ps1 of the target survives, so only lane 0 may change.
+                let v = HF[b.to_u64()]
+                if x != 72 {
+                    e(mut j, a64.r2(if x == 40 { a64.FNEG_2S } else { a64.FABS_2S }, 0, v))
+                    v = 0
+                }
+                if hd != v { e(mut j, a64.r2(a64.INS_S0_S0, hd, v)) }
+                j.forms[d.to_u64()] = FS
+                return true
+            }
+            let vb = dsrc(mut j, b, 1)
+            let t = ddst(mut j, d)
+            e(mut j, a64.r2(if x == 72 { a64.FMOV_D } else if x == 40 { a64.FNEG_D } else { a64.FABS_D }, t, vb))
+            true
+        }
+        12 => {
+            if is_single(j, b) {
+                if j.forms[b.to_u64()] == FSD {
+                    if hd != HF[b.to_u64()] { e(mut j, a64.mov_v(hd, HF[b.to_u64()])) }
+                } else {
+                    e(mut j, a64.r2(a64.DUP_S0, hd, HF[b.to_u64()]))
+                }
+            } else {
+                e(mut j, a64.r2(a64.FCVT_SD, 0, HF[b.to_u64()]))
+                e(mut j, a64.r2(a64.DUP_S0, hd, 0))
+            }
+            j.forms[d.to_u64()] = FSD
+            true
+        }
+        _ => false,
+    }
+}
+// ---- Integer instructions ----------------------------------------------------------------------
+
+fn logic_imm(mut j: Jit, op_imm: u32, op_reg: u32, d: u32, n: u32, v: u32) needs { std.Unsafe } {
+    if a64.bitmask(v) is .Some(f) {
+        e(mut j, op_imm | f | n << 5 | d)
+    } else {
+        imm(mut j, 2, v)
+        e(mut j, a64.r3(op_reg, d, n, 2))
+    }
+}
+fn set_ca(mut j: Jit, cond: u32) needs { std.Unsafe } {
+    e(mut j, a64.cset(1, cond))
+    e(mut j, a64.str(1, ST, O_CA))
+    j.flags = NOREG
+}
+
+/// rA = rotl(rS, sh) & mask(mb, me)
+@overflow(wrap)
+fn rlwinm(mut j: Jit, d: u32, s: u32, sh: u32, mb: u32, me: u32) needs { std.Unsafe } {
+    let m = rot_mask(mb, me)
+    if m == 0xFFFF_FFFF {
+        e(mut j, if sh == 0 { a64.mov(d, s) } else { a64.ror(d, s, 32 - sh) })
+    } else if sh == 0 {
+        logic_imm(mut j, a64.ANDI, a64.AND, d, s, m)
+    } else if mb == 0 && me == 31 - sh {
+        e(mut j, a64.ubfm(d, s, 32 - sh, 31 - sh))
+    } else if me == 31 && mb >= sh && mb <= 31 && 32 - mb <= sh {
+        // Right-justified field extract.
+        e(mut j, a64.ubfm(d, s, 32 - sh, 31 - sh + 32 - mb))
+    } else if mb <= me && me == 31 - sh {
+        // Left shift that also clears high bits: insert into zeros.
+        e(mut j, a64.ubfm(d, s, 32 - sh, me - mb))
+    } else {
+        e(mut j, a64.ror(d, s, 32 - sh))
+        logic_imm(mut j, a64.ANDI, a64.AND, d, d, m)
+    }
+}
+
+/// Compiles opcode-31 arithmetic and logic; false asks for the interpreter.
+@overflow(wrap)
+fn op31(mut j: Jit, pc: u32, i: u32) -> bool needs { std.Unsafe } {
+    let rd = i >> 21 & 31
+    let ra = i >> 16 & 31
+    let rb = i >> 11 & 31
+    let rc = (i & 1) != 0
+    let op = i >> 1 & 0x3FF
+    // rD = f(rA, rB)
+    let arith = match op {
+        266 => a64.ADD,
+        40 => a64.SUB,
+        235 => a64.MUL,
+        10 => a64.ADDS,
+        8 => a64.SUBS,
+        75 => a64.SMULL,
+        11 => a64.UMULL,
+        _ => 0,
+    }
+    if arith != 0 {
+        let x = src(mut j, ra, 0)
+        let y = src(mut j, rb, 1)
+        let d = dst(rd, 0)
+        if op == 40 || op == 8 { e(mut j, a64.r3(arith, d, y, x)) } else { e(mut j, a64.r3(arith, d, x, y)) }
+        if op == 75 || op == 11 { e(mut j, a64.lsr_x(d, d, 32)) }
+        if op == 10 || op == 8 { set_ca(mut j, 2) }
+        done(mut j, rd, d)
+        if rc { record(mut j, d) }
+        return true
+    }
+    // rA = f(rS, rB)
+    let logic = match op {
+        28 => a64.AND,
+        60 => a64.BIC,
+        444 => a64.ORR,
+        412 => a64.ORN,
+        316 => a64.EOR,
+        284 => a64.EON,
+        124 => 1,
+        476 => 2,
+        24 => a64.LSLV,
+        536 => a64.LSRV,
+        _ => 0,
+    }
+    if logic != 0 {
+        let s = src(mut j, rd, 0)
+        let y = src(mut j, rb, 1)
+        let d = dst(ra, 0)
+        if op == 444 && rd == rb {
+            if d != s { e(mut j, a64.mov(d, s)) }
+        } else if logic < 3 {
+            e(mut j, a64.r3(if logic == 1 { a64.ORR } else { a64.AND }, d, s, y))
+            e(mut j, a64.r3(a64.ORN, d, a64.ZR, d))
+        } else {
+            e(mut j, a64.r3(logic, d, s, y))
+            // 64-bit shifts leave bits above 31; pinned registers must stay zero-extended.
+            if op == 24 { e(mut j, a64.mov(d, d)) }
+        }
+        done(mut j, ra, d)
+        if rc { record(mut j, d) }
+        return true
+    }
+    match op {
+        0 | 32 => {
+            let f = i >> 23 & 7
+            if op == 0 {
+                let x = src(mut j, ra, 0)
+                e(mut j, a64.r2(a64.SXTW, 0, x))
+                let y = src(mut j, rb, 1)
+                e(mut j, a64.r3(0xEB20_C000, 0, 0, y))
+            } else {
+                let x = src(mut j, ra, 0)
+                let y = src(mut j, rb, 1)
+                e(mut j, a64.r3(a64.SUBS | a64.X, 0, x, y))
+            }
+            put_cr(mut j, f)
+        }
+        104 => {
+            let x = src(mut j, ra, 0)
+            let d = dst(rd, 0)
+            e(mut j, a64.r3(a64.SUB, d, a64.ZR, x))
+            done(mut j, rd, d)
+            if rc { record(mut j, d) }
+        }
+        138 | 202 | 136 | 200 => {
+            // Extended add and subtract: put CA in the host carry flag first.
+            e(mut j, a64.ldr(2, ST, O_CA))
+            e(mut j, a64.imm12(a64.SUBSI, a64.ZR, 2, 1))
+            let x = src(mut j, ra, 0)
+            let y = if op == 202 || op == 200 { a64.ZR } else { src(mut j, rb, 1) }
+            let d = dst(rd, 0)
+            // rB + ~rA + CA is ARM's subtract with carry.
+            e(mut j, if op == 136 || op == 200 { a64.r3(0x7A00_0000, d, y, x) } else { a64.r3(a64.ADCS, d, x, y) })
+            set_ca(mut j, 2)
+            done(mut j, rd, d)
+            if rc { record(mut j, d) }
+        }
+        459 => {
+            let x = src(mut j, ra, 0)
+            let y = src(mut j, rb, 1)
+            let d = dst(rd, 0)
+            e(mut j, a64.r3(a64.UDIV, d, x, y))
+            done(mut j, rd, d)
+            if rc { record(mut j, d) }
+        }
+        491 => {
+            let d = dst(rd, 0)
+            if d == 0 && rc { return false }
+            let x = src(mut j, ra, 0)
+            let y = src(mut j, rb, 1)
+            // Zero and minus one are where PowerPC and ARM may disagree.
+            let zero = hole(mut j, a64.cbz(y))
+            e(mut j, a64.imm12(a64.ADDI, 2, y, 1))
+            let minus = hole(mut j, a64.cbz(2))
+            e(mut j, a64.r3(a64.SDIV, d, x, y))
+            done(mut j, rd, d)
+            j.far.push(.Interp { site: zero, back: j.p, pc, inst: i & ~1, forms: j.forms, after: FP })
+            j.far.push(.Interp { site: minus, back: j.p, pc, inst: i & ~1, forms: j.forms, after: FP })
+            if rc { record(mut j, d) }
+        }
+        26 | 922 | 954 => {
+            let s = src(mut j, rd, 0)
+            let d = dst(ra, 0)
+            e(mut j, a64.r2(if op == 26 { a64.CLZ } else if op == 922 { a64.SXTH } else { a64.SXTB }, d, s))
+            done(mut j, ra, d)
+            if rc { record(mut j, d) }
+        }
+        824 => {
+            let s = src(mut j, rd, 0)
+            let d = dst(ra, 0)
+            if rb == 0 {
+                e(mut j, a64.str(a64.ZR, ST, O_CA))
+                if d != s { e(mut j, a64.mov(d, s)) }
+            } else {
+                // CA = negative and any one bits shifted out: test rS << (32 - sh) under its sign.
+                e(mut j, 0x1300_0000 | 31 << 16 | 31 << 10 | s << 5 | 2) // asr w2, s, #31
+                e(mut j, 0x6A00_0000 | s << 16 | (32 - rb) << 10 | 2 << 5 | a64.ZR) // tst w2, s, lsl #(32-sh)
+                e(mut j, a64.cset(1, a64.NE))
+                e(mut j, a64.asr(d, s, rb))
+                e(mut j, a64.str(1, ST, O_CA))
+                j.flags = NOREG
+            }
+            done(mut j, ra, d)
+            if rc { record(mut j, d) }
+        }
+        339 | 371 | 467 => {
+            let n = ra | rb << 5
+            if op != 467 && (n == 268 || n == 269 || n == 284 || n == 285) {
+                let d = dst(rd, 0)
+                e(mut j, a64.ldr(0, ST, O_SLICE))
+                e(mut j, 0x4B00_0000 | DOWN << 16 | 0 << 5 | 0) // sub w0, w0, down
+                e(mut j, a64.ldr_x(1, ST, O_CYCLES))
+                e(mut j, 0x8B20_C020) // add x0, x1, w0, sxtw
+                for k in 0..4u32 { // x1 = ceil(2^67 / 12)
+                    e(mut j, (if k == 0 { 0xD280_0000u32 } else { 0xF280_0000 }) | k << 21 | (if k == 0 { 0xAAABu32 } else { 0xAAAA }) << 5 | 1)
+                }
+                e(mut j, 0x9BC1_7C00) // umulh x0, x0, x1
+                e(mut j, a64.ldr_x(1, ST, O_TBADJ))
+                e(mut j, 0x8B40_0C20) // add x0, x1, x0, lsr #3
+                e(mut j, if (n & 1) != 0 { 0xD360_FC00 | d } else { a64.mov(d, 0) }) // lsr d, x0, #32
+                done(mut j, rd, d)
+                return true
+            }
+            if op == 371 { return false }
+            if n != 8 && n != 9 { return false }
+            if op == 339 {
+                let d = dst(rd, 0)
+                e(mut j, if n == 8 { a64.ldr(d, ST, O_LR) } else { a64.mov(d, CTR) })
+                done(mut j, rd, d)
+            } else {
+                let s = src(mut j, rd, 0)
+                e(mut j, if n == 8 { a64.str(s, ST, O_LR) } else { a64.mov(CTR, s) })
+            }
+        }
+        54 | 86 | 246 | 278 | 470 | 758 | 598 | 854 => ()
+        534 | 662 => {
+            address(mut j, i, true, false)
+            if op == 534 { load_rev(mut j, rd) } else { return false }
+        }
+        _ => return false,
+    }
+    true
+}
+fn load_rev(mut j: Jit, r: u32) needs { std.Unsafe } {
+    load(mut j, r, 4, 0)
+    let d = dst(r, 0)
+    e(mut j, a64.r2(a64.REV, d, d))
+    done(mut j, r, d)
+}
+
+// ---- Branches ----------------------------------------------------------------------------------
+
+/// Branch word taken when CR bit `bi` equals `want`; loads the field unless host flags describe it.
+fn cr_branch(mut j: Jit, bi: u32, want: bool) -> u32 needs { std.Unsafe } {
+    let f = bi >> 2
+    let k = bi & 3
+    if j.flags == f && (k != 3 || j.fpflags) {
+        let cond = match k {
+            0 => if j.fpflags { a64.MI } else { a64.LT },
+            1 => a64.GT,
+            2 => a64.EQ,
+            _ => a64.VS,
+        }
+        return a64.b_cond(if want { cond } else { cond ^ 1 })
+    }
+    e(mut j, a64.ldr_x(0, ST, O_CR + f.to_u64() * 8))
+    match k {
+        0 => if want { a64.tbnz(0, 62) } else { a64.tbz(0, 62) },
+        1 => {
+            e(mut j, a64.imm12(a64.SUBSI | a64.X, a64.ZR, 0, 0))
+            j.flags = NOREG
+            a64.b_cond(if want { a64.GT } else { a64.LE })
+        }
+        2 => if want { a64.cbz(0) } else { a64.cbnz(0) },
+        _ => if want { a64.tbnz(0, 59) } else { a64.tbz(0, 59) },
+    }
+}
+
+/// Whether the code from `start` to the branch at `end` only waits: it writes no memory, and no
+/// register that it reads earlier in the loop. Such a loop can't change its own outcome.
+@overflow(wrap)
+fn busy_wait(c: Cpu, start: u32, end: u32) -> bool needs { std.Unsafe } {
+    let kept: u32 = 0 // registers whose incoming value was read
+    let made: u32 = 0
+    let at = start
+    while at < end {
+        let i = ld32(host(c, at)).swap_bytes()
+        at += 4
+        if i == 0x6000_0000 { continue }
+        let d = 1u32 << (i >> 21 & 31)
+        let a = 1u32 << (i >> 16 & 31)
+        let b = 1u32 << (i >> 11 & 31)
+        let base = if (i >> 16 & 31) == 0 { 0 } else { a }
+        let (reads, writes): (u32, u32) = match i >> 26 {
+            16 => {
+                if (i >> 23 & 1) == 0 { return false }
+                (0, 0)
+            }
+            7 | 8 | 12 | 13 => (a, d),
+            10 | 11 => (a, 0),
+            14 | 15 | 32 | 34 | 40 | 42 => (base, d),
+            20 => (d | a, a),
+            21 | 24 | 25 | 26 | 27 | 28 | 29 => (d, a),
+            23 => (d | b, a),
+            31 => match i >> 1 & 0x3FF {
+                0 | 32 => (a | b, 0),
+                10 | 40 | 266 | 8 | 235 | 75 | 11 | 459 | 491 => (a | b, d),
+                104 | 202 | 234 => (a, d),
+                28 | 60 | 124 | 284 | 316 | 412 | 444 | 476 | 24 | 536 | 792 => (d | b, a),
+                26 | 824 | 922 | 954 => (d, a),
+                23 | 87 | 279 | 343 | 534 | 790 => (base | b, d),
+                _ => return false,
+            },
+            _ => return false,
+        }
+        kept |= reads & ~made
+        if (kept & writes) != 0 { return false }
+        made |= writes
+    }
+    true
+}
+/// Leaves just the `n` cycles about to be charged, so time jumps to the next event.
+fn give_up_slice(mut j: Jit, n: u32) needs { std.Unsafe } {
+    imm(mut j, 0, n)
+    e(mut j, a64.r3(a64.SUBS, a64.ZR, DOWN, 0))
+    e(mut j, 0x1A80_D000 | DOWN << 5 | DOWN) // csel down, down, w0, le
+}
+
+/// Conditional branch at `pc`, `n` instructions into the block. `to` is the target, or none for
+/// branches through LR.
+@overflow(wrap)
+fn cond_branch(mut j: Jit, pc: u32, i: u32, n: u32, to: Option<u32>) needs { std.Unsafe } {
+    let bo = i >> 21 & 31
+    let bi = i >> 16 & 31
+    let use_ctr = (bo & 4) == 0
+    let use_cr = (bo & 16) == 0
+    if to is .Some(t) && t > pc && !(use_ctr && use_cr) {
+        // Forward branches are usually skipped: keep the exit out of line.
+        let w = if use_ctr {
+            e(mut j, a64.imm12(a64.SUBI, CTR, CTR, 1))
+            if (bo & 2) != 0 { a64.cbz(CTR) } else { a64.cbnz(CTR) }
+        } else {
+            cr_branch(mut j, bi, (bo & 8) != 0)
+        }
+        let site = hole(mut j, w)
+        j.far.push(.Exit { site, to: t, n, forms: j.forms })
+        return
+    }
+    let skip1: u64 = 0
+    let skip2: u64 = 0
+    if use_ctr {
+        e(mut j, a64.imm12(a64.SUBI, CTR, CTR, 1))
+        skip1 = hole(mut j, if (bo & 2) != 0 { a64.cbnz(CTR) } else { a64.cbz(CTR) })
+    }
+    if use_cr {
+        let w = cr_branch(mut j, bi, (bo & 8) == 0)
+        skip2 = hole(mut j, w)
+    }
+    if to is .Some(t) {
+        if t == j.first && !use_ctr && busy_wait(j.c, t, pc) { give_up_slice(mut j, n) }
+        exit_to(mut j, t, n)
+    } else {
+        e(mut j, a64.ldr(0, ST, O_LR))
+        exit_indirect(mut j, n)
+    }
+    if skip1 != 0 { patch(skip1, j.p) }
+    if skip2 != 0 { patch(skip2, j.p) }
+}
+
+// ---- Block compiler ----------------------------------------------------------------------------
+
+/// Emits one instruction. Returns true when it ended the block.
+@overflow(wrap)
+fn emit(mut j: Jit, pc: u32, i: u32, n: u32) -> bool needs { std.Unsafe } {
+    let op = i >> 26
+    let rd = i >> 21 & 31
+    let ra = i >> 16 & 31
+    let v = ((i << 16).to_i32() >> 16).to_u32()
+    if uses_fpu(i) && !j.fpu_ok {
+        e(mut j, a64.ldr(0, ST, O_MSR))
+        let site = hole(mut j, a64.tbz(0, 13))
+        j.far.push(.Raise { site, pc, inst: i, n, forms: j.forms })
+        j.fpu_ok = true
+    }
+    match op {
+        7 => {
+            let x = src(mut j, ra, 0)
+            let d = dst(rd, 0)
+            imm(mut j, 2, v)
+            e(mut j, a64.r3(a64.MUL, d, x, 2))
+            done(mut j, rd, d)
+        }
+        8 => {
+            let x = src(mut j, ra, 0)
+            let d = dst(rd, 0)
+            imm(mut j, 2, v)
+            e(mut j, a64.r3(a64.SUBS, d, 2, x))
+            set_ca(mut j, 2)
+            done(mut j, rd, d)
+        }
+        10 | 11 => {
+            let f = i >> 23 & 7
+            let x = src(mut j, ra, 0)
+            if op == 11 {
+                e(mut j, a64.r2(a64.SXTW, 0, x))
+                x = 0
+            }
+            let k = if op == 11 { v } else { i & 0xFFFF }
+            if op == 11 && k > 0x7FFF_FFFF && 0 - k < 4096 {
+                e(mut j, a64.imm12(a64.ADDSI | a64.X, 0, x, 0 - k))
+            } else if k < 4096 {
+                e(mut j, a64.imm12(a64.SUBSI | a64.X, 0, x, k))
+            } else {
+                imm(mut j, 1, k)
+                e(mut j, a64.r3(if op == 11 { 0xEB20_C000 } else { a64.SUBS | a64.X }, 0, x, 1))
+            }
+            put_cr(mut j, f)
+        }
+        12 | 13 => {
+            let x = src(mut j, ra, 0)
+            let d = dst(rd, 0)
+            if v < 4096 {
+                e(mut j, a64.imm12(a64.ADDSI, d, x, v))
+            } else {
+                imm(mut j, 2, v)
+                e(mut j, a64.r3(a64.ADDS, d, x, 2))
+            }
+            set_ca(mut j, 2)
+            done(mut j, rd, d)
+            if op == 13 { record(mut j, d) }
+        }
+        14 | 15 => {
+            let k = if op == 15 { i << 16 } else { v }
+            let d = dst(rd, 0)
+            if ra == 0 {
+                imm(mut j, d, k)
+            } else {
+                let x = src(mut j, ra, 0)
+                add_imm(mut j, d, x, k)
+            }
+            done(mut j, rd, d)
+        }
+        16 => {
+            if (i & 1) != 0 { return end_with_interp(mut j, pc, i, n) }
+            let to = (if (i & 2) != 0 { 0 } else { pc }) + (v & 0xFFFF_FFFC)
+            if (rd & 20) == 20 {
+                exit_to(mut j, to, n)
+                return true
+            }
+            cond_branch(mut j, pc, i, n, .Some(to))
+        }
+        18 => {
+            let to = (if (i & 2) != 0 { 0 } else { pc }) + (((i & 0x03FF_FFFC) << 6).to_i32() >> 6).to_u32()
+            if (i & 1) != 0 {
+                imm(mut j, 0, pc + 4)
+                e(mut j, a64.str(0, ST, O_LR))
+            }
+            if to == pc || to == j.first && busy_wait(j.c, to, pc) { give_up_slice(mut j, n) }
+            exit_to(mut j, to, n)
+            return true
+        }
+        19 => {
+            match i >> 1 & 0x3FF {
+                16 if (i & 1) == 0 => {
+                    if (rd & 20) == 20 {
+                        e(mut j, a64.ldr(0, ST, O_LR))
+                        exit_indirect(mut j, n)
+                        return true
+                    }
+                    cond_branch(mut j, pc, i, n, .None)
+                }
+                528 if (rd & 20) == 20 => {
+                    if (i & 1) != 0 {
+                        imm(mut j, 1, pc + 4)
+                        e(mut j, a64.str(1, ST, O_LR))
+                    }
+                    e(mut j, a64.mov(0, CTR))
+                    exit_indirect(mut j, n)
+                    return true
+                }
+                150 => {
+                    // isync is where invalidated code must stop running.
+                    e(mut j, a64.ldr(0, ST, O_FLUSH))
+                    let site = hole(mut j, a64.cbnz(0))
+                    j.far.push(.Flush { site, pc, n, forms: j.forms })
+                }
+                16 | 528 | 50 => return end_with_interp(mut j, pc, i, n),
+                _ => fallback(mut j, pc, i, FP),
+            }
+        }
+        20 => {
+            let sh = i >> 11 & 31
+            let mb = i >> 6 & 31
+            let me = i >> 1 & 31
+            let s = src(mut j, rd, 0)
+            let a = src(mut j, ra, 1)
+            if mb <= me && sh == 31 - me {
+                e(mut j, a64.bfm(a, s, (32 - sh) & 31, me - mb))
+            } else {
+                let m = rot_mask(mb, me)
+                e(mut j, a64.ror(0, s, (32 - sh) & 31))
+                logic_imm(mut j, a64.ANDI, a64.AND, 0, 0, m)
+                logic_imm(mut j, a64.ANDI, a64.AND, a, a, ~m)
+                e(mut j, a64.r3(a64.ORR, a, a, 0))
+            }
+            done(mut j, ra, a)
+            if (i & 1) != 0 { record(mut j, a) }
+        }
+        21 => {
+            let s = src(mut j, rd, 0)
+            let d = dst(ra, 0)
+            rlwinm(mut j, d, s, i >> 11 & 31, i >> 6 & 31, i >> 1 & 31)
+            done(mut j, ra, d)
+            if (i & 1) != 0 { record(mut j, d) }
+        }
+        24 | 25 | 26 | 27 => {
+            let k = if (op & 1) != 0 { i << 16 } else { i & 0xFFFF }
+            let s = src(mut j, rd, 0)
+            let d = dst(ra, 0)
+            if k == 0 {
+                if d != s { e(mut j, a64.mov(d, s)) }
+            } else if op < 26 {
+                logic_imm(mut j, a64.ORRI, a64.ORR, d, s, k)
+            } else {
+                logic_imm(mut j, a64.EORI, a64.EOR, d, s, k)
+            }
+            done(mut j, ra, d)
+        }
+        28 | 29 => {
+            let s = src(mut j, rd, 0)
+            let d = dst(ra, 0)
+            let k = if op == 29 { i << 16 } else { i & 0xFFFF }
+            if k == 0 { imm(mut j, d, 0) } else { logic_imm(mut j, a64.ANDI, a64.AND, d, s, k) }
+            done(mut j, ra, d)
+            record(mut j, d)
+        }
+        31 => {
+            let x = i >> 1 & 0x3FF
+            if int_access(i) is .Some(a) {
+                access(mut j, i, true, a)
+            } else if x == 535 || x == 567 || x == 599 || x == 631 || x == 663 || x == 695 || x == 727 || x == 759 {
+                float_access(mut j, pc, i, (x - 535) / 64, true, (x & 32) != 0)
+            } else if x == 4 || x == 146 {
+                return end_with_interp(mut j, pc, i, n)
+            } else if !op31(mut j, pc, i) {
+                if x == 467 {
+                    // Leave after special-register writes so timers and GQR guesses take effect.
+                    return end_with_interp(mut j, pc, i, n)
+                }
+                fallback(mut j, pc, i, FP)
+            }
+        }
+        46 | 47 => {
+            if op == 46 && ra >= rd { fallback(mut j, pc, i, FP) } else { multiple(mut j, i) }
+        }
+        48 | 49 | 50 | 51 | 52 | 53 | 54 | 55 => float_access(mut j, pc, i, op - 48 >> 1, false, (op & 1) != 0),
+        56 | 57 | 60 | 61 => quant_access(mut j, pc, i, n),
+        4 => if !paired(mut j, i) { fallback(mut j, pc, i, result_form(i)) },
+        59 => if !scalar_arith(mut j, pc, i, true) { fallback(mut j, pc, i, result_form(i)) },
+        63 => {
+            let x5 = i >> 1 & 31
+            let ok = if x5 >= 18 { scalar_arith(mut j, pc, i, false) } else { scalar_misc(mut j, i) }
+            if !ok { fallback(mut j, pc, i, result_form(i)) }
+        }
+        23 => fallback(mut j, pc, i, FP),
+        _ => {
+            if op >= 32 && op < 46 {
+                if int_access(i) is .Some(a) { access(mut j, i, false, a) }
+                return false
+            }
+            return end_with_interp(mut j, pc, i, n)
+        }
+    }
+    false
+}
+
+fn access(mut j: Jit, i: u32, x: bool, a: (u32, bool, u32, bool)) needs { std.Unsafe } {
+    address(mut j, i, x, a.3)
+    if a.1 {
+        // With update, rA must be written from w1 even if the load's slow path clobbers it.
+        if a.3 { update(mut j, i) }
+        load(mut j, i >> 21 & 31, a.0, a.2)
+    } else {
+        store(mut j, i >> 21 & 31, a.0, false)
+        if a.3 {
+            // The store's slow path preserves w1.
+            update(mut j, i)
+        }
+    }
+}
+
+/// Interprets an instruction that may redirect control, then leaves through NPC.
+fn end_with_interp(mut j: Jit, pc: u32, i: u32, n: u32) -> bool needs { std.Unsafe } {
+    fallback(mut j, pc, i, FP)
+    e(mut j, a64.ldr(0, ST, O_NPC))
+    exit_indirect(mut j, n)
+    true
+}
+
+@overflow(wrap)
+fn emit_far(mut j: Jit, f: Far) needs { std.Unsafe } {
+    match f {
+        .Load { site, back, n, d, sx } => {
+            patch(site, j.p)
+            e(mut j, a64.movz(2, n))
+            go(mut j, a64.BL, j.s_load)
+            e(mut j, if sx { a64.r2(a64.SXTH, d, 0) } else { a64.mov(d, 0) })
+            go(mut j, a64.B, back)
+        }
+        .Store { site, back, n, v } => {
+            patch(site, j.p)
+            e(mut j, a64.mov(0, v))
+            e(mut j, a64.movz(2, n))
+            go(mut j, a64.BL, j.s_store)
+            go(mut j, a64.B, back)
+        }
+        .Interp { site, back, pc, inst, forms, after } => {
+            patch(site, j.p)
+            j.forms = forms
+            fallback(mut j, pc, inst, after)
+            go(mut j, a64.B, back)
+        }
+        .Exit { site, to, n, forms } => {
+            patch(site, j.p)
+            j.forms = forms
+            exit_to(mut j, to, n)
+        }
+        .Raise { site, pc, inst, n, forms } => {
+            patch(site, j.p)
+            j.forms = forms
+            // The interpreter's own FP check raises the exception.
+            imm(mut j, 0, pc)
+            imm(mut j, 1, inst)
+            go(mut j, a64.BL, j.s_interp)
+            e(mut j, a64.ldr(0, ST, O_NPC))
+            exit_indirect(mut j, n)
+        }
+        .Bail { site, pc, inst, n, forms } => {
+            patch(site, j.p)
+            j.forms = forms
+            fallback(mut j, pc, inst, result_form(inst))
+            exit_to(mut j, pc + 4, n)
+        }
+        .Flush { site, pc, n, forms } => {
+            patch(site, j.p)
+            all_pairs(mut j, forms)
+            e(mut j, a64.imm12(a64.SUBSI, DOWN, DOWN, n))
+            imm(mut j, 0, pc + 4)
+            go(mut j, a64.B, j.leave)
+        }
+        .Unordered { site, back, field } => {
+            patch(site, j.p)
+            e(mut j, 0xD2F1_0000) // movz x0, #0x8800, lsl #48
+            e(mut j, a64.imm12(a64.ADDI | a64.X, 0, 0, 1))
+            e(mut j, a64.str_x(0, ST, O_CR + field.to_u64() * 8))
+            go(mut j, a64.B, back)
+        }
+    }
+}
+
+/// Compiles the block at `pc` for the given entry forms and links every exit waiting for it.
+@overflow(wrap)
+fn compile(mut j: Jit, pc: u32, forms: [u8; 32]) -> u64 needs { std.Unsafe, Host } {
+    Host.code_writable(1)
+    let code = j.p
+    j.first = pc
+    j.forms = forms
+    j.flags = NOREG
+    j.fpu_ok = false
+    j.gqr = [NOREG; 8]
+    let key = form_key(forms)
+    j.blocks.insert(block_key(pc, key), code)
+    let at = pc
+    let n: u32 = 0
+    let ended = false
+    while !ended && n < MAX_BLOCK {
+        let i = ld32(host(j.c, at)).swap_bytes()
+        n += 1
+        ended = emit(mut j, at, i, n)
+        at += 4
+    }
+    if !ended { exit_to(mut j, at, n) }
+    // Far code can queue more far code (exits never do, fallbacks never do), so a plain walk is enough.
+    let far = std.mem.take(mut j.far)
+    for f in move far { emit_far(mut j, f) }
+    Host.code_writable(0)
+    Host.code_flush(code, j.p - code)
+    j.compiled += 1
+    if key == 0 { st64(table_slot(j.c, pc), code) }
+    code
+}
+@inline(always) @overflow(wrap) fn table_slot(c: Cpu, pc: u32) -> u64 needs { std.Unsafe } {
+    get64(c, O_TABLE) + ((pc >> 2 & 0x7F_FFFF) | (pc >> 31) << 23).to_u64() * 8
+}
+
+// ---- Shared stubs ------------------------------------------------------------------------------
+
+/// Stores (or loads) the pinned GPRs, CTR and cycle counter to the state block.
+fn gprs(mut j: Jit, out: bool) needs { std.Unsafe } {
+    for r in 0..32u64 {
+        if HG[r] != NOREG { e(mut j, if out { a64.str(HG[r], ST, r * 4) } else { a64.ldr(HG[r], ST, r * 4) }) }
+    }
+    e(mut j, if out { a64.str(CTR, ST, O_CTR) } else { a64.ldr(CTR, ST, O_CTR) })
+    e(mut j, if out { a64.str(DOWN, ST, O_DOWN) } else { a64.ldr(DOWN, ST, O_DOWN) })
+}
+fn fprs(mut j: Jit, out: bool, base: u64) needs { std.Unsafe } {
+    for r in 0..32u64 {
+        if HF[r] != NOREG { e(mut j, if out { a64.str_q(HF[r], ST, base + r * 16) } else { a64.ldr_q(HF[r], ST, base + r * 16) }) }
+    }
+}
+/// Sets host FPCR from the guest's, or to the default around calls into Blood.
+fn fpcr(mut j: Jit, guest: bool) needs { std.Unsafe } {
+    if guest { e(mut j, a64.ldr(2, ST, O_FPCR)) }
+    e(mut j, 0xD51B_4400 | (if guest { 2 } else { a64.ZR }))
+}
+
+fn callback_stub(mut j: Jit, slot: u64, args: [u32]) -> u64 needs { std.Unsafe } {
+    let at = j.p
+    e(mut j, a64.str_x(30, ST, O_X30))
+    e(mut j, a64.str(1, ST, O_X30 + 12))
+    e(mut j, 0xD53B_4200 | 30) // mrs x30, nzcv: a compare may still be waiting for its branch
+    e(mut j, a64.str(30, ST, O_X30 + 16))
+    gprs(mut j, true)
+    fprs(mut j, true, O_RAW)
+    fpcr(mut j, false)
+    for w in args { e(mut j, w) }
+    e(mut j, a64.mov(0, ST) | a64.X)
+    e(mut j, a64.mov(1, MEM) | a64.X)
+    e(mut j, a64.ldr_x(9, ST, O_CB + slot * 8))
+    e(mut j, 0xD63F_0000 | 9 << 5)
+    gprs(mut j, false)
+    fprs(mut j, false, O_RAW)
+    fpcr(mut j, true)
+    e(mut j, a64.ldr(1, ST, O_X30 + 12))
+    e(mut j, a64.ldr(30, ST, O_X30 + 16))
+    e(mut j, 0xD51B_4200 | 30)
+    e(mut j, a64.ldr_x(30, ST, O_X30))
+    e(mut j, a64.RET)
+    at
+}
+
+@overflow(wrap)
+fn build_stubs(mut j: Jit) needs { std.Unsafe, Host } {
+    Host.code_writable(1)
+    // enter(state, mem, code): save host registers, load the guest's, jump.
+    j.enter = j.p
+    e(mut j, 0xD102_C3FF) // sub sp, sp, #176
+    for k in 0..6u32 { e(mut j, 0xA900_0000 | (k * 2) << 15 | (20 + k * 2) << 10 | 31 << 5 | (19 + k * 2)) }
+    for k in 0..4u32 { e(mut j, 0x6D00_0000 | (12 + k * 2) << 15 | (9 + k * 2) << 10 | 31 << 5 | (8 + k * 2)) }
+    e(mut j, a64.mov(ST, 0) | a64.X)
+    e(mut j, a64.mov(MEM, 1) | a64.X)
+    e(mut j, a64.mov(1, 2) | a64.X)
+    fpcr(mut j, true)
+    gprs(mut j, false)
+    fprs(mut j, false, O_PS)
+    e(mut j, 0xD61F_0000 | 1 << 5)
+    // link_exit: w1 names the exit that wants linking, w0 is the next PC.
+    j.link_exit = j.p
+    e(mut j, a64.str(1, ST, O_LINK))
+    // leave: w0 is the next PC.
+    j.leave = j.p
+    e(mut j, a64.str(0, ST, O_PC))
+    gprs(mut j, true)
+    fprs(mut j, true, O_PS)
+    fpcr(mut j, false)
+    for k in 0..4u32 { e(mut j, 0x6D40_0000 | (12 + k * 2) << 15 | (9 + k * 2) << 10 | 31 << 5 | (8 + k * 2)) }
+    for k in 0..6u32 { e(mut j, 0xA940_0000 | (k * 2) << 15 | (20 + k * 2) << 10 | 31 << 5 | (19 + k * 2)) }
+    e(mut j, 0x9102_C3FF)
+    e(mut j, a64.RET)
+    // dispatch: flags from the cycle charge, w0 is the next PC. Stay in generated code if possible.
+    j.dispatch = j.p
+    go(mut j, a64.b_cond(a64.LE), j.leave)
+    e(mut j, a64.ldr_x(2, ST, O_TABLE))
+    e(mut j, 0xD342_6001) // ubfx x1, x0, #2, #23
+    e(mut j, a64.ubfm(30, 0, 31, 31))
+    e(mut j, 0xAA00_0000 | 30 << 16 | 23 << 10 | 1 << 5 | 1) // orr x1, x1, x30, lsl #23
+    e(mut j, 0xF861_7841) // ldr x1, [x2, x1, lsl #3]
+    go(mut j, a64.cbz(1) | a64.X, j.leave)
+    e(mut j, 0xD61F_0000 | 1 << 5)
+    j.s_interp = callback_stub(mut j, 0, [a64.mov(2, 0), a64.mov(3, 1)])
+    j.s_load = callback_stub_value(mut j)
+    j.s_store = callback_stub(mut j, 2, [a64.mov(3, 2), a64.mov(4, 0), a64.mov(2, 1)])
+    j.start = j.p
+    Host.code_writable(0)
+    Host.code_flush(j.base, j.p - j.base)
+}
+/// The load callback's result must survive restoring the guest registers.
+fn callback_stub_value(mut j: Jit) -> u64 needs { std.Unsafe } { callback_stub(mut j, 1, [a64.mov(3, 2), a64.mov(2, 1)]) }
+
+pub fn Jit.new(c: Cpu) -> Jit needs { std.Unsafe, Host, Sym } fails { BootError } {
+    let base = Host.code_map(CODE_SIZE)
+    let table = Host.zeroed(TABLE_SIZE)
+    if base == 0 || table == 0 { fail .NoMemory }
+    put64(c, O_TABLE, table)
+    put64(c, O_CB, std.ffi.CFn.raw(Sym.interp()))
+    put64(c, O_CB + 8, std.ffi.CFn.raw(Sym.load()))
+    put64(c, O_CB + 16, std.ffi.CFn.raw(Sym.store()))
+    let j = Jit {
+        c, base, p: base, start: 0, enter: 0, leave: 0, link_exit: 0, dispatch: 0, s_interp: 0, s_load: 0, s_store: 0,
+        links: [], blocks: Map.new(), variants: Map.new(), far: [], first: 0, forms: [0; 32], flags: NOREG, fpflags: false,
+        fpu_ok: false, gqr: [NOREG; 8], compiled: 0
+    }
+    build_stubs(mut j)
+    j
+}
+
+pub fn Jit.machine(j: Jit) -> Cpu { j.c }
+
+/// Drops all generated code, after the guest invalidates its instruction cache or space runs out.
+fn reset(mut j: Jit) needs { std.Unsafe } {
+    for k in j.blocks.keys_view() {
+        if k < 0x1_0000_0000 { st64(table_slot(j.c, k.to_u32()), 0) }
+    }
+    j.blocks.clear()
+    j.variants.clear()
+    j.links.clear()
+    j.p = j.start
+    put(j.c, O_FLUSH, 0)
+    put(j.c, O_LINK, 0)
+}
+
+/// Aims the exit that just left at a block matching its forms, compiling one if there's room.
+@overflow(wrap)
+fn link(mut j: Jit, n: u32) needs { std.Unsafe, Host } {
+    let l = j.links[(n - 1).to_u64()]
+    let k = block_key(l.pc, l.key)
+    let code: u64 = 0
+    if j.blocks.lookup(k) is .Some(at) {
+        code = at
+    } else {
+        let have = j.variants.lookup(l.pc) ?? 0
+        if have < MAX_VARIANTS || l.key == 0 {
+            j.variants.insert(l.pc, have + 1)
+            let f: [u8; 32] = [0; 32]
+            for r in 0..32u64 { f[r] = (l.key >> (r * 2) & 3).to_u8() }
+            code = compile(mut j, l.pc, f)
+        }
+    }
+    Host.code_writable(1)
+    if code != 0 { patch(l.site, code) } else { patch(l.tail, j.dispatch) }
+    Host.code_writable(0)
+    Host.code_flush(if code != 0 { l.site } else { l.tail }, 4)
+}
+
+/// Runs on the JIT until the guest stops or `fields` video fields pass (0 = no limit).
+pub fn run_jit(mut j: Jit, fields: u32) needs { std.Unsafe, Host, Code } {
+    let c = j.c
+    while get(c, O_STOP) == 0 && (fields == 0 || get(c, H_FRAMES) < fields) {
+        if get(c, O_DOWN).to_i32() <= 0 {
+            next_slice(c)
+            if get(c, H_LOG) != 0 { drain_log(c) }
+        }
+        if get(c, O_FLUSH) != 0 || j.p - j.base > CODE_SIZE - 0x10_0000 { reset(mut j) }
+        enter(mut j)
+    }
+}
+
+/// Runs generated code from PC until it needs attention.
+fn enter(mut j: Jit) needs { std.Unsafe, Host, Code } {
+    let c = j.c
+    let want = get(c, O_LINK)
+    if want != 0 {
+        put(c, O_LINK, 0)
+        link(mut j, want)
+    }
+    let pc = get(c, O_PC)
+    let code = ld64(table_slot(c, pc))
+    if code == 0 { code = compile(mut j, pc, [0; 32]) }
+    let _ = Code.run(j.enter, c.st, c.mem, code)
+}

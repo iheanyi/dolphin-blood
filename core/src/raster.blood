@@ -1,0 +1,1178 @@
+/// Triangle rasterisation, texture environment (TEV) combining, fog, depth test and blending.
+/// Ported from Dolphin's software renderer: Rasterizer, Tev and SWEfbInterface.
+namespace gekko
+
+// Decoded once per change of the BP registers by `raster_begin`.
+const R_STAGE: u64 = G_WORK + 0x8000 // 16 TEV stages of SSZ bytes
+const SSZ: u64 = 256
+// Vectors are {r, g, b, a}; the first three lanes follow the colour word and the last the alpha word.
+const S_UP: u64 = 0 // left shift
+const S_BIAS: u64 = 16
+const S_ROUND: u64 = 32
+const S_PRE: u64 = 48 // -1 negates before the final shift down
+const S_POST: u64 = 64 // -1 negates after it
+const S_DOWN: u64 = 80
+const S_MIN: u64 = 96
+const S_MAX: u64 = 112
+const S_TSH: u64 = 128 // shifts that pick each channel's byte out of the texture colour
+const S_RSH: u64 = 144 // and out of the rasterised colour
+const S_CMP: u64 = 160 // -1 in lanes that compare instead of blending
+const S_ARG: u64 = 176 // u16 x 8: offsets in the register file of colour a b c d, alpha a b c d
+const S_TEX: u64 = 192 // texture unit, or NONE
+const S_COORD: u64 = 196 // raw coordinate index
+const S_CLAMPED: u64 = 200 // coordinate index actually used for sampling
+const S_CHAN: u64 = 204
+const S_CC: u64 = 208
+const S_AC: u64 = 212
+const S_IND: u64 = 216
+const S_LOD: u64 = 220 // i32, for the current block
+const S_LIN: u64 = 224
+const S_CD: u64 = 228 // offset in the register file of the colour and alpha destinations
+const S_AD: u64 = 232
+const NONE: u32 = 0xFFFF_FFFF
+
+const R_IND: u64 = G_WORK + 0x4C00 // 4 indirect stages of 32 bytes: unit, raw coord, coord, scale s, scale t, lod, linear, sample
+const R_SCN: u64 = G_WORK + 0x4C80 // scissor rectangle count
+const R_DIRTY: u64 = G_WORK + 0x4C84
+const R_ORDER: u64 = G_WORK + 0x4C88 // nonzero when a pixel can see what the one before it left behind
+const R_BLEND: u64 = G_WORK + 0x4C8C // how `shade` writes its result: 0 store, 1 blend, 2 anything else
+const R_EFB: u64 = G_WORK + 0x4C90 // host address of the state block that holds the framebuffer
+const R_FRESH: u64 = G_WORK + 0x4CA0 // the decoded state changed since it was last given to the workers
+const R_SC: u64 = G_WORK + 0x4D00 // i32 x offset, y offset, left, top, right, bottom
+
+// TEV register file: vectors of i32 {r, g, b, a}, addressed by byte offset.
+const R_V: u64 = G_WORK + 0x9000
+const V_TEX: u32 = 64 // after the four registers
+const V_RAS: u32 = 80
+const V_ZERO: u32 = 96
+const V_CONST: u32 = 128 // 1, 7/8 ... 1/8
+const V_KONST: u32 = 256 // the four constants
+const V_KSPLAT: u32 = 320 // each component of each constant, repeated
+const V_REGA: u32 = 576 // alpha of each register, repeated
+const V_TEXA: u32 = 640
+const V_RASA: u32 = 656
+const V_INIT: u64 = 672 // registers at the start of a pixel, and their alphas
+
+const R_Z: u64 = G_WORK + 0x5C00 // depth slope, then x0, y0 (i32), x offset, y offset; zfreeze keeps it
+const R_UV: u64 = G_WORK + 0xA000 // f32 s x 4 pixels, t x 4 pixels, for 8 coordinates
+const R_RAS: u64 = G_WORK + 0x5D40 // u8 rgba x 2
+const R_TC: u64 = G_WORK + 0x5D48 // i32 current indirect-adjusted coordinate
+const R_BUMP: u64 = G_WORK + 0x5D50
+const R_RAW: u64 = G_WORK + 0x5D54 // last texture colour
+
+const R_STAMP: u64 = G_WORK + 0x5D58 // u64 place in drawing order of the last block shaded with this state
+const R_STAMPT: u64 = G_WORK + 0x5D60 // and of the last whose pixels reached the TEV
+const R_WROTE: u64 = G_WORK + 0x4CA4 // what this state overwrites: bits 0-7 coordinates, 8 texture, 9 indirect, 10-11 colours, 12-15 indirect samples
+const R_SEEN: u64 = G_WORK + 0xA100 // u64 x 16: when each of those was last overwritten
+
+// A triangle ready to fill.
+const R_TRI: u64 = G_WORK + 0xA200
+const T_BOX: u64 = 0 // i32 min x, min y, max x, max y
+const T_AT: u64 = 16 // i32 x0, y0, then f32 offsets of the first vertex from there
+const T_EDGE: u64 = 32 // i64 x 3, then i32 dx, dy x 3
+const T_NCOL: u64 = 80
+const T_NTEX: u64 = 84
+const T_Z: u64 = 96 // as R_Z
+const T_WS: u64 = 128 // slope of 1/w: d/dx, d/dy, base
+const T_COL: u64 = 144 // per colour, vectors of d/dx, d/dy, base
+const T_STQ: u64 = 240 // per coordinate, slopes of s, t, q
+pub const TRI_SIZE: u64 = 544
+
+@inline(always) fn vi(a: u64) -> simd<i32, 4> needs { std.Unsafe } { std.ffi.Ptr.from_raw<simd<i32, 4>>(a).read() }
+@inline(always) fn vu(a: u64) -> simd<u32, 4> needs { std.Unsafe } { std.ffi.Ptr.from_raw<simd<u32, 4>>(a).read() }
+@inline(always) fn vf(a: u64) -> simd<f32, 4> needs { std.Unsafe } { std.ffi.Ptr.from_raw<simd<f32, 4>>(a).read() }
+@inline(always) fn svi(a: u64, v: simd<i32, 4>) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<simd<i32, 4>>(a).write(v) }
+@inline(always) fn svf(a: u64, v: simd<f32, 4>) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<simd<f32, 4>>(a).write(v) }
+@inline(always) fn all4(v: i32) -> simd<i32, 4> { std.simd.i32x4.splat(v) }
+@inline(always) fn allf(v: f32) -> simd<f32, 4> { std.simd.f32x4.splat(v) }
+@inline(always) fn vec4(a: i32, b: i32, d: i32, e: i32) -> simd<i32, 4> { std.simd.i32x4.from_array([a, b, d, e]) }
+/// Colour and alpha values side by side.
+@inline(always) fn rgb_a(k: i32, a: i32) -> simd<i32, 4> { vec4(k, k, k, a) }
+
+pub fn gx_raster_reset(c: Cpu) needs { std.Unsafe } {
+    put(c, R_DIRTY, 1)
+    put(c, R_Z + 8, 0x3F80_0000)
+    let k = [255i32, 223, 191, 159, 128, 96, 64, 32]
+    for i in 0..8u64 { svi(c.st + R_V + V_CONST.to_u64() + i * 16, all4(k[i])) }
+}
+pub fn gx_dirty(c: Cpu) needs { std.Unsafe } { put(c, R_DIRTY, 1) }
+
+// ---- Register decoding ----------------------------------------------------------------------------
+
+/// Where constant selector `sel` lives in the register file, for colour or alpha.
+@overflow(wrap)
+fn konst_at(sel: u32, alpha: bool) -> u32 {
+    if sel < 8 { return V_CONST + sel * 16 }
+    if sel < 12 { return V_ZERO }
+    if sel < 16 { return if alpha { V_ZERO } else { V_KONST + (sel - 12) * 16 } }
+    V_KSPLAT + ((sel & 3) * 4 + (sel >> 2 & 3)) * 16
+}
+@overflow(wrap)
+fn color_at(arg: u32, konst: u32) -> u32 {
+    match arg {
+        0 | 2 | 4 | 6 => arg * 8,
+        1 | 3 | 5 | 7 => V_REGA + (arg - 1) * 8,
+        8 => V_TEX,
+        9 => V_TEXA,
+        10 => V_RAS,
+        11 => V_RASA,
+        12 => V_CONST,
+        13 => V_CONST + 64,
+        14 => konst_at(konst, false),
+        _ => V_ZERO,
+    }
+}
+@overflow(wrap)
+fn alpha_at(arg: u32, konst: u32) -> u32 {
+    match arg {
+        0 | 1 | 2 | 3 => arg * 16,
+        4 => V_TEX,
+        5 => V_RAS,
+        6 => konst_at(konst, true),
+        _ => V_ZERO,
+    }
+}
+
+/// Shifts that move each output channel's byte to the bottom, for swap table `n`.
+@overflow(wrap)
+fn swap_shifts(c: Cpu, n: u32) -> simd<i32, 4> needs { std.Unsafe } {
+    let t = (bp(c, 0xF6 + n * 2) & 15) | (bp(c, 0xF7 + n * 2) & 15) << 4
+    vec4((t & 3).to_i32() * 8, (t >> 2 & 3).to_i32() * 8, (t >> 4 & 3).to_i32() * 8, (t >> 6 & 3).to_i32() * 8)
+}
+
+/// One lane's worth of combiner settings from a colour or alpha word.
+@derive(Copy) struct Op { up: i32, bias: i32, round: i32, pre: i32, post: i32, down: i32, lo: i32, hi: i32, cmp: i32 }
+@overflow(wrap)
+fn combiner(w: u32, alpha: bool) -> Op {
+    let scale = w >> 20 & 3
+    let sub = (w >> 18 & 1) != 0
+    let clamped = (w >> 19 & 1) != 0
+    Op {
+        up: if scale == 3 { 0 } else { scale.to_i32() },
+        bias: match w >> 16 & 3 {
+            1 => 128,
+            2 => -128,
+            _ => 0,
+        },
+        round: if scale == 3 { 0 } else if sub { 127 } else { 128 },
+        // Colour rounds before negating and alpha after.
+        pre: if sub && alpha { -1 } else { 0 },
+        post: if sub && !alpha { -1 } else { 0 },
+        down: if scale == 3 { 1 } else { 0 },
+        lo: if clamped { 0 } else { -1024 },
+        hi: if clamped { 255 } else { 1023 },
+        cmp: if (w >> 16 & 3) == 3 { -1 } else { 0 },
+    }
+}
+
+@overflow(wrap)
+pub fn raster_begin(c: Cpu) needs { std.Unsafe, Pool } {
+    if get(c, R_DIRTY) == 0 { return }
+    put(c, R_DIRTY, 0)
+    put(c, R_FRESH, 1)
+    put64(c, R_EFB, c.st)
+    let v = c.st + R_V
+    for k in 0..4u64 {
+        let r = vi(c.st + G_TEVC + k * 16)
+        svi(v + V_INIT + k * 16, r)
+        svi(v + V_INIT + 64 + k * 16, all4(get(c, G_TEVC + k * 16 + 12).to_i32()))
+        svi(v + V_KONST.to_u64() + k * 16, vi(c.st + G_TEVC + 64 + k * 16))
+        for n in 0..4u64 { svi(v + V_KSPLAT.to_u64() + (k * 4 + n) * 16, all4(get(c, G_TEVC + 64 + k * 16 + n * 4).to_i32())) }
+    }
+    let gen = bp(c, 0)
+    let ntex = gen & 15
+    let ncol = gen >> 4 & 7
+    let nind = gen >> 16 & 7
+    // Whether any stage looks at something no earlier stage of the same pixel has set.
+    let order = false
+    let textured = false
+    for i in 0..(gen >> 10 & 15) + 1 {
+        let s = c.st + R_STAGE + i.to_u64() * SSZ
+        let ord = bp(c, 0x28 + i / 2) >> ((i & 1) * 12) & 0x3FF
+        let cc = bp(c, 0xC0 + i * 2)
+        let ac = bp(c, 0xC1 + i * 2)
+        let ks = bp(c, 0xF6 + i / 2) >> (4 + (i & 1) * 10)
+        let ca = combiner(cc, false)
+        let al = combiner(ac, true)
+        svi(s + S_UP, rgb_a(ca.up, al.up))
+        svi(s + S_BIAS, rgb_a(ca.bias, al.bias))
+        svi(s + S_ROUND, rgb_a(ca.round, al.round))
+        svi(s + S_PRE, rgb_a(ca.pre, al.pre))
+        svi(s + S_POST, rgb_a(ca.post, al.post))
+        svi(s + S_DOWN, rgb_a(ca.down, al.down))
+        svi(s + S_MIN, rgb_a(ca.lo, al.lo))
+        svi(s + S_MAX, rgb_a(ca.hi, al.hi))
+        svi(s + S_CMP, rgb_a(ca.cmp, al.cmp))
+        let reads = false
+        for a in 0..4u32 {
+            let k = color_at(cc >> (12 - a * 4) & 15, ks & 31)
+            let l = alpha_at(ac >> (13 - a * 3) & 7, ks >> 5 & 31)
+            if k == V_TEX || k == V_TEXA || l == V_TEX { reads = true }
+            st16(s + S_ARG + (a * 2).to_u64(), k.to_u16())
+            st16(s + S_ARG + 8 + (a * 2).to_u64(), l.to_u16())
+        }
+        let unit = if (ord >> 6 & 1) != 0 { ord & 7 } else { NONE }
+        let coord = ord >> 3 & 7
+        let chan = ord >> 7 & 7
+        let ind = bp(c, 0x10 + i)
+        st32(s + S_TEX, unit)
+        st32(s + S_COORD, coord)
+        st32(s + S_CLAMPED, if coord >= ntex { 0 } else { coord })
+        svi(s + S_RSH, swap_shifts(c, ac & 3))
+        svi(s + S_TSH, swap_shifts(c, ac >> 2 & 3))
+        st32(s + S_CHAN, chan)
+        st32(s + S_CC, cc)
+        st32(s + S_AC, ac)
+        st32(s + S_IND, ind)
+        st32(s + S_CD, (cc >> 22 & 3) * 16)
+        st32(s + S_AD, (ac >> 22 & 3) * 16)
+        if unit != NONE {
+            tex_setup(c, unit)
+            textured = true
+            if coord >= ntex { order = true }
+        }
+        if reads && !textured { order = true }
+        if chan < 2 && chan >= ncol { order = true }
+        if ind != 0 && ((ind & 3) >= nind || (ind >> 9 & 3) != 0 && (ind >> 11 & 3) == 3 || i == 0 && (ind >> 20 & 1) != 0) { order = true }
+    }
+    if (bp(c, 0xF5) >> 2 & 3) != 0 && !textured { order = true }
+    let iref = bp(c, 0x27)
+    for i in 0..nind {
+        if i > 3 { break }
+        let o = R_IND + i.to_u64() * 32
+        let unit = iref >> (i * 6) & 7
+        let coord = iref >> (i * 6 + 3) & 7
+        let scale = bp(c, 0x25 + i / 2) >> ((i & 1) * 8)
+        put(c, o, unit)
+        put(c, o + 4, coord)
+        put(c, o + 8, if coord >= ntex { 0 } else { coord })
+        put(c, o + 12, scale & 15)
+        put(c, o + 16, scale >> 4 & 15)
+        if coord >= ntex { order = true }
+        tex_setup(c, unit)
+    }
+    put(c, R_ORDER, if order { 1 } else { 0 })
+    let wrote = (1u32 << std.num.min(ntex, 8)) - 1 | 0x200 | ((1u32 << std.num.min(ncol, 2)) - 1) << 10 | ((1u32 << std.num.min(nind, 4)) - 1) << 12
+    put(c, R_WROTE, if textured { wrote | 0x100 } else { wrote })
+    let bm = bp(c, 0x41)
+    let slow = (bp(c, 0x43) & 7) == 1 || (bm >> 3 & 1) == 0 || (if (bm & 1) != 0 { bm >> 11 & 1 } else { bm >> 1 & 1 }) != 0
+    put(c, R_BLEND, if slow { 2 } else { bm & 1 })
+    scissors(c)
+    // The image cache started over, so some units point at images that are gone.
+    if get(c, R_DIRTY) != 0 { raster_begin(c) }
+}
+
+/// The scissor window wraps every 1024 pixels, so an odd offset can produce several rectangles.
+@overflow(wrap)
+fn scissors(c: Cpu) needs { std.Unsafe } {
+    let tl = bp(c, 0x20)
+    let br = bp(c, 0x21)
+    let off = bp(c, 0x59)
+    let top = (tl & 0x7FF).to_i32()
+    let left = (tl >> 12 & 0x7FF).to_i32()
+    let bottom = (br & 0x7FF).to_i32()
+    let right = (br >> 12 & 0x7FF).to_i32()
+    let n: u32 = 0
+    if left <= right && top <= bottom {
+        for ix in 0..9i32 {
+            let ox = (off & 0x1FF).to_i32() * 2 + (ix - 4) * 1024
+            let x0 = limit(left - ox, 0, EFB_W)
+            let x1 = limit(right - ox + 1, 0, EFB_W)
+            if x0 >= x1 { continue }
+            for iy in 0..9i32 {
+                let oy = (off >> 10 & 0x1FF).to_i32() * 2 + (iy - 4) * 1024
+                let y0 = limit(top - oy, 0, EFB_H)
+                let y1 = limit(bottom - oy + 1, 0, EFB_H)
+                if y0 >= y1 { continue }
+                let r = [ox, oy, x0, y0, x1, y1]
+                // Insert so that the rectangle covering most of the viewport is drawn last.
+                let at = n
+                while at > 0 && worse(c, r, at - 1) {
+                    for k in 0..6u64 { put(c, R_SC + (at * 24).to_u64() + k * 4, get(c, R_SC + ((at - 1) * 24).to_u64() + k * 4)) }
+                    at -= 1
+                }
+                for k in 0..6u64 { put(c, R_SC + (at * 24).to_u64() + k * 4, r[k].to_u32()) }
+                n += 1
+            }
+        }
+    }
+    put(c, R_SCN, n)
+}
+@inline(always) fn limit(v: i32, lo: i32, hi: i32) -> i32 { if v < lo { lo } else if v > hi { hi } else { v } }
+
+@overflow(wrap)
+fn in_view(c: Cpu, r: [i32; 6]) -> i32 needs { std.Unsafe } {
+    let xo = xff(c, 0x101D)
+    let yo = xff(c, 0x101E)
+    let w = std.f32.abs(xff(c, 0x101A))
+    let h = std.f32.abs(xff(c, 0x101B))
+    let l = (xo - w).to_i32()
+    let rr = (xo + w).to_i32()
+    let t = (yo - h).to_i32()
+    let b = (yo + h).to_i32()
+    (limit(r[4] + r[0], l, rr) - limit(r[2] + r[0], l, rr)) * (limit(r[5] + r[1], t, b) - limit(r[3] + r[1], t, b))
+}
+@overflow(wrap)
+fn worse(c: Cpu, r: [i32; 6], n: u32) -> bool needs { std.Unsafe } {
+    let o: [i32; 6] = [0; 6]
+    for k in 0..6u64 { o[k] = get(c, R_SC + (n * 24).to_u64() + k * 4).to_i32() }
+    let a = in_view(c, r)
+    let b = in_view(c, o)
+    if a != b { return a < b }
+    (r[4] - r[2]) * (r[5] - r[3]) < (o[4] - o[2]) * (o[5] - o[3])
+}
+
+// ---- Triangle setup -------------------------------------------------------------------------------
+
+@derive(Copy) struct Edges { dx10: f32, dx20: f32, dy10: f32, dy20: f32, det: f32 }
+
+@inline(always) @overflow(wrap)
+fn snap(v: f32, off: i32) -> i32 {
+    let x = 16.0f32 * (v - off.to_f32())
+    let t = x.to_i32()
+    (if x - t.to_f32() >= 0.5 { t + 1 } else { t }) - 9
+}
+
+@inline(always)
+fn edges(a: u64, b: u64, d: u64) -> Edges needs { std.Unsafe } {
+    let dx10 = ldf(b + V_SC) - ldf(a + V_SC)
+    let dx20 = ldf(d + V_SC) - ldf(a + V_SC)
+    let dy10 = ldf(b + V_SC + 4) - ldf(a + V_SC + 4)
+    let dy20 = ldf(d + V_SC + 4) - ldf(a + V_SC + 4)
+    Edges { dx10, dx20, dy10, dy20, det: fma(dx20, dy10, -(dx10 * dy20)) }
+}
+
+@inline(always)
+fn slope(o: u64, f0: f32, f1: f32, f2: f32, e: Edges) needs { std.Unsafe } {
+    let d20 = f2 - f0
+    let d10 = f1 - f0
+    stf(o, fma(d20, e.dy10, -(d10 * e.dy20)) / e.det)
+    stf(o + 4, fma(e.dx20, d10, -(e.dx10 * d20)) / e.det)
+    stf(o + 8, f0)
+}
+@inline(always) fn at(o: u64, dx: f32, dy: f32) -> f32 needs { std.Unsafe } { fma(ldf(o + 4), dy, fma(ldf(o), dx, ldf(o + 8))) }
+
+@overflow(wrap)
+fn z_slope(c: Cpu, a: u64, b: u64, d: u64, ox: i32, oy: i32) needs { std.Unsafe } {
+    if (bp(c, 0) >> 19 & 1) != 0 { return }
+    let x0 = (snap(ldf(a + V_SC), ox) + 15) >> 4
+    let y0 = (snap(ldf(a + V_SC + 4), oy) + 15) >> 4
+    let o = c.st + R_Z
+    slope(o, ldf(a + V_SC + 8), ldf(b + V_SC + 8), ldf(d + V_SC + 8), edges(a, b, d))
+    st32(o + 12, x0.to_u32())
+    st32(o + 16, y0.to_u32())
+    stf(o + 20, x0.to_f32() - (ldf(a + V_SC) - ox.to_f32()) + 0.495f32)
+    stf(o + 24, y0.to_f32() - (ldf(a + V_SC + 4) - oy.to_f32()) + 0.495f32)
+}
+@overflow(wrap)
+fn cull_slope(c: Cpu, a: u64, b: u64, d: u64) needs { std.Unsafe } {
+    let off = bp(c, 0x59)
+    z_slope(c, a, b, d, (off & 0x1FF).to_i32() * 2, (off >> 10 & 0x1FF).to_i32() * 2)
+}
+
+@inline(always) fn min3(a: i32, b: i32, d: i32) -> i32 { std.num.min(std.num.min(a, b), d) }
+@inline(always) fn max3(a: i32, b: i32, d: i32) -> i32 { std.num.max(std.num.max(a, b), d) }
+
+/// As `slope`, but into three separate places.
+@inline(always)
+fn slope3(dx: u64, dy: u64, base: u64, f0: f32, f1: f32, f2: f32, e: Edges) needs { std.Unsafe } {
+    let d20 = f2 - f0
+    let d10 = f1 - f0
+    stf(dx, fma(d20, e.dy10, -(d10 * e.dy20)) / e.det)
+    stf(dy, fma(e.dx20, d10, -(e.dx10 * d20)) / e.det)
+    stf(base, f0)
+}
+
+/// Draws a front-facing triangle of screen-space vertices.
+@overflow(wrap)
+fn raster(c: Cpu, a: u64, b: u64, d: u64) needs { std.Unsafe, Pool } {
+    for k in 0..get(c, R_SCN) {
+        let o = R_SC + (k * 24).to_u64()
+        raster_in(c, a, b, d, o)
+    }
+}
+
+@overflow(wrap)
+fn raster_in(c: Cpu, a: u64, b: u64, d: u64, sc: u64) needs { std.Unsafe, Pool } {
+    let ox = get(c, sc).to_i32()
+    let oy = get(c, sc + 4).to_i32()
+    z_slope(c, a, b, d, ox, oy)
+    let y1 = snap(ldf(a + V_SC + 4), oy)
+    let y2 = snap(ldf(b + V_SC + 4), oy)
+    let y3 = snap(ldf(d + V_SC + 4), oy)
+    let x1 = snap(ldf(a + V_SC), ox)
+    let x2 = snap(ldf(b + V_SC), ox)
+    let x3 = snap(ldf(d + V_SC), ox)
+    let dx12 = x1 - x2
+    let dx23 = x2 - x3
+    let dx31 = x3 - x1
+    let dy12 = y1 - y2
+    let dy23 = y2 - y3
+    let dy31 = y3 - y1
+    let minx = std.num.max((min3(x1, x2, x3) + 15) >> 4, get(c, sc + 8).to_i32())
+    let maxx = std.num.min((max3(x1, x2, x3) + 15) >> 4, get(c, sc + 16).to_i32())
+    let miny = std.num.max((min3(y1, y2, y3) + 15) >> 4, get(c, sc + 12).to_i32())
+    let maxy = std.num.min((max3(y1, y2, y3) + 15) >> 4, get(c, sc + 20).to_i32())
+    if minx >= maxx || miny >= maxy { return }
+
+    let gen = bp(c, 0)
+    let ncol = gen >> 4 & 7
+    if ncol > 2 { ncol = 2 }
+    let ntex = gen & 15
+    if ntex > 8 { ntex = 8 }
+    let x0 = (x1 + 15) >> 4
+    let y0 = (y1 + 15) >> 4
+    let xo = x0.to_f32() - (ldf(a + V_SC) - ox.to_f32()) + 0.495f32
+    let yo = y0.to_f32() - (ldf(a + V_SC + 4) - oy.to_f32()) + 0.495f32
+    let e = edges(a, b, d)
+    let w0 = 1.0f32 / ldf(a + V_PJ + 12)
+    let w1 = 1.0f32 / ldf(b + V_PJ + 12)
+    let w2 = 1.0f32 / ldf(d + V_PJ + 12)
+    let q = get64(c, G_QUEUE)
+    let queued = q != 0 && get(c, R_ORDER) == 0
+    let r = if queued { tri_slot(q) } else { c.st + R_TRI }
+    st32(r + T_BOX, minx.to_u32())
+    st32(r + T_BOX + 4, miny.to_u32())
+    st32(r + T_BOX + 8, maxx.to_u32())
+    st32(r + T_BOX + 12, maxy.to_u32())
+    st32(r + T_AT, x0.to_u32())
+    st32(r + T_AT + 4, y0.to_u32())
+    stf(r + T_AT + 8, xo)
+    stf(r + T_AT + 12, yo)
+    st32(r + T_NCOL, ncol)
+    st32(r + T_NTEX, ntex)
+    for k in 0..4u64 { st64(r + T_Z + k * 8, get64(c, R_Z + k * 8)) }
+    slope(r + T_WS, w0, w1, w2, e)
+    for k in 0..(ncol * 4).to_u64() {
+        let o = r + T_COL + k / 4 * 48 + (k & 3) * 4
+        slope3(o, o + 16, o + 32, ld8(a + V_COL + k).to_f32(), ld8(b + V_COL + k).to_f32(), ld8(d + V_COL + k).to_f32(), e)
+    }
+    for k in 0..(ntex * 3).to_u64() {
+        slope(r + T_STQ + k * 12, ldf(a + V_TX + k * 4) * w0, ldf(b + V_TX + k * 4) * w1, ldf(d + V_TX + k * 4) * w2, e)
+    }
+
+    // Half-edge constants with a top-left fill rule.
+    // 64 bits, because clipping against a tiny w can put a vertex a million pixels away.
+    let c1 = prod(dy12, x1) - prod(dx12, y1)
+    let c2 = prod(dy23, x2) - prod(dx23, y2)
+    let c3 = prod(dy31, x3) - prod(dx31, y3)
+    if dy12 < 0 || (dy12 == 0 && dx12 > 0) { c1 += 1 }
+    if dy23 < 0 || (dy23 == 0 && dx23 > 0) { c2 += 1 }
+    if dy31 < 0 || (dy31 == 0 && dx31 > 0) { c3 += 1 }
+
+    st64(r + T_EDGE, c1.to_u64())
+    st64(r + T_EDGE + 8, c2.to_u64())
+    st64(r + T_EDGE + 16, c3.to_u64())
+    let ds = [dx12, dy12, dx23, dy23, dx31, dy31]
+    for k in 0..6u64 { st32(r + T_EDGE + 24 + k * 4, ds[k].to_u32()) }
+    if queued {
+        tri_push(c, q, r)
+        return
+    }
+    gpu_finish(c)
+    // Comes after everything queued so far and before anything queued later.
+    fill(c, r, if q != 0 { ld64(q + Q_NEXT) << 11 } else { 0 }, 0, 1)
+    if q != 0 { settle(c) }
+}
+
+const BAND: i32 = 8 // rows
+
+/// Whether any row of the triangle at `r` is among those of worker `index`.
+@overflow(wrap)
+fn touches(r: u64, index: u32, count: u32) -> bool needs { std.Unsafe } {
+    let first = (ld32(r + T_BOX + 4).to_i32() / BAND).to_u32()
+    let last = ((ld32(r + T_BOX + 12).to_i32() - 1) / BAND).to_u32()
+    (index + count - first % count) % count <= last - first
+}
+
+/// Notes when the things this state overwrites were last overwritten, before the state changes.
+fn settle(c: Cpu) needs { std.Unsafe } {
+    let wrote = get(c, R_WROTE)
+    for k in 0..16u32 {
+        if (wrote >> k & 1) == 0 { continue }
+        let o = R_SEEN + k.to_u64() * 8
+        put64(c, o, std.num.max(get64(c, o), get64(c, if k < 8 { R_STAMP } else { R_STAMPT })))
+    }
+    put64(c, R_STAMP, 0)
+    put64(c, R_STAMPT, 0)
+}
+
+/// Takes from `w` whatever a pixel could see of the ones before it and `w` overwrote last.
+fn keep_leftovers(c: Cpu, w: Cpu) needs { std.Unsafe } {
+    for k in 0..16u64 {
+        let o = R_SEEN + k * 8
+        if get64(w, o) <= get64(c, o) { continue }
+        put64(c, o, get64(w, o))
+        match k {
+            8 => {
+                blit(c.st + R_V + V_TEX.to_u64(), w.st + R_V + V_TEX.to_u64(), 16)
+                blit(c.st + R_V + V_TEXA.to_u64(), w.st + R_V + V_TEXA.to_u64(), 16)
+                put(c, R_RAW, get(w, R_RAW))
+            }
+            9 => {
+                put64(c, R_TC, get64(w, R_TC))
+                put(c, R_BUMP, get(w, R_BUMP))
+            }
+            10 | 11 => put(c, R_RAS + (k - 10) * 4, get(w, R_RAS + (k - 10) * 4)),
+            12 | 13 | 14 | 15 => put(c, R_IND + (k - 12) * 32 + 28, get(w, R_IND + (k - 12) * 32 + 28)),
+            _ => blit(c.st + R_UV + k * 32, w.st + R_UV + k * 32, 32),
+        }
+    }
+}
+
+/// Fills the rows of the triangle recorded at `r` that belong to worker `index` of `count`. `stamp` is
+/// its place in drawing order.
+@overflow(wrap)
+fn fill(c: Cpu, r: u64, stamp: u64, index: u32, count: u32) needs { std.Unsafe } {
+    let minx = ld32(r + T_BOX).to_i32()
+    let miny = ld32(r + T_BOX + 4).to_i32()
+    let maxx = ld32(r + T_BOX + 8).to_i32()
+    let maxy = ld32(r + T_BOX + 12).to_i32()
+    let c1 = ld64(r + T_EDGE).to_i64()
+    let c2 = ld64(r + T_EDGE + 8).to_i64()
+    let c3 = ld64(r + T_EDGE + 16).to_i64()
+    let dx12 = ld32(r + T_EDGE + 24).to_i32()
+    let dy12 = ld32(r + T_EDGE + 28).to_i32()
+    let dx23 = ld32(r + T_EDGE + 32).to_i32()
+    let dy23 = ld32(r + T_EDGE + 36).to_i32()
+    let dx31 = ld32(r + T_EDGE + 40).to_i32()
+    let dy31 = ld32(r + T_EDGE + 44).to_i32()
+    let order = get(c, R_ORDER) != 0
+    let y = miny & ~1i32
+    while y < maxy {
+        if count != 1 && (y / BAND).to_u32() % count != index {
+            y = (y | (BAND - 1)) + 1
+            continue
+        }
+        let when = stamp | y.to_u32().to_u64()
+        let x = minx & ~1i32
+        let e1 = c1 + (prod(dx12, y) - prod(dy12, x)) * 16
+        let e2 = c2 + (prod(dx23, y) - prod(dy23, x)) * 16
+        let e3 = c3 + (prod(dx31, y) - prod(dy31, x)) * 16
+        let entered = false
+        while x < maxx {
+            // Coverage of the four pixels, bit n = (n & 1, n >> 1).
+            let q1 = quad(e1, dx12, dy12)
+            let q2 = quad(e2, dx23, dy23)
+            let q3 = quad(e3, dx31, dy31)
+            // Dolphin evaluates a block when each edge has some corner inside, covered or not.
+            if q1 != 0 && q2 != 0 && q3 != 0 {
+                entered = true
+                let cov = q1 & q2 & q3
+                if x < minx { cov &= 0b1010 }
+                if x + 1 >= maxx { cov &= 0b0101 }
+                if y < miny { cov &= 0b1100 }
+                if y + 1 >= maxy { cov &= 0b0011 }
+                if cov != 0 || order { block(c, r, x, y, cov, when) }
+            } else if entered {
+                break
+            }
+            e1 -= prod(dy12, 32)
+            e2 -= prod(dy23, 32)
+            e3 -= prod(dy31, 32)
+            x += 2
+        }
+        y += 2
+    }
+}
+
+@inline(always) @overflow(wrap) fn prod(a: i32, b: i32) -> i64 { a.to_i64() * b.to_i64() }
+
+@inline(always) @overflow(wrap)
+fn quad(e: i64, dx0: i32, dy0: i32) -> u32 {
+    let dx = dx0.to_i64()
+    let dy = dy0.to_i64()
+    let r: u32 = 0
+    if e > 0 { r |= 1 }
+    if e - dy * 16 > 0 { r |= 2 }
+    if e + dx * 16 > 0 { r |= 4 }
+    if e + dx * 16 - dy * 16 > 0 { r |= 8 }
+    r
+}
+
+/// log2 in 1/16 steps, with a linear fraction.
+@inline(always) @overflow(wrap)
+fn log2_4(v: f32) -> i32 {
+    let x = v.to_bits()
+    ((x & 0x7F80_0000) >> 19).to_i32() - 2032 + ((x & 0x007F_FFFF) >> 19).to_i32()
+}
+
+/// Level of detail for texture unit `u` from the block's derivatives of coordinate `coord`.
+@overflow(wrap)
+fn lod(c: Cpu, u: u64, coord: u32) -> (i32, bool) needs { std.Unsafe } {
+    let p = c.st + R_UV + coord.to_u64() * 32
+    let s0 = ldf(p)
+    let t0 = ldf(p + 16)
+    let dudx = std.f32.abs(s0 - ldf(p + 4))
+    let dvdx = std.f32.abs(t0 - ldf(p + 20))
+    let dudy = std.f32.abs(s0 - ldf(p + 8))
+    let dvdy = std.f32.abs(t0 - ldf(p + 24))
+    let mode = ld32(u + T_MODE)
+    let sd = if (mode >> 8 & 1) != 0 { dudx + dudy } else if dudx < dudy { dudy } else { dudx }
+    let td = if (mode >> 8 & 1) != 0 { dvdx + dvdy } else if dvdx < dvdy { dvdy } else { dvdx }
+    let l = log2_4(if sd < td { td } else { sd }) + (sbits(mode, 9, 8) >> 1)
+    let linear = if l > 0 { (mode >> 7 & 1) != 0 } else { (mode >> 4 & 1) != 0 }
+    let lim = ld32(u + T_LODS)
+    let hi = (lim >> 8 & 255).to_i32()
+    let lo = (lim & 255).to_i32()
+    (if l > hi { hi } else if l < lo { lo } else { l }, linear)
+}
+
+/// Value of the slope at `o` for each lane's (dx, dy).
+@inline(always) fn at4(o: u64, dx: simd<f32, 4>, dy: simd<f32, 4>) -> simd<f32, 4> needs { std.Unsafe } {
+    std.simd.f32x4.fma(allf(ldf(o + 4)), dy, std.simd.f32x4.fma(allf(ldf(o)), dx, allf(ldf(o + 8))))
+}
+
+/// Shades the covered pixels of the 2x2 block at (x, y).
+@overflow(wrap)
+fn block(c: Cpu, r: u64, x: i32, y: i32, cov: u32, when: u64) needs { std.Unsafe } {
+    let gen = bp(c, 0)
+    let ox = std.simd.f32x4.from_array([0.0, 1.0, 0.0, 1.0])
+    let oy = std.simd.f32x4.from_array([0.0, 0.0, 1.0, 1.0])
+    let rx = (x - ld32(r + T_AT).to_i32()).to_f32()
+    let ry = (y - ld32(r + T_AT + 4).to_i32()).to_f32()
+    let dx = allf(ldf(r + T_AT + 8)) + (allf(rx) + ox)
+    let dy = allf(ldf(r + T_AT + 12)) + (allf(ry) + oy)
+    let ntex = ld32(r + T_NTEX)
+    if ntex != 0 {
+        let inv = allf(1.0) / at4(r + T_WS, dx, dy)
+        for k in 0..ntex.to_u64() {
+            let t = r + T_STQ + k * 36
+            let w = at4(t + 24, dx, dy) * inv
+            let pr = std.simd.f32x4.select(w != allf(0.0), inv / w, inv)
+            svf(c.st + R_UV + k * 32, at4(t, dx, dy) * pr)
+            svf(c.st + R_UV + k * 32 + 16, at4(t + 12, dx, dy) * pr)
+        }
+        lods(c, gen)
+    } else if get(c, R_ORDER) != 0 {
+        lods(c, gen)
+    }
+    put64(c, R_STAMP, when)
+    let zm = bp(c, 0x40)
+    let early = (zm & 1) != 0 && (bp(c, 0x43) >> 6 & 1) != 0
+    let zs = r + T_Z
+    let zx = allf(ldf(zs + 20)) + (allf((x - ld32(zs + 12).to_i32()).to_f32()) + ox)
+    let zy = allf(ldf(zs + 24)) + (allf((y - ld32(zs + 16).to_i32()).to_f32()) + oy)
+    let zf = std.simd.f32x4.to_array(at4(zs, zx, zy))
+    let dxs = std.simd.f32x4.to_array(dx)
+    let dys = std.simd.f32x4.to_array(dy)
+    let ncol = ld32(r + T_NCOL).to_u64()
+    let drew: u32 = 0
+    for q in 0..4u32 {
+        if (cov >> q & 1) == 0 { continue }
+        let px = x + (q & 1).to_i32()
+        let py = y + (q >> 1).to_i32()
+        let f = zf[q]
+        let z = (if f < 0.0 { 0.0 } else if f > 16777215.0 { 16777215.0 } else { f }).to_i32().to_u32()
+        if early {
+            count(c, 0)
+            if !depth_test(c, px, py, z, zm) { continue }
+            count(c, 1)
+        }
+        put64(c, R_STAMPT, when)
+        let vx = allf(dxs[q])
+        let vy = allf(dys[q])
+        for k in 0..ncol {
+            let o = r + T_COL + k * 48
+            let v = std.simd.f32x4.fma(vf(o + 16), vy, std.simd.f32x4.fma(vf(o), vx, vf(o + 32)))
+            let lim = std.simd.f32x4.select(v < allf(0.0), allf(0.0), std.simd.f32x4.select(v > allf(255.0), allf(255.0), v))
+            let i = std.simd.i32x4.to_array(std.simd.f32x4.to_i32(lim))
+            put(c, R_RAS + k * 4, i[0].to_u32() | i[1].to_u32() << 8 | i[2].to_u32() << 16 | i[3].to_u32() << 24)
+        }
+        if tev(c, px, py, z, q.to_u64(), gen, zm, early) { drew += 1 }
+    }
+    if drew != 0 {
+        // The hardware's bounding box works in whole blocks.
+        let bx = x.to_u32()
+        let by = y.to_u32()
+        if bx < get(c, G_BBOX) { put(c, G_BBOX, bx) }
+        if bx + 1 > get(c, G_BBOX + 4) { put(c, G_BBOX + 4, bx + 1) }
+        if by < get(c, G_BBOX + 8) { put(c, G_BBOX + 8, by) }
+        if by + 1 > get(c, G_BBOX + 12) { put(c, G_BBOX + 12, by + 1) }
+        put(c, G_PERF + 16, get(c, G_PERF + 16) + drew)
+    }
+}
+
+@overflow(wrap)
+fn lods(c: Cpu, gen: u32) needs { std.Unsafe } {
+    for i in 0..std.num.min(gen >> 16 & 7, 4) {
+        let o = R_IND + i.to_u64() * 32
+        let u = tex_unit(c, get(c, o))
+        if ld32(u + T_FLAT) != 0 { continue }
+        let (l, lin) = lod(c, u, get(c, o + 4))
+        put(c, o + 20, l.to_u32())
+        put(c, o + 24, if lin { 1 } else { 0 })
+    }
+    for i in 0..(gen >> 10 & 15) + 1 {
+        let s = c.st + R_STAGE + i.to_u64() * SSZ
+        let unit = ld32(s + S_TEX)
+        if unit == NONE { continue }
+        let u = tex_unit(c, unit)
+        if ld32(u + T_FLAT) != 0 { continue }
+        let (l, lin) = lod(c, u, ld32(s + S_COORD))
+        st32(s + S_LOD, l.to_u32())
+        st32(s + S_LIN, if lin { 1 } else { 0 })
+    }
+}
+
+@inline(always) fn count(c: Cpu, n: u64) needs { std.Unsafe } { put(c, G_PERF + n * 4, get(c, G_PERF + n * 4) + 1) }
+
+@inline(always)
+fn compare(f: u32, a: u32, b: u32) -> bool {
+    match f {
+        0 => false,
+        1 => a < b,
+        2 => a == b,
+        3 => a <= b,
+        4 => a > b,
+        5 => a != b,
+        6 => a >= b,
+        _ => true,
+    }
+}
+
+@inline(always) @overflow(wrap) fn pixel_at(x: i32, y: i32) -> u64 { (x + y * EFB_W).to_u32().to_u64() * 4 }
+
+@inline(always)
+fn depth_test(c: Cpu, x: i32, y: i32, z: u32, zm: u32) -> bool needs { std.Unsafe } {
+    let o = get64(c, R_EFB) + G_EFBZ + pixel_at(x, y)
+    let pass = compare(zm >> 1 & 7, z, ld32(o))
+    if pass && (zm >> 4 & 1) != 0 { st32(o, z) }
+    pass
+}
+
+// ---- TEV ------------------------------------------------------------------------------------------
+
+@inline(always) @overflow(wrap) fn s24(v: i32) -> i32 { v << 8 >> 8 }
+
+@inline(always) @overflow(wrap)
+fn wrap_ind(v: i32, m: u32) -> i32 {
+    match m {
+        0 => v,
+        1 | 2 | 3 | 4 | 5 => v & ((0x8000 >> (m - 1)).to_i32() - 1),
+        _ => 0,
+    }
+}
+
+/// Applies stage word `ind` of the indirect unit to coordinate (s, t).
+@overflow(wrap)
+fn indirect(c: Cpu, ind: u32, s: i32, t: i32) needs { std.Unsafe } {
+    let tex = get(c, R_IND + (ind & 3).to_u64() * 32 + 28)
+    let ms = tex >> 24
+    let mt = tex >> 16 & 255
+    let mu = tex >> 8 & 255
+    let bump = match ind >> 7 & 3 {
+        0 => 0,
+        1 => ms,
+        2 => mt,
+        _ => mu,
+    }
+    let fmt = ind >> 2 & 3
+    let drop: u32 = if fmt == 0 { 0 } else { fmt + 2 }
+    put(c, R_BUMP, if fmt == 0 { bump & 0xF8 } else { bump << (8 - drop) & 0xFF })
+    let ds: i32 = 0
+    let dt: i32 = 0
+    let mi = ind >> 9 & 3
+    if mi != 0 {
+        let bias: i32 = if fmt == 0 { -128 } else { 1 }
+        let a = (ms >> drop).to_i32() + (if (ind >> 4 & 1) != 0 { bias } else { 0 })
+        let b = (mt >> drop).to_i32() + (if (ind >> 5 & 1) != 0 { bias } else { 0 })
+        let d = (mu >> drop).to_i32() + (if (ind >> 6 & 1) != 0 { bias } else { 0 })
+        let r = 6 + (mi - 1) * 3
+        let m0 = bp(c, r)
+        let m1 = bp(c, r + 1)
+        let m2 = bp(c, r + 2)
+        let shift = 17 - ((m0 >> 22 & 3) | (m1 >> 22 & 3) << 2 | (m2 >> 22 & 1) << 4).to_i32()
+        match ind >> 11 & 3 {
+            0 => {
+                ds = (sbits(m0, 0, 11) * a + sbits(m1, 0, 11) * b + sbits(m2, 0, 11) * d) >> 3
+                dt = (sbits(m0, 11, 11) * a + sbits(m1, 11, 11) * b + sbits(m2, 11, 11) * d) >> 3
+            }
+            1 => {
+                ds = s * a / 256
+                dt = t * a / 256
+            }
+            2 => {
+                ds = s * b / 256
+                dt = t * b / 256
+            }
+            // Undefined: the previous stage's coordinate stays.
+            _ => return,
+        }
+        if shift >= 0 {
+            ds = ds >> shift
+            dt = dt >> shift
+        } else {
+            ds = ds << -shift
+            dt = dt << -shift
+        }
+    }
+    ds += wrap_ind(s, ind >> 13 & 7)
+    dt += wrap_ind(t, ind >> 16 & 7)
+    if (ind >> 20 & 1) != 0 {
+        ds += get(c, R_TC).to_i32()
+        dt += get(c, R_TC + 4).to_i32()
+    }
+    put(c, R_TC, s24(ds).to_u32())
+    put(c, R_TC + 4, s24(dt).to_u32())
+}
+
+/// The texture unit's colour at (s, t), filtered for the current block.
+@inline(always)
+fn tex_color(c: Cpu, unit: u32, s: i32, t: i32, lod: u32, linear: u32) -> u32 needs { std.Unsafe } {
+    let u = tex_unit(c, unit)
+    let flat = ld32(u + T_FLAT)
+    if flat != 0 { return sample_mip(u, s, t, 0, flat == 2) }
+    sample(u, s, t, lod.to_i32(), linear != 0)
+}
+
+/// Runs the TEV stages for a pixel and writes it unless a test rejects it.
+@overflow(wrap)
+fn tev(c: Cpu, x: i32, y: i32, z0: u32, q: u64, gen: u32, zm: u32, early: bool) -> bool needs { std.Unsafe } {
+    let v = c.st + R_V
+    for k in 0..4u64 {
+        svi(v + k * 16, vi(v + V_INIT + k * 16))
+        svi(v + V_REGA.to_u64() + k * 16, vi(v + V_INIT + 64 + k * 16))
+    }
+    let ntex = gen & 15
+    let uv = c.st + R_UV + q * 4
+    for i in 0..std.num.min(gen >> 16 & 7, 4) {
+        let o = R_IND + i.to_u64() * 32
+        let p = uv + get(c, o + 8).to_u64() * 32
+        let s = s24((ldf(p) * 128.0f32).to_i32()) >> get(c, o + 12).to_i32()
+        let t = s24((ldf(p + 16) * 128.0f32).to_i32()) >> get(c, o + 16).to_i32()
+        put(c, o + 28, tex_color(c, get(c, o), s, t, get(c, o + 20), get(c, o + 24)))
+    }
+    let last = gen >> 10 & 15
+    let st = c.st + R_STAGE
+    let low = all4(255)
+    let left = last
+    while true {
+        let ind = ld32(st + S_IND)
+        let unit = ld32(st + S_TEX)
+        if unit != NONE || ind != 0 {
+            let p = uv + ld32(st + S_CLAMPED).to_u64() * 32
+            let s = s24((ldf(p) * 128.0f32).to_i32())
+            let t = s24((ldf(p + 16) * 128.0f32).to_i32())
+            if ind == 0 {
+                put(c, R_TC, s.to_u32())
+                put(c, R_TC + 4, t.to_u32())
+                put(c, R_BUMP, 0)
+            } else {
+                indirect(c, ind, s, t)
+                s = get(c, R_TC).to_i32()
+                t = get(c, R_TC + 4).to_i32()
+            }
+            if unit != NONE {
+                let raw = if ntex != 0 { tex_color(c, unit, s, t, ld32(st + S_LOD), ld32(st + S_LIN)) } else { 0 }
+                put(c, R_RAW, raw)
+                let k = std.simd.u32x4.splat(raw) >> vu(st + S_TSH) & std.simd.u32x4.splat(255)
+                std.ffi.MutPtr.from_raw<simd<u32, 4>>(v + V_TEX.to_u64()).write(k)
+                svi(v + V_TEXA.to_u64(), all4(std.simd.u32x4.lane(k, 3).to_i32()))
+            }
+        } else {
+            let p = uv + ld32(st + S_CLAMPED).to_u64() * 32
+            put(c, R_TC, s24((ldf(p) * 128.0f32).to_i32()).to_u32())
+            put(c, R_TC + 4, s24((ldf(p + 16) * 128.0f32).to_i32()).to_u32())
+            put(c, R_BUMP, 0)
+        }
+        let chan = ld32(st + S_CHAN)
+        if chan < 2 {
+            let k = std.simd.u32x4.splat(get(c, R_RAS + chan.to_u64() * 4)) >> vu(st + S_RSH) & std.simd.u32x4.splat(255)
+            std.ffi.MutPtr.from_raw<simd<u32, 4>>(v + V_RAS.to_u64()).write(k)
+            svi(v + V_RASA.to_u64(), all4(std.simd.u32x4.lane(k, 3).to_i32()))
+        } else {
+            let b = if chan == 5 { get(c, R_BUMP) } else if chan == 6 { get(c, R_BUMP) | get(c, R_BUMP) >> 5 } else { 0 }
+            svi(v + V_RAS.to_u64(), all4(b.to_i32()))
+            svi(v + V_RASA.to_u64(), all4(b.to_i32()))
+        }
+        let a = input(st, v, 0) & low
+        let b = input(st, v, 2) & low
+        let k = input(st, v, 4) & low
+        let d = input(st, v, 6)
+        let m = k + (k >> all4(7))
+        let e = ((a * (all4(256) - m) + b * m) << vi(st + S_UP)) + vi(st + S_ROUND)
+        let pre = vi(st + S_PRE)
+        let post = vi(st + S_POST)
+        e = ((e ^ pre) - pre) >> all4(8)
+        e = (e ^ post) - post
+        let r = (((d + vi(st + S_BIAS)) << vi(st + S_UP)) + e) >> vi(st + S_DOWN)
+        let cc = ld32(st + S_CC)
+        let ac = ld32(st + S_AC)
+        if (cc >> 16 & 3) == 3 || (ac >> 16 & 3) == 3 {
+            let mask = vi(st + S_CMP)
+            r = (r & ~mask) | (d + (k & matches(cc, ac, a, b))) & mask
+        }
+        let lo = vi(st + S_MIN)
+        let hi = vi(st + S_MAX)
+        r = std.simd.i32x4.select(r < lo, lo, r)
+        r = std.simd.i32x4.select(r > hi, hi, r)
+        let cd = v + ld32(st + S_CD).to_u64()
+        let ad = v + ld32(st + S_AD).to_u64()
+        let al = std.simd.i32x4.lane(r, 3)
+        if cd == ad {
+            svi(cd, r)
+        } else {
+            let alpha = vec4(0, 0, 0, -1)
+            svi(cd, (r & ~alpha) | vi(cd) & alpha)
+            svi(ad, (r & alpha) | vi(ad) & ~alpha)
+        }
+        svi(ad + V_REGA.to_u64(), all4(al))
+        if left == 0 { break }
+        left -= 1
+        st += SSZ
+    }
+    // The last stage's destinations are the output.
+    let out = std.simd.i32x4.from_array([0, 0, 0, 0])
+    let cd = vi(v + ld32(st + S_CD).to_u64())
+    out = cd & low
+    let a = ld32(v + ld32(st + S_AD).to_u64() + 12) & 255
+
+    let at = bp(c, 0xF3)
+    if (at >> 16) != 0x3F {
+        let t0 = compare(at >> 16 & 7, a, at & 255)
+        let t1 = compare(at >> 19 & 7, a, at >> 8 & 255)
+        let pass = match at >> 22 & 3 {
+            0 => t0 && t1,
+            1 => t0 || t1,
+            2 => t0 != t1,
+            _ => t0 == t1,
+        }
+        if !pass { return false }
+    }
+
+    let z = z0
+    let ztex = bp(c, 0xF5)
+    if (ztex >> 2 & 3) != 0 {
+        let raw = get(c, R_RAW)
+        let w = bp(c, 0xF4) + (match ztex & 3 {
+            0 => raw >> 24,
+            1 => raw >> 24 << 8 | raw & 255,
+            _ => (raw & 255) << 16 | raw & 0xFF00 | raw >> 16 & 255,
+        })
+        if (ztex >> 2 & 3) == 1 { w += z }
+        z = w & 0xFF_FFFF
+    }
+
+    if (bp(c, 0xF1) >> 21 & 7) != 0 {
+        let f = (fog(c, x, z) * 256.0f32).to_i32()
+        let k = bp(c, 0xF2)
+        let to = vec4((k >> 16 & 255).to_i32(), (k >> 8 & 255).to_i32(), (k & 255).to_i32(), 0)
+        out = (out * all4(256 - f) + to * all4(f)) >> all4(8)
+    }
+
+    if (zm & 1) != 0 && !early {
+        count(c, 2)
+        if !depth_test(c, x, y, z, zm) { return false }
+        count(c, 3)
+    }
+    let o = get64(c, R_EFB) + G_EFBC + pixel_at(x, y)
+    let kind = get(c, R_BLEND)
+    if kind == 1 { out = mix_in(o, out, a.to_i32(), bp(c, 0x41)) }
+    let w = std.simd.i32x4.to_array(out)
+    let rgb = w[2].to_u32() | w[1].to_u32() << 8 | w[0].to_u32() << 16
+    if kind != 2 { st32(o, rgb) } else { blend(c, o, x, y, a | rgb << 8) }
+    true
+}
+
+/// Input `n` / 2 of the stage at `st`: colour lanes from one register and the alpha lane from another.
+@inline(always)
+fn input(st: u64, v: u64, n: u64) -> simd<i32, 4> needs { std.Unsafe } {
+    let k = vi(v + ld16(st + S_ARG + n).to_u64())
+    let a = vi(v + ld16(st + S_ARG + 8 + n).to_u64())
+    std.simd.i32x4.select(std.simd.boolx4.from_array([true, true, true, false]), k, a)
+}
+
+/// All ones in the lanes whose comparison holds.
+@overflow(wrap)
+fn matches(cc: u32, ac: u32, a4: simd<i32, 4>, b4: simd<i32, 4>) -> simd<i32, 4> {
+    let a = std.simd.i32x4.to_array(a4)
+    let b = std.simd.i32x4.to_array(b4)
+    let ones: [i32; 4] = [0; 4]
+    let eq = (cc >> 18 & 1) != 0
+    let mode = cc >> 20 & 3
+    if mode == 3 {
+        for k in 0..3u64 { if tops(a[k], b[k], eq) { ones[k] = -1 } }
+    } else if wide(mode, a[0], a[1], a[2], b[0], b[1], b[2], eq) {
+        for k in 0..3u64 { ones[k] = -1 }
+    }
+    let aq = (ac >> 18 & 1) != 0
+    let am = ac >> 20 & 3
+    if if am == 3 { tops(a[3], b[3], aq) } else { wide(am, a[0], a[1], a[2], b[0], b[1], b[2], aq) } { ones[3] = -1 }
+    std.simd.i32x4.from_array(ones)
+}
+
+/// Blends colour `src` with alpha `a` into the pixel at `o`, which has no alpha of its own.
+@inline(always) @overflow(wrap)
+fn mix_in(o: u64, src: simd<i32, 4>, a: i32, bm: u32) -> simd<i32, 4> needs { std.Unsafe } {
+    let v = ld32(o).to_i32()
+    let dst = all4(v) >> vec4(16, 8, 0, 0) & all4(255)
+    let f = weight(bm >> 8 & 7, dst, a)
+    let g = weight(bm >> 5 & 7, src, a)
+    let r = (src * f + dst * g) >> all4(8)
+    std.simd.i32x4.select(r > all4(255), all4(255), r)
+}
+/// Blend factor `n`, stretched from 0..255 to 0..256.
+@inline(always) @overflow(wrap)
+fn weight(n: u32, other: simd<i32, 4>, a: i32) -> simd<i32, 4> {
+    let f = match n {
+        0 | 7 => all4(0),
+        1 | 6 => all4(255),
+        2 => other,
+        3 => all4(255) - other,
+        4 => all4(a),
+        _ => all4(255 - a),
+    }
+    f + (f >> all4(7))
+}
+
+@inline(always) fn tops(a: i32, b: i32, eq: bool) -> bool { if eq { a == b } else { a > b } }
+@inline(always) @overflow(wrap)
+fn wide(mode: u32, ar: i32, ag: i32, ab: i32, br: i32, bg: i32, bb: i32, eq: bool) -> bool {
+    match mode {
+        0 => tops(ar, br, eq),
+        1 => tops(ag << 8 | ar, bg << 8 | br, eq),
+        _ => tops(ab << 16 | ag << 8 | ar, bb << 16 | bg << 8 | br, eq),
+    }
+}
+
+/// Fog density in 0..1 for depth `z` at column `x`.
+@overflow(wrap)
+fn fog(c: Cpu, x: i32, z: u32) -> f32 needs { std.Unsafe } {
+    let p0 = bp(c, 0xEE)
+    let p3 = bp(c, 0xF1)
+    let a = std.f32.from_bits((p0 >> 19 & 1) << 31 | (p0 & 0x7FFFF) << 12)
+    let k = std.f32.from_bits((p3 >> 19 & 1) << 31 | (p3 & 0x7FFFF) << 12)
+    // An all-ones exponent on both sides reads as full or no fog.
+    if (p0 >> 11 & 255) == 255 && (p3 >> 11 & 255) == 255 {
+        a = 0.0
+        k = std.f32.from_bits(if (p0 >> 19 & 1) == 0 && (p3 >> 19 & 1) == 0 { 0xFF80_0000 } else { 0x7F80_0000 })
+    }
+    let ze = if (p3 >> 20 & 1) == 0 {
+        let den = bp(c, 0xEF).to_i32() - (z >> bp(c, 0xF0)).to_i32()
+        a * 16777215.0f32 / den.to_f32()
+    } else {
+        a * (z.to_f32() / 16777215.0f32)
+    }
+    let range = bp(c, 0xE8)
+    if (range >> 10 & 1) != 0 {
+        let off = (x - ((range & 0x3FF).to_i32() - 342)).to_f32() / xff(c, 0x101A)
+        let fi = fma(-std.f32.abs(off), 9.0, 9.0)
+        fi = if fi < 0.0 { 0.0 } else if fi > 9.0 { 9.0 } else { fi }
+        let lo = fi.to_u32()
+        let part = (lo + 1).to_f32() - fi
+        let kk = fma(fog_k(c, lo), part, fog_k(c, lo + 1) * (1.0f32 - part))
+        ze = ze * (std.f32.sqrt(fma(off, off, kk * kk)) / kk)
+    }
+    ze = ze - k
+    let f = if ze < 0.0 { 0.0f32 } else if ze > 1.0 { 1.0f32 } else { ze }
+    match p3 >> 21 & 7 {
+        4 => 1.0f32 - std.f32.exp2(-8.0f32 * f),
+        5 => 1.0f32 - std.f32.exp2(-8.0f32 * f * f),
+        6 => std.f32.exp2(-8.0f32 * (1.0f32 - f)),
+        7 => std.f32.exp2(-8.0f32 * (1.0f32 - f) * (1.0f32 - f)),
+        _ => f,
+    }
+}
+@overflow(wrap)
+fn fog_k(c: Cpu, n: u32) -> f32 needs { std.Unsafe } {
+    let v = bp(c, 0xE9 + n / 2)
+    (if (n & 1) != 0 { v & 0xFFF } else { v >> 12 & 0xFFF }).to_f32() / 256.0f32 * 4.0f32
+}
+
+// ---- Framebuffer ----------------------------------------------------------------------------------
+
+/// Colour of a stored pixel as RRGGBBAA in pixel format `fmt`.
+@inline(always) @overflow(wrap)
+pub fn unpack(fmt: u32, v: u32) -> u32 {
+    if fmt != 1 { return 255 | v << 8 }
+    six(v & 63) | six(v >> 6 & 63) << 8 | six(v >> 12 & 63) << 16 | six(v >> 18 & 63) << 24
+}
+
+/// Stores RRGGBBAA, honouring the colour and alpha write enables in `bm`.
+@inline(always) @overflow(wrap)
+fn put_pixel(o: u64, fmt: u32, bm: u32, v: u32) needs { std.Unsafe } {
+    let color = (bm >> 3 & 1) != 0
+    if fmt != 1 {
+        if color { st32(o, v >> 8) }
+        return
+    }
+    let p = v >> 2 & 0x3F | v >> 4 & 0xFC0 | v >> 6 & 0x3_F000 | v >> 8 & 0xFC_0000
+    let mask = (if color { 0xFF_FFC0u32 } else { 0 }) | (if (bm >> 4 & 1) != 0 { 0x3Fu32 } else { 0 })
+    st32(o, ld32(o) & ~mask | p & mask)
+}
+
+@inline(always)
+fn factor(n: u32, own: u32, src: u32, dst: u32) -> u32 {
+    match n {
+        0 => 0,
+        1 => 0xFFFF_FFFF,
+        2 => own,
+        3 => ~own,
+        4 => (src & 255) * 0x101_0101,
+        5 => (255 - (src & 255)) * 0x101_0101,
+        6 => (dst & 255) * 0x101_0101,
+        _ => (255 - (dst & 255)) * 0x101_0101,
+    }
+}
+
+@overflow(wrap)
+fn blend(c: Cpu, o: u64, x: i32, y: i32, src: u32) needs { std.Unsafe } {
+    let fmt = bp(c, 0x43) & 7
+    let bm = bp(c, 0x41)
+    let out = src
+    if (bm & 1) != 0 {
+        let dst = unpack(fmt, ld32(o))
+        out = 0
+        if (bm >> 11 & 1) != 0 {
+            for k in 0..4u32 {
+                let s = src >> (k * 8) & 255
+                let d = dst >> (k * 8) & 255
+                if d > s { out |= (d - s) << (k * 8) }
+            }
+        } else {
+            // Colour factors take the other side's colour.
+            let sf = factor(bm >> 8 & 7, dst, src, dst)
+            let df = factor(bm >> 5 & 7, src, src, dst)
+            for k in 0..4u32 {
+                let f = sf >> (k * 8) & 255
+                let g = df >> (k * 8) & 255
+                let v = ((src >> (k * 8) & 255) * (f + (f >> 7)) + (dst >> (k * 8) & 255) * (g + (g >> 7))) >> 8
+                out |= (if v > 255 { 255 } else { v }) << (k * 8)
+            }
+        }
+    } else if (bm >> 1 & 1) != 0 {
+        let d = unpack(fmt, ld32(o))
+        out = match bm >> 12 & 15 {
+            0 => 0,
+            1 => src & d,
+            2 => src & ~d,
+            3 => src,
+            4 => ~src & d,
+            5 => d,
+            6 => src ^ d,
+            7 => src | d,
+            8 => ~(src | d),
+            9 => ~(src ^ d),
+            10 => ~d,
+            11 => src | ~d,
+            12 => ~src,
+            13 => ~src | d,
+            14 => ~(src & d),
+            _ => 0xFFFF_FFFF,
+        }
+    }
+    let da = bp(c, 0x42)
+    if (da >> 8 & 1) != 0 { out = out & 0xFFFF_FF00 | da & 255 }
+    if (bm >> 2 & 1) != 0 && fmt == 1 && (bm >> 3 & 1) != 0 {
+        // 2x2 Bayer matrix {0, 2, 3, 1}.
+        let d: u32 = if (y & 1) == 0 { if (x & 1) == 0 { 0 } else { 2 } } else if (x & 1) == 0 { 3 } else { 1 }
+        let q = out & 255
+        for k in 1..4u32 {
+            let v = out >> (k * 8) & 255
+            q |= (v - (v >> 6) + d & 0xFC) << (k * 8)
+        }
+        out = q
+    }
+    put_pixel(o, fmt, bm, out)
+}

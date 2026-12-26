@@ -1,0 +1,250 @@
+/// Copies out of the embedded framebuffer: to the external framebuffer as YUYV, or to a texture,
+/// then the optional clear. Ported from Dolphin's BPStructs, SWEfbInterface and TextureEncoder.
+namespace gekko
+
+const X_ROWS: u64 = G_WORK + 0x6000 // u32 RRGGBBAA x 642: one filtered line, clamped at both ends
+const X_GAMMA: u64 = G_WORK + 0x7000 // u8 x 256 for the exponent in X_WHICH
+const X_WHICH: u64 = G_WORK + 0x7100
+const X_LINE: u64 = G_WORK + 0x7200 // u8 x 1280: one encoded line
+
+@overflow(wrap)
+fn efb_copy(c: Cpu, v: u32) needs { std.Unsafe } {
+    let tl = bp(c, 0x49)
+    let wh = bp(c, 0x4A)
+    let left = (tl & 0x3FF).to_i32()
+    let top = (tl >> 10 & 0x3FF).to_i32()
+    let right = left + (wh & 0x3FF).to_i32() + 1
+    let bottom = top + (wh >> 10 & 0x3FF).to_i32() + 1
+    if left >= EFB_W || top >= EFB_H { return }
+    if right > EFB_W { right = EFB_W }
+    if bottom > EFB_H { bottom = EFB_H }
+    let stride = (bp(c, 0x4D) & 0x3FF) << 5
+    if stride != 0 {
+        if (v >> 14 & 1) != 0 { copy_xfb(c, v, left, top, right, bottom, stride) } else { copy_texture(c, v, left, top, stride) }
+    }
+    if (v >> 11 & 1) != 0 { clear(c, left, top, right, bottom) }
+}
+
+@overflow(wrap)
+fn clear(c: Cpu, left: i32, top: i32, right: i32, bottom: i32) needs { std.Unsafe } {
+    let ar = bp(c, 0x4F)
+    let color = (ar & 255) << 24 | bp(c, 0x50) << 8 | (ar >> 8 & 255)
+    let z = bp(c, 0x51) & 0xFF_FFFF
+    let fmt = bp(c, 0x43) & 7
+    let bm = bp(c, 0x41)
+    let depth = (bp(c, 0x40) >> 4 & 1) != 0
+    let y = top
+    while y < bottom {
+        let o = pixel_at(left, y)
+        for k in 0..(right - left).to_u32().to_u64() {
+            put_pixel(c.st + G_EFBC + o + k * 4, fmt, bm, color)
+            if depth { put(c, G_EFBZ + o + k * 4, z) }
+        }
+        y += 1
+    }
+}
+
+fn gamma_table(c: Cpu, n: u32) needs { std.Unsafe } {
+    if get(c, X_WHICH) == n + 1 { return }
+    put(c, X_WHICH, n + 1)
+    let rcp = 1.0f32 / (match n {
+        0 => 1.0f32,
+        1 => 1.7f32,
+        _ => 2.2f32,
+    })
+    for k in 0..256u32 { st8(c.st + X_GAMMA + k.to_u64(), (std.f32.pow(k.to_f32() / 255.0f32, rcp) * 255.0f32).to_u8()) }
+}
+
+@inline(always) @overflow(wrap) fn round8(v: i32) -> i32 { (v >> 8) + (v >> 7 & 1) }
+
+@overflow(wrap)
+fn copy_xfb(c: Cpu, v: u32, left: i32, top: i32, right: i32, bottom: i32, stride: u32) needs { std.Unsafe } {
+    let scale = bp(c, 0x4E) & 0x1FF
+    let ys = if (v >> 10 & 1) != 0 { 256.0f32 / scale.to_f32() } else { scale.to_f32() / 256.0f32 }
+    let w = (right - left).to_u32()
+    let h = bottom - top
+    let dst = phys(c, bp(c, 0x4B) << 5)
+    let out = (h.to_f32() * ys).to_i32()
+    // The hardware's line count, which can be one more than the scaled height.
+    let lines = fma((h - 1).to_f32(), ys, 1.0).to_i32()
+    if out <= 0 { return }
+    let fmt = bp(c, 0x43) & 7
+    let f0 = bp(c, 0x53)
+    let f1 = bp(c, 0x54)
+    let above = (f0 & 63) + (f0 >> 6 & 63)
+    let mid = (f0 >> 12 & 63) + (f0 >> 18 & 63) + (f1 & 63)
+    let below = (f1 >> 6 & 63) + (f1 >> 12 & 63)
+    gamma_table(c, v >> 7 & 3)
+    let first = if (v & 1) != 0 { top } else { 0 }
+    let last = (if (v >> 1 & 1) != 0 { bottom } else { EFB_H }) - 1
+    let ratio = h.to_f64() / out.to_f64()
+    let have: i32 = -1
+    let row = c.st + X_ROWS
+    let enc = c.st + X_LINE
+    for n in 0..lines {
+        // Rounding can step one line past the copy; Dolphin then shows a stale line, here the last repeats.
+        let y = std.num.min(top + std.f64.round(n.to_f64() * ratio).to_i32(), bottom - 1)
+        if y != have {
+            let pa = c.st + G_EFBC + pixel_at(left, std.num.max(first, y - 1))
+            let pm = c.st + G_EFBC + pixel_at(left, y)
+            let pb = c.st + G_EFBC + pixel_at(left, std.num.min(last, y + 1))
+            for k in 0..w.to_u64() {
+                let a = unpack(fmt, ld32(pa + k * 4))
+                let m = unpack(fmt, ld32(pm + k * 4))
+                let b = unpack(fmt, ld32(pb + k * 4))
+                let rgb: [i32; 3] = [0; 3]
+                for i in 0..3u32 {
+                    let s = i * 8 + 8
+                    let sum = ((a >> s & 255) * above + (m >> s & 255) * mid + (b >> s & 255) * below) >> 6
+                    rgb[i] = ld8(c.st + X_GAMMA + std.num.min(sum, 255).to_u64()).to_i32()
+                }
+                let yy = (66 * rgb[2] + 129 * rgb[1] + 25 * rgb[0]).to_u32()
+                let uu = round8(-38 * rgb[2] - 74 * rgb[1] + 112 * rgb[0])
+                let vv = round8(112 * rgb[2] - 94 * rgb[1] - 18 * rgb[0])
+                let yr = (yy >> 8) + (yy >> 7 & 1)
+                st32(row + 4 + k * 4, yr | (uu + 128).to_u32() << 8 | (vv + 128).to_u32() << 16)
+            }
+            st32(row, ld32(row + 4))
+            st32(row + 4 + w.to_u64() * 4, ld32(row + w.to_u64() * 4))
+            let k: u64 = 0
+            while k < w.to_u64() {
+                let p = ld32(row + k * 4)
+                let q = ld32(row + k * 4 + 4)
+                let r = ld32(row + k * 4 + 8)
+                st8(enc + k * 2, ((q & 255) + 16).to_u8())
+                st8(enc + k * 2 + 1, (((p >> 8 & 255) + (q >> 8 & 255) * 2 + (r >> 8 & 255)) >> 2).to_u8())
+                st8(enc + k * 2 + 2, ((r & 255) + 16).to_u8())
+                st8(enc + k * 2 + 3, (((p >> 16 & 255) + (q >> 16 & 255) * 2 + (r >> 16 & 255)) >> 2).to_u8())
+                k += 2
+            }
+            have = y
+        }
+        blit(dst + n.to_u32().to_u64() * stride.to_u64(), enc, w * 2)
+    }
+}
+
+/// One pixel of a texture copy as RRGGBBAA, box-filtered over 2x2 when `halve` is set.
+@inline(always) @overflow(wrap)
+fn copy_pixel(c: Cpu, src: u64, fmt: u32, halve: bool) -> u32 needs { std.Unsafe } {
+    if !halve {
+        let v = ld32(src)
+        return if fmt == 3 { 255 | v << 8 } else { unpack(fmt, v) }
+    }
+    let n: [u32; 4] = [0; 4]
+    for q in 0..4u64 {
+        let v = ld32(src + (q & 1) * 4 + (q >> 1) * 2560)
+        if fmt == 1 {
+            for k in 0..4u32 { n[k] += v >> (k * 6) & 63 }
+        } else {
+            for k in 1..4u32 { n[k] += v >> (k * 8 - 8) & 255 }
+        }
+    }
+    if fmt == 1 {
+        for k in 0..4u32 { n[k] = n[k] + (n[k] >> 6) & 255 }
+    } else {
+        n[0] = 255
+        for k in 1..4u32 { n[k] = n[k] >> 2 }
+    }
+    n[0] | n[1] << 8 | n[2] << 16 | n[3] << 24
+}
+
+@overflow(wrap)
+fn copy_texture(c: Cpu, v: u32, left: i32, top: i32, stride: u32) needs { std.Unsafe } {
+    let fmt = bp(c, 0x43) & 7
+    let t = v >> 3 & 15
+    let kind = t / 2 + (t & 1) * 8
+    let intensity = (kind <= 3 || kind == 8) && (v >> 15 & 1) != 0 && (v >> 16 & 1) != 0 && fmt != 3
+    let halve = (v >> 9 & 1) != 0
+    let sh: u32 = if halve { 1 } else { 0 }
+    let wh = bp(c, 0x4A)
+    // Block shape: 8x8 for 4-bit, 8x4 for 8-bit, 4x4 above that.
+    let bw: u32 = if kind == 3 || kind == 4 || kind == 5 || kind == 6 || kind == 11 || kind == 12 { 4 } else { 8 }
+    let bh: u32 = if kind == 0 { 8 } else { 4 }
+    let base = c.st + G_EFBC + (if fmt == 3 { G_EFBZ - G_EFBC } else { 0 }) + pixel_at(left, top)
+    let bytes: u64 = if kind == 6 { 64 } else { 32 }
+    let nx = std.num.min(((((wh & 0x3FF) + 1) >> sh) + bw - 1) / bw, stride / bytes.to_u32())
+    let ny = ((((wh >> 10 & 0x3FF) + 1) >> sh) + bh - 1) / bh
+    for by in 0..ny {
+        let d = phys(c, (bp(c, 0x4B) << 5) + by * stride)
+        for bx in 0..nx {
+            for y in 0..bh {
+                // Rows past the last line of the framebuffer would read other memory.
+                let line = (by * bh + y) << sh
+                if top.to_u32() + line + sh >= EFB_H.to_u32() { break }
+                let src = base + (line * 640 + ((bx * bw) << sh)).to_u64() * 4
+                for x in 0..bw {
+                    let p = copy_pixel(c, src + (x << sh).to_u64() * 4, fmt, halve)
+                    let a = p & 255
+                    let b = p >> 8 & 255
+                    let g = p >> 16 & 255
+                    let r = p >> 24
+                    if intensity { r = (4096 + 66 * r + 129 * g + 25 * b) >> 8 & 255 }
+                    let k = (y * bw + x).to_u64()
+                    match kind {
+                        0 => {
+                            let o = d + k / 2
+                            if (k & 1) == 0 { st8(o, (r & 0xF0).to_u8()) } else { st8(o, ld8(o) | (r >> 4).to_u8()) }
+                        }
+                        1 | 8 => st8(d + k, r.to_u8()),
+                        2 => st8(d + k, (a & 0xF0 | r >> 4).to_u8()),
+                        3 => put16(d + k * 2, a, r),
+                        4 => st16(d + k * 2, (r >> 3 << 11 | g >> 2 << 5 | b >> 3).to_u16().swap_bytes()),
+                        5 => {
+                            let al = a >> 5
+                            let q = if al == 7 { 0x8000 | r >> 3 << 10 | g >> 3 << 5 | b >> 3 } else { al << 12 | r >> 4 << 8 | g >> 4 << 4 | b >> 4 }
+                            st16(d + k * 2, q.to_u16().swap_bytes())
+                        }
+                        6 => {
+                            put16(d + k * 2, a, r)
+                            put16(d + k * 2 + 32, g, b)
+                        }
+                        7 => st8(d + k, a.to_u8()),
+                        9 => st8(d + k, g.to_u8()),
+                        10 => st8(d + k, b.to_u8()),
+                        11 => put16(d + k * 2, g, r),
+                        12 => put16(d + k * 2, b, g),
+                        _ => (),
+                    }
+                }
+            }
+            d += bytes
+        }
+    }
+}
+@inline(always) fn put16(p: u64, a: u32, b: u32) needs { std.Unsafe } {
+    st8(p, a.to_u8())
+    st8(p + 1, b.to_u8())
+}
+
+// ---- CPU access to the framebuffer ----------------------------------------------------------------
+
+/// Reads a pixel at its 0xC8000000 window address: colour as ARGB, or depth in the upper half.
+@overflow(wrap)
+pub fn efb_peek(c: Cpu, ea: u32) -> u32 needs { std.Unsafe, Pool } {
+    let x = (ea >> 2 & 0x3FF).to_i32()
+    let y = (ea >> 12 & 0x3FF).to_i32()
+    if x >= EFB_W || y >= EFB_H { return 0 }
+    gpu_finish(c)
+    if (ea >> 22 & 3) == 1 { return get(c, G_EFBZ + pixel_at(x, y)) }
+    let v = unpack(bp(c, 0x43) & 7, get(c, G_EFBC + pixel_at(x, y)))
+    // The alpha read mode can force it to 0 or 255.
+    let a = match r16(c, 0x1008) & 3 {
+        0 => 0,
+        1 => 255,
+        _ => v & 255,
+    }
+    a << 24 | v >> 8
+}
+
+@overflow(wrap)
+pub fn efb_poke(c: Cpu, ea: u32, v: u32) needs { std.Unsafe, Pool } {
+    let x = (ea >> 2 & 0x3FF).to_i32()
+    let y = (ea >> 12 & 0x3FF).to_i32()
+    if x >= EFB_W || y >= EFB_H { return }
+    gpu_finish(c)
+    if (ea >> 22 & 3) == 1 {
+        put(c, G_EFBZ + pixel_at(x, y), v & 0xFF_FFFF)
+        return
+    }
+    put_pixel(c.st + G_EFBC + pixel_at(x, y), bp(c, 0x43) & 7, 0x18, v << 8 | v >> 24)
+}

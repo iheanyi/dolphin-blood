@@ -1,0 +1,441 @@
+/// Expansion interface: the boot ROM chip (fonts, clock, settings memory, debug UART) and memory
+/// cards in slots A and B.
+///
+/// Not implemented: network adapters, microphone, USB Gecko, Triforce baseboard.
+namespace gekko
+
+pub const X_ROM: u64 = 0xE0_0000 // 2 MiB boot ROM contents
+const ROM_LEN: u32 = 0x20_0000
+const FONT_SJIS: u64 = 0x1A_FF00
+const FONT_WEST: u64 = 0x1F_CF00
+
+const X: u64 = O_HW + 0x1_2400
+const X_CMD: u64 = X
+const X_GOT: u64 = X + 4 // command bytes received
+const X_POS: u64 = X + 8
+const X_CLOCK: u64 = X + 12 // seconds since 2000 at power on
+pub const X_SRAM: u64 = X + 0x40 // clock, then the 64 bytes of settings memory
+pub const SRAM_LEN: u64 = 0x44
+
+// Per-card state, 256 bytes each.
+const M: u64 = X + 0x100
+const M_PTR: u64 = 0 // u64 host address of the contents, zero with no card
+const M_SIZE: u64 = 8
+const M_CMD: u64 = 12
+const M_STATUS: u64 = 16
+const M_POS: u64 = 20
+const M_ADDR: u64 = 24
+const M_INTON: u64 = 28
+const M_INT: u64 = 32
+const M_DONE: u64 = 40 // u64 cycle at which an erase or program finishes
+const M_MOVED: u64 = 48 // u64 cycle at which a transfer finishes
+const M_BUF: u64 = 64 // 128-byte page buffer
+
+const MBIT: u32 = 0x2_0000
+const CARD_BLOCK: u32 = 0x2000
+const BUSY: u32 = 0x80
+const READY: u32 = 0x01
+
+@inline(always) @overflow(wrap) fn card(c: Cpu, k: u32) -> u64 { c.st + M + k.to_u64() * 256 }
+fn has_card(c: Cpu, k: u32) -> bool needs { std.Unsafe } { k < 2 && ld64(card(c, k) + M_PTR) != 0 }
+
+/// Settings memory as Dolphin creates it: English, stereo, set up.
+@overflow(wrap)
+fn sram_default(c: Cpu) needs { std.Unsafe } {
+    let p = c.st + X_SRAM
+    mem_zero(p, SRAM_LEN)
+    st8(p + 0x17, 0x2C)
+    bytes_to(p + 0x18, std.bytes.of_str("DOLPHINSLOTADOLPHINSLOTB"))
+    st8(p + 0x3E, 0x6E)
+    st8(p + 0x3F, 0x6D)
+}
+@overflow(wrap)
+fn sram_checksum(c: Cpu) needs { std.Unsafe } {
+    let p = c.st + X_SRAM
+    let a: u32 = 0
+    let b: u32 = 0
+    for k in 0..4u64 {
+        let v = ld8(p + 0x10 + k * 2).to_u32() << 8 | ld8(p + 0x11 + k * 2).to_u32()
+        a += v
+        b += v ^ 0xFFFF
+    }
+    st8(p + 4, (a >> 8).to_u8())
+    st8(p + 5, a.to_u8())
+    st8(p + 6, (b >> 8).to_u8())
+    st8(p + 7, b.to_u8())
+}
+
+/// The version line programs read to tell which console they are on.
+@overflow(wrap)
+fn rom_name(c: Cpu, pal: bool) needs { std.Unsafe } {
+    let rom = c.st + X_ROM
+    mem_zero(rom, 0x100)
+    let line = "(C) 1999-2001 Nintendo.  All rights reserved.(C) 1999 ArtX Inc.  All rights reserved."
+    bytes_to(rom, std.bytes.of_str(if pal { "${line}PAL  Revision 1.0  " } else { line }))
+}
+
+@overflow(wrap)
+fn exi_reset(c: Cpu, pal: bool) needs { std.Unsafe, Host } {
+    for k in 0..15u32 { w32(c, 0x6800 + k * 4, 0) }
+    w32(c, 0x6800, 0x800)
+    w32(c, 0x6814, 0x880)
+    rom_name(c, pal)
+    Host.fonts(c.st + X_ROM + FONT_SJIS, c.st + X_ROM + FONT_WEST)
+    put(c, X_CLOCK, (Host.local_seconds() - 0x386D_4380).to_u32())
+    sram_default(c)
+    sram_checksum(c)
+}
+
+/// Uses saved settings memory; anything but its exact size is ignored.
+pub fn load_sram(c: Cpu, b: [u8]) needs { std.Unsafe } {
+    if b.len() != SRAM_LEN { return }
+    bytes_to(c.st + X_SRAM, b)
+    // Language and clock offset belong to the emulator.
+    st32(c.st + X_SRAM + 0x10, 0)
+    st8(c.st + X_SRAM + 0x16, 0)
+    sram_checksum(c)
+}
+pub fn save_sram(c: Cpu) -> Vec<u8> needs { std.Unsafe } { bytes_at(c.st + X_SRAM, SRAM_LEN) }
+
+// ---- Memory cards ------------------------------------------------------------------------------
+
+@overflow(wrap) fn card_mix(r: u64) -> u64 { (r * 0x41C6_4E6D + 0x3039) >> 16 }
+
+@overflow(wrap)
+fn be16_to(p: u64, v: u32) needs { std.Unsafe } { st16(p, v.to_u16().swap_bytes()) }
+/// The card checksum pair over `n` bytes at `p`, written to `to`.
+@overflow(wrap)
+fn card_sums(p: u64, n: u64, to: u64) needs { std.Unsafe } {
+    let a: u32 = 0
+    let b: u32 = 0
+    for k in 0..n / 2 {
+        let v = ld16(p + k * 2).swap_bytes().to_u32()
+        a += v
+        b += v ^ 0xFFFF
+    }
+    be16_to(to, if (a & 0xFFFF) == 0xFFFF { 0 } else { a })
+    be16_to(to + 2, if (b & 0xFFFF) == 0xFFFF { 0 } else { b })
+}
+
+/// Formats an empty card of `size` bytes the way the console does.
+@overflow(wrap)
+pub fn format_card(c: Cpu, p: u64, size: u32, now: u64) needs { std.Unsafe } {
+    for k in 0..size.to_u64() / 8 { st64(p + k * 8, 0xFFFF_FFFF_FFFF_FFFF) }
+    let r = now
+    for k in 0..12u64 {
+        r = card_mix(r)
+        st8(p + k, (ld8(c.st + X_SRAM + 0x18 + k).to_u32() + r.to_u32()).to_u8())
+        r = card_mix(r) & 0x7FFF
+    }
+    st64(p + 12, now.swap_bytes())
+    for k in 20..34u64 { st8(p + k, 0) }
+    st8(p + 27, ld8(c.st + X_SRAM + 0x16))
+    be16_to(p + 34, size / MBIT)
+    be16_to(p + 36, 0)
+    card_sums(p, 508, p + 508)
+    for d in 1..3u64 {
+        let q = p + d * 0x2000
+        be16_to(q + 0x1FFA, 0)
+        card_sums(q, 0x1FFC, q + 0x1FFC)
+    }
+    for d in 3..5u64 {
+        let q = p + d * 0x2000
+        mem_zero(q, 0x2000)
+        be16_to(q + 6, size / MBIT * 16 - 5)
+        be16_to(q + 8, 4)
+        card_sums(q + 4, 0x1FFC, q)
+    }
+}
+
+/// Puts the card held in host memory at `p` in slot `k`.
+@overflow(wrap)
+pub fn insert_card(c: Cpu, k: u32, p: u64, size: u32) needs { std.Unsafe } {
+    let m = card(c, k)
+    mem_zero(m, 256)
+    st64(m + M_PTR, p)
+    st32(m + M_SIZE, size)
+    st32(m + M_STATUS, BUSY | 0x40 | READY)
+    w32(c, 0x6800 + k * 20, r32(c, 0x6800 + k * 20) | 0x800)
+    // The settings memory remembers the card's unlock key.
+    let r = ld64(p + 12).swap_bytes()
+    let sum: u32 = 0
+    let q = c.st + X_SRAM + 0x18 + k.to_u64() * 12
+    for i in 0..12u64 {
+        r = card_mix(r)
+        let b = ld8(p + i).to_u32() - (r.to_u32() & 0xFF) & 0xFF
+        st8(q + i, b.to_u8())
+        sum += b
+        r = card_mix(r) & 0x7FFF
+    }
+    st8(c.st + X_SRAM + 0x3E + k.to_u64(), (sum ^ 0xFF).to_u8())
+}
+
+/// Host address of `n` bytes at `at` on the card, or 0 when they run off its end.
+@overflow(wrap)
+fn card_at(m: u64, at: u32, n: u32) -> u64 needs { std.Unsafe } {
+    if at.to_u64() + n.to_u64() > ld32(m + M_SIZE).to_u64() { return 0 }
+    ld64(m + M_PTR) + at.to_u64()
+}
+
+/// The next address, wrapping inside a 512-byte segment.
+@overflow(wrap) fn card_next(a: u32) -> u32 { a & ~0x1FFu32 | a + 1 & 0x1FF }
+
+@overflow(wrap)
+fn card_select(c: Cpu, k: u32, on: bool) needs { std.Unsafe } {
+    let m = card(c, k)
+    let pos = ld32(m + M_POS)
+    if on {
+        st32(m + M_POS, 0)
+        return
+    }
+    match ld32(m + M_CMD) {
+        0xF1 => {
+            if pos <= 2 { return }
+            let p = card_at(m, ld32(m + M_ADDR) & (ld32(m + M_SIZE) - 1) & ~0x1FFFu32, CARD_BLOCK)
+            if p != 0 && (ld32(m + M_ADDR) & 0x1FFF) == 0 { for i in 0..1024u64 { st64(p + i * 8, 0xFFFF_FFFF_FFFF_FFFF) } }
+            st32(m + M_STATUS, (ld32(m + M_STATUS) | BUSY) & ~READY)
+            st64(m + M_DONE, cycles(c) + 5000)
+            end_slice(c)
+        }
+        0xF4 => {
+            if pos <= 2 { return }
+            for i in 0..ld32(m + M_SIZE).to_u64() / 8 { st64(ld64(m + M_PTR) + i * 8, 0xFFFF_FFFF_FFFF_FFFF) }
+            st32(m + M_STATUS, ld32(m + M_STATUS) & ~BUSY)
+        }
+        0xF2 => {
+            if pos < 5 { return }
+            st32(m + M_STATUS, ld32(m + M_STATUS) & ~BUSY)
+            for i in 0..pos - 5 {
+                let a = ld32(m + M_ADDR)
+                let p = card_at(m, a, 1)
+                if p != 0 { st8(p, ld8(m + M_BUF + (i & 127).to_u64())) }
+                st32(m + M_ADDR, card_next(a))
+            }
+            st64(m + M_DONE, cycles(c) + 5000)
+            end_slice(c)
+        }
+        _ => ()
+    }
+}
+
+/// Collects address byte `pos` (1 to 4) of a command.
+@overflow(wrap)
+fn card_address(m: u64, pos: u32, b: u32) needs { std.Unsafe } {
+    let a = ld32(m + M_ADDR)
+    match pos {
+        1 => st32(m + M_ADDR, b << 17),
+        2 => st32(m + M_ADDR, a | b << 9),
+        3 => st32(m + M_ADDR, a | (b & 3) << 7),
+        4 => st32(m + M_ADDR, a | b & 0x7F),
+        _ => (),
+    }
+}
+
+@overflow(wrap)
+fn card_byte(m: u64, b: u32) -> u32 needs { std.Unsafe } {
+    let pos = ld32(m + M_POS)
+    st32(m + M_POS, pos + 1)
+    if pos == 0 {
+        st32(m + M_CMD, b)
+        if b == 0x89 {
+            st32(m + M_STATUS, ld32(m + M_STATUS) & ~0x18u32 | READY)
+            st32(m + M_INT, 0)
+        }
+        return 0xFF
+    }
+    match ld32(m + M_CMD) {
+        0x00 => if pos == 1 { 0x80 } else { ld32(m + M_SIZE) / MBIT >> (24 - (pos - 2 & 3) * 8) & 0xFF },
+        0x52 => {
+            card_address(m, pos, b)
+            if pos == 1 { return 0xFF }
+            let a = ld32(m + M_ADDR)
+            if pos >= 9 { st32(m + M_ADDR, card_next(a)) }
+            ld8(ld64(m + M_PTR) + (a & (ld32(m + M_SIZE) - 1)).to_u64()).to_u32()
+        }
+        0x83 => ld32(m + M_STATUS),
+        0x85 => if pos != 1 && (pos & 1) != 0 { 0x21 } else { 0xC2 },
+        0xF1 => {
+            if pos <= 2 { card_address(m, pos, b) }
+            0xFF
+        }
+        0x81 => {
+            if pos == 1 { st32(m + M_INTON, b) }
+            0xFF
+        }
+        0xF2 => {
+            card_address(m, pos, b)
+            if pos >= 5 { st8(m + M_BUF + (pos - 5 & 0x7F).to_u64(), b.to_u8()) }
+            0xFF
+        }
+        _ => 0xFF,
+    }
+}
+
+// ---- Boot ROM chip -----------------------------------------------------------------------------
+
+@overflow(wrap)
+fn chip_byte(c: Cpu, b: u32) -> u32 needs { std.Unsafe } {
+    let got = get(c, X_GOT)
+    if got < 4 {
+        put(c, X_CMD, get(c, X_CMD) << 8 | b)
+        put(c, X_GOT, got + 1)
+        if got == 3 { st32(c.st + X_SRAM, (get(c, X_CLOCK) + (cycles(c) / CPU_HZ).to_u32()).swap_bytes()) }
+        return 0xFF
+    }
+    let cmd = get(c, X_CMD)
+    let write = cmd >> 31 != 0
+    let addr = cmd >> 6 & 0x01FF_FFFF
+    if addr < ROM_LEN {
+        if write { return b }
+        let pos = get(c, X_POS)
+        put(c, X_POS, pos + 1)
+        return ld8(c.st + X_ROM + ((addr + pos) % ROM_LEN).to_u64()).to_u32()
+    }
+    if addr >= 0x80_0000 && addr < 0x80_0044 {
+        let pos = get(c, X_POS)
+        put(c, X_POS, pos + 1)
+        let p = c.st + X_SRAM + ((addr - 0x80_0000 + pos) % 0x44).to_u64()
+        if write { st8(p, b.to_u8()) }
+        return ld8(p).to_u32()
+    }
+    if addr == 0x80_0400 || addr == 0xC0_0004 {
+        if write { log_byte(c, b) }
+        return 0
+    }
+    b
+}
+
+@overflow(wrap)
+fn log_byte(c: Cpu, b: u32) needs { std.Unsafe } {
+    let n = get(c, H_LOG)
+    if b == 0 || n >= LOG_CAP { return }
+    st8(c.st + H_LOGBUF + n.to_u64(), (if b == 13 { 10 } else { b }).to_u8())
+    put(c, H_LOG, n + 1)
+    if b == 13 { end_slice(c) }
+}
+
+// ---- Channels ----------------------------------------------------------------------------------
+
+@overflow(wrap)
+fn exi_update(c: Cpu) needs { std.Unsafe } {
+    let on = false
+    for k in 0..3u32 {
+        let o = 0x6800 + k * 20
+        if k < 2 && ld32(card(c, k) + M_INTON) != 0 && ld32(card(c, k) + M_INT) != 0 { w32(c, o, r32(c, o) | 2) }
+        let s = r32(c, o)
+        if (s & (s << 1) & 0x80A) != 0 { on = true }
+    }
+    set_cause(c, INT_EXI, on)
+}
+
+/// Exchanges one byte with the device that `sel` selects on channel `ch`.
+fn exi_byte(c: Cpu, ch: u32, sel: u32, b: u32) -> u32 needs { std.Unsafe } {
+    if sel == 1 && has_card(c, ch) { return card_byte(card(c, ch), b) }
+    if sel == 2 && ch == 0 { return chip_byte(c, b) }
+    b
+}
+
+/// The status register also shows whether a card is in the slot.
+fn exi_status(c: Cpu, o: u32) -> u32 needs { std.Unsafe } { r32(c, o) & ~0x1000u32 | (if has_card(c, (o - 0x6800) / 20) { 0x1000 } else { 0 }) }
+
+@overflow(wrap)
+fn exi_write(c: Cpu, word: u32, old: u32) needs { std.Unsafe } {
+    let ch = (word - 0x6800) / 20
+    let base = 0x6800 + ch * 20
+    let v = r32(c, word)
+    match word - base {
+        0 => {
+            let keep: u32 = if ch == 0 { 0x27F5 } else if ch == 1 { 0x7F5 } else { 0x3F5 }
+            let ack: u32 = if ch < 2 { 0x80A } else { 0xA }
+            w32(c, word, old & ~keep & ~(v & ack) | v & keep)
+            let was = old >> 7 & 7
+            let sel = v >> 7 & 7
+            if (was ^ sel) == 1 && has_card(c, ch) { card_select(c, ch, sel != 0) }
+            if (was ^ sel) == 2 && ch == 0 && sel != 0 {
+                put(c, X_GOT, 0)
+                put(c, X_POS, 0)
+            }
+            exi_update(c)
+        }
+        12 => {
+            if (v & 1) == 0 { return }
+            let sel = r32(c, base) >> 7 & 7
+            if sel != 1 && sel != 2 && sel != 4 { return }
+            let kind = v >> 2 & 3
+            let on_card = sel == 1 && has_card(c, ch)
+            if (v & 2) != 0 && on_card {
+                card_dma(c, ch, kind, r32(c, base + 4), r32(c, base + 8))
+            } else if (v & 2) != 0 && kind < 2 {
+                let at = r32(c, base + 4)
+                for k in 0..r32(c, base + 8) {
+                    let p = host(c, at + k & 0x01FF_FFFF)
+                    let r = exi_byte(c, ch, sel, if kind == 0 { 0 } else { ld8(p).to_u32() })
+                    if kind == 0 { st8(p, r.to_u8()) }
+                }
+            } else if (v & 2) == 0 && kind < 2 {
+                let data = r32(c, base + 16)
+                let out: u32 = 0
+                for k in 0..(v >> 4 & 3) + 1 {
+                    let b = if kind == 0 { 0 } else { data >> (24 - k * 8) & 0xFF }
+                    out |= exi_byte(c, ch, sel, b) << (24 - k * 8)
+                }
+                if kind == 0 { w32(c, base + 16, out) }
+            }
+            w32(c, word, v & ~1u32)
+            // Cards finish later, and only for transfers they time.
+            if !on_card {
+                w32(c, base, r32(c, base) | 8)
+                exi_update(c)
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Moves whole blocks between a card and memory. The data goes at once, the interrupt comes when a
+/// real card would be done.
+@overflow(wrap)
+fn card_dma(c: Cpu, k: u32, kind: u32, to: u32, n: u32) needs { std.Unsafe } {
+    if kind > 1 { return }
+    let m = card(c, k)
+    let p = card_at(m, ld32(m + M_ADDR), n)
+    let ram = to & 0x01FF_FFFF
+    if p != 0 && ram.to_u64() + n.to_u64() <= RAM_SIZE.to_u64() {
+        let q = c.mem + ram.to_u64()
+        if kind == 0 { mem_copy(q, p, n.to_u64()) } else { mem_copy(p, q, n.to_u64()) }
+    }
+    // 512 KiB/s reading, 96.125 KiB/s writing.
+    st64(m + M_MOVED, cycles(c) + (n * (if kind == 0 { 926u32 } else { 4937 })).to_u64())
+    end_slice(c)
+}
+
+/// Finishes card work that is due; returns the cycles until more is.
+@overflow(wrap)
+fn exi_poll(c: Cpu, now: u64) -> u64 needs { std.Unsafe } {
+    let wait = 0xFFFF_FFFFu64
+    for k in 0..2u32 {
+        let m = card(c, k)
+        let done = ld64(m + M_DONE)
+        if done != 0 {
+            if now >= done {
+                st64(m + M_DONE, 0)
+                st32(m + M_STATUS, (ld32(m + M_STATUS) | READY) & ~BUSY)
+                st32(m + M_INT, 1)
+                exi_update(c)
+            } else {
+                wait = std.num.min(wait, done - now)
+            }
+        }
+        let moved = ld64(m + M_MOVED)
+        if moved != 0 {
+            if now >= moved {
+                st64(m + M_MOVED, 0)
+                w32(c, 0x6800 + k * 20, r32(c, 0x6800 + k * 20) | 8)
+                exi_update(c)
+            } else {
+                wait = std.num.min(wait, moved - now)
+            }
+        }
+    }
+    wait
+}
