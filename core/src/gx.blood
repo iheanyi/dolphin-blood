@@ -157,11 +157,13 @@ pub fn gx_read(c: Cpu, o: u32) -> Option<u32> needs { std.Unsafe, Pool } {
         0x0004 => .Some(0),
         0x0064 => .Some(4),
         0x1010 | 0x1012 | 0x1014 | 0x1016 => {
-            gpu_finish(c)
+            gpu_wait(c)
+            if gl_on(c) { gl_ask(c, false) }
             .Some(get(c, G_BBOX + ((o - 0x1010) * 2).to_u64()))
         }
         k if k >= 0x1018 && k <= 0x102E => {
-            gpu_finish(c)
+            gpu_wait(c)
+            if gl_on(c) { gl_ask(c, true) }
             let v = get(c, G_PERF + ((o - 0x1018) / 4 * 4).to_u64()) / 3
             .Some(if (o & 2) != 0 { v >> 16 } else { v & 0xFFFF })
         }
@@ -335,20 +337,22 @@ fn load_bp(c: Cpu, r: u32, raw: u32) needs { std.Unsafe, Pool } {
             pe_raise(c, if r == 0x48 { 1 } else { 0 })
         }
         0x52 => {
-            gpu_finish(c)
+            gpu_wait(c)
             efb_copy(c, v)
             cache_stale(c)
         }
         0x66 => cache_stale(c),
         // Bounding box limits: x (0x55) and y (0x56).
         0x55 | 0x56 => {
-            gpu_finish(c)
+            gpu_wait(c)
+            if gl_on(c) { gl_box_set(c) }
             let o = G_BBOX + ((r - 0x55) * 8).to_u64()
             put(c, o, v & 0x3FF)
             put(c, o + 4, v >> 10 & 0x3FF)
         }
         0x57 => {
-            gpu_finish(c)
+            gpu_wait(c)
+            if gl_on(c) { gl_ask(c, true) }
             for k in 0..6u64 { put(c, G_PERF + k * 4, get(c, G_PERF + k * 4) % 3) }
         }
         0x63 => {
@@ -356,6 +360,7 @@ fn load_bp(c: Cpu, r: u32, raw: u32) needs { std.Unsafe, Pool } {
             cache_stale(c)
         }
         0x65 => {
+            if gl_on(c) { gl_write(c, bp(c, 0x64) << 5, (v >> 10 & 0x7FF) * 32) }
             blit(c.st + G_TMEM + ((v & 0x3FF) << 9).to_u64(), phys(c, bp(c, 0x64) << 5), (v >> 10 & 0x7FF) * 32)
             cache_stale(c)
         }
@@ -389,11 +394,12 @@ pub fn blit(dst: u64, src: u64, n: u32) needs { std.Unsafe } {
 
 /// GX_PreloadEntireTexture: copies tiles into texture memory, AR and GB halves of RGBA8 apart.
 @overflow(wrap)
-fn preload(c: Cpu, v: u32) needs { std.Unsafe } {
+fn preload(c: Cpu, v: u32) needs { std.Unsafe, Pool } {
     let src = bp(c, 0x60) << 5
     let even = bp(c, 0x61) * 32
     let odd = bp(c, 0x62) * 32
     let n = v & 0x7FFF
+    if gl_on(c) { gl_write(c, src, n * 64) }
     if (v >> 15 & 3) != 3 {
         if even < 0x10_0000 { blit(c.st + G_TMEM + even.to_u64(), phys(c, src), std.num.min(n * 32, 0x10_0000 - even)) }
         return
