@@ -306,7 +306,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         return 0
     }
     if path == "" {
-        std.sys.Stdio.eprintln("usage: gekko [--interp] [--pal] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--sram FILE] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--renderer software|gl|gl-fast|both] [--scale N] [--programs DIR] [--hash] [--dsp hle|lle] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
+        std.sys.Stdio.eprintln("usage: gekko [--interp] [--pal] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--sram FILE] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--renderer software|gl|gl-fast|both|vulkan|vulkan-fast|vulkan-both] [--scale N] [--programs DIR] [--hash] [--dsp hle|lle] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
         return 2
     }
     provide { std.Unsafe } {
@@ -326,9 +326,18 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             // Drawing threads: as many as suit this computer unless told; 0 draws on the machine's own.
             if renderer != "software" {
                 // "both" draws with each and compares; "gl-fast" leaves filtering textures to the hardware.
-                let mode = (if renderer == "both" || renderer == "both-fast" { 1u32 } else { 0 }) | (if renderer == "gl-fast" { 6 } else if renderer == "both-fast" { 2 } else { 0 })
+                let mode = match renderer {
+                    "both" => 1u32,
+                    "both-fast" => 3,
+                    "gl-fast" => 6,
+                    "vulkan" => 8,
+                    "vulkan-both" => 9,
+                    "vulkan-both-fast" => 11,
+                    "vulkan-fast" => 14,
+                    _ => 0,
+                }
                 if !gl_start(c, 0, scale, mode, std.bytes.of_str(programs)) {
-                    std.sys.Stdio.eprintln("no usable OpenGL")
+                    std.sys.Stdio.eprintln("no usable ${if (mode & 8) != 0 { "Vulkan" } else { "OpenGL" }}")
                     return 1
                 }
             }
@@ -417,6 +426,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             gpu_finish(c)
             if hash { std.sys.Stdio.eprintln("gpu draws ${get(c, G_DRAWS)} pixels ${get(c, G_PERF + 16)}") }
             if hash { std.sys.Stdio.eprintln("state ${state_hash(c)}") }
+            if vk_close(c) != 0 {
+                std.sys.Stdio.eprintln("Vulkan's validation layers complained")
+                return 3
+            }
             let ms = (std.perf.now_ns() - t0) / 1_000_000
             std.sys.Stdio.eprintln("ran ${cycles(c) / 1_000_000}M cycles in $ms ms, ${get(c, H_FRAMES)} fields, pc ${get(c, O_PC)}")
         }

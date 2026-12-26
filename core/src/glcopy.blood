@@ -111,7 +111,7 @@ fn gl_keep_texture(c: Cpu, v: u32, left: i32, top: i32, stride: u32) -> bool nee
     if nx == 0 || ny == 0 || nx * (if fmt == 6 { 64 } else { 32 }) != stride || at + stride * ny > RAM_SIZE { return false }
     let n = gl_new(c, at, stride, ny, nx * bw, ny * bh, fmt)
     let what: u32 = if pix == 3 { 3 } else if pix == 1 { 1 } else { 0 }
-    Pool.gl_copy_texture(C_WAYS.to_u32() + n, left, top, (nx * bw).to_i32(), (ny * bh).to_i32(), kind | what << 4 | halve << 8 | (if intensity { 0x200 } else { 0 }))
+    vk_or_copy_texture(get64(c, GL_AT), C_WAYS.to_u32() + n, left, top, (nx * bw).to_i32(), (ny * bh).to_i32(), kind | what << 4 | halve << 8 | (if intensity { 0x200 } else { 0 }))
     true
 }
 
@@ -137,7 +137,7 @@ fn gl_keep_screen(c: Cpu, v: u32, left: i32, top: i32, right: i32, bottom: i32, 
         1 => 1.0f32 / 1.7f32,
         _ => 1.0f32 / 2.2f32,
     }
-    Pool.gl_copy_screen(C_WAYS.to_u32() + n, left, top, w.to_i32(), h, lines, above | mid << 8 | below << 16, if (v & 1) != 0 { top } else { 0 }, (if (v >> 1 & 1) != 0 { bottom } else { EFB_H }) - 1, h.to_f32() / out.to_f32(), power)
+    vk_or_copy_screen(get64(c, GL_AT), C_WAYS.to_u32() + n, left, top, w.to_i32(), h, lines, above | mid << 8 | below << 16, if (v & 1) != 0 { top } else { 0 }, (if (v >> 1 & 1) != 0 { bottom } else { EFB_H }) - 1, h.to_f32() / out.to_f32(), power)
     true
 }
 
@@ -169,7 +169,7 @@ fn gl_write_copy(c: Cpu, n: u32) needs { std.Unsafe, Pool } {
     let f = ld32(e + CP_FMT)
     let stride = ld32(e + CP_STRIDE)
     let pix = get64(c, GL_AT) + GL_GRAB
-    Pool.gl_grab(C_WAYS.to_u32() + n, pix)
+    vk_or_grab(get64(c, GL_AT), C_WAYS.to_u32() + n, w, h, pix)
     let to = phys(c, ld32(e + CP_AT))
     for y in 0..h {
         let line = pix + (y * w).to_u64() * 4
@@ -225,7 +225,7 @@ pub fn gl_present(c: Cpu, w: i32, h: i32) -> bool needs { std.Unsafe, Pool } {
     gl_flush(c)
     let (at, wide, high, stride) = display(c)
     if wide == 0 || high == 0 || at + stride * high > RAM_SIZE { return false }
-    if Pool.gl_show_start(w, h) == 0 { return false }
+    if vk_or_show_start(get64(c, GL_AT), w, h) == 0 { return false }
     // Memory first, since a game may show a picture it made without the GPU, or only partly with it.
     let some = false
     let whole = false
@@ -236,13 +236,13 @@ pub fn gl_present(c: Cpu, w: i32, h: i32) -> bool needs { std.Unsafe, Pool } {
             if ld32(e + CP_AT) == at && ld32(e + CP_H) >= high { whole = true }
         }
     }
-    if !whole { Pool.gl_show_memory(c.mem + at.to_u64(), wide, high, stride, 0) }
+    if !whole { vk_or_show_memory(get64(c, GL_AT), c.mem + at.to_u64(), wide, high, stride, 0) }
     if !some { return true }
     for n in 0..COPIES {
         let e = gl_kept(c, n)
         if !gl_shows(c, e, at, high, stride) { continue }
         let top = ((ld32(e + CP_AT) - at) / stride).to_i32()
-        Pool.gl_show(C_WAYS.to_u32() + n, top, top + ld32(e + CP_H).to_i32(), high.to_i32())
+        vk_or_show(get64(c, GL_AT), C_WAYS.to_u32() + n, top, top + ld32(e + CP_H).to_i32(), high.to_i32())
     }
     true
 }
@@ -252,13 +252,13 @@ fn gl_shows(c: Cpu, e: u64, at: u32, high: u32, stride: u32) -> bool needs { std
     ld32(e + CP_LEN) != 0 && ld32(e + CP_FMT) == SCREEN && ld32(e + CP_STRIDE) == stride && from >= at && from < at + high * stride && gl_valid(c, e)
 }
 /// Shows what `gl_present` drew on Android.
-pub fn gl_shown() needs { Pool } { Pool.gl_show_end() }
+pub fn gl_shown(c: Cpu) needs { std.Unsafe, Pool } { vk_or_show_end(get64(c, GL_AT)) }
 /// Draws to `window`, an ANativeWindow, from now on; 0 for none.
-pub fn gl_to_window(window: u64) needs { Pool } { Pool.gl_window(window) }
+pub fn gl_to_window(c: Cpu, window: u64) needs { std.Unsafe, Pool } { vk_or_window(get64(c, GL_AT), window) }
 /// Draws `at`, an RGBA picture of `wide` by `high`, instead of the console's.
-pub fn gl_present_rgba(at: u64, wide: u32, high: u32, w: i32, h: i32) -> bool needs { Pool } {
-    if Pool.gl_show_start(w, h) == 0 { return false }
-    Pool.gl_show_memory(at, wide, high, wide * 4, 1)
+pub fn gl_present_rgba(c: Cpu, at: u64, wide: u32, high: u32, w: i32, h: i32) -> bool needs { std.Unsafe, Pool } {
+    if vk_or_show_start(get64(c, GL_AT), w, h) == 0 { return false }
+    vk_or_show_memory(get64(c, GL_AT), at, wide, high, wide * 4, 1)
     true
 }
 /// What was just drawn for the window, as a BMP file.
@@ -267,7 +267,7 @@ pub fn gl_shot(c: Cpu, w: u32, h: u32) -> Vec<u8> needs { std.Unsafe, Host, Pool
     let p = Host.zeroed((w * h * 4).to_u64())
     let out: Vec<u8> = []
     if p == 0 { return out }
-    Pool.gl_show_read(p, w.to_i32(), h.to_i32())
+    vk_or_show_read(get64(c, GL_AT), p, w.to_i32(), h.to_i32())
     let size = w * h * 4
     out.push(66)
     out.push(77)

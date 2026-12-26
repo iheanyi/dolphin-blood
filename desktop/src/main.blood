@@ -176,7 +176,7 @@ fn splash(mut j: gekko.Jit, s: Screen, event: u64, mut sound: Sound) -> bool nee
             let _ = Sdl.SDL_RenderPresent(ren)
         } else {
             let (w, h) = screen_size(s)
-            let _ = gekko.gl_present_rgba(p, gekko.SPLASH_W, gekko.SPLASH_H, w, h)
+            let _ = gekko.gl_present_rgba(c, p, gekko.SPLASH_W, gekko.SPLASH_H, w, h)
             let _ = Sdl.SDL_GL_SwapWindow(s.window)
         }
         // To the next sixtieth of a second.

@@ -38,14 +38,13 @@ pub extern service Pool {
     fn vk_open_library(name: u64, how: i32) -> u64 = "dlopen";
     fn vk_symbol(library: u64, name: u64) -> u64 = "dlsym";
     fn vk_env(name: u64) -> u64 = "getenv";
-    fn vk_print(p: u64, n: u64) = "host_log";
+    fn vk_print(to: i32, text: [u8]) -> i64 = "write";
     fn vk_log(text: [u8]) = "host_log_line";
-    fn vk_write_file(path: [u8], bytes: [u8]) -> i32 = "host_file_write";
     fn vk_threads(run: u64, a: u64, b: u64, count: u32) -> i32 = "host_pool_start";
     @indirect fn vk_call(f: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u64, h: u64, i: u64) -> u64;
     @indirect fn vk_call_barrier(f: u64, cb: u64, src: u32, dst: u32, flags: u32, n: u32, p: u64, bn: u32, bp: u64, im: u32, ip: u64);
 }
-pub extern service PoolSym { @c_symbol("gekko_work") fn work() -> std.ffi.CFn<fn(u64, u64, u32, u32)>; }
+pub extern service PoolSym { @c_symbol("gekko_work") fn work() -> std.ffi.CFn<fn(u64, u64, u32, u32)>; @c_symbol("gekko_vk_play") fn vk_play() -> std.ffi.CFn<fn(u64, u64, u32, u32)>; @c_symbol("gekko_vk_work") fn vk_work() -> std.ffi.CFn<fn(u64, u64, u32, u32)>; @c_symbol("gekko_vk_says") fn vk_says() -> std.ffi.CFn<fn(u32, u32, u64, u64) -> u32>; }
 
 pub const G_QUEUE: u64 = G_WORK + 0x4CA8 // host address of the queue, or 0 to draw on the machine's thread
 
