@@ -9,7 +9,7 @@ const SAVE_VERSION: u64 = 2
 const PAGE: u64 = 0x1000
 
 /// Parts of the state block that hold host addresses: (offset, length).
-const HOST_PARTS: [(u64, u64); 11] = [(O_TABLE, 8), (O_CB, 24), (O_MMU, O_SPR - O_MMU), (G_CACHE, 8), (G_QUEUE, 8), (DISC, 0x100), (M, 16), (M + 256, 16), (RT_READER, 8), (RT_OUT, 16), (RT_NEXT, 0x100)]
+const HOST_PARTS: [(u64, u64); 12] = [(GL_AT, 8), (O_TABLE, 8), (O_CB, 24), (O_MMU, O_SPR - O_MMU), (G_CACHE, 8), (G_QUEUE, 8), (DISC, 0x100), (M, 16), (M + 256, 16), (RT_READER, 8), (RT_OUT, 16), (RT_NEXT, 0x100)]
 
 fn page_empty(p: u64) -> bool needs { std.Unsafe } {
     for k in 0..PAGE / 8 { if ld64(p + k * 8) != 0 { return false } }
@@ -89,6 +89,7 @@ fn rt_disc_set(c: Cpu, name: u64) -> bool needs { std.Unsafe, Pool } {
 /// The machine as bytes. Call between slices.
 pub fn save_state(c: Cpu) -> Vec<u8> needs { std.Unsafe, Pool } {
     gpu_finish(c)
+    if gl_on(c) { gl_leave(c) }
     let out: Vec<u8> = []
     for v in [SAVE_MAGIC, SAVE_VERSION, disc_name(c)] { for k in 0..8u64 { out.push((v >> (k * 8)).to_u8()) } }
     save_pages(mut out, c.st, STATE_SIZE)
@@ -112,6 +113,7 @@ pub fn load_state(c: Cpu, b: [u8]) -> bool needs { std.Unsafe, Pool } {
     gpu_finish(c)
     if !rt_disc_set(c, head[2]) { return false }
     rt_reader_idle(c)
+    if gl_on(c) { gl_leave(c) }
     let kept: Vec<u8> = []
     for h in HOST_PARTS { for v in bytes_at(c.st + h.0, h.1) { kept.push(v) } }
     let k = load_pages(b, 24, c.st, STATE_SIZE)
@@ -128,6 +130,7 @@ pub fn load_state(c: Cpu, b: [u8]) -> bool needs { std.Unsafe, Pool } {
         from += h.1
     }
     put(c, O_LINK, 0)
+    if gl_on(c) { gl_forget(c, 0, RAM_SIZE) }
     gx_dirty(c)
     for k in 0..16u64 { put64(c, R_SEEN + k * 8, 0) }
     cache_stale(c)
