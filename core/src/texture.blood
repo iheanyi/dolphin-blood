@@ -111,6 +111,9 @@ fn image_bytes(f: u32, w: u32, h: u32, levels: u32) -> u32 {
     n
 }
 
+@inline(always) @overflow(wrap)
+fn place(c: Cpu, p: u64) -> u64 { if p >= c.st && p < c.st + G_TMEM + 0x10_0000 { p - c.st | 1u64 << 40 } else { p - c.mem } }
+
 /// Host address of the decoded form of the image unit `u` describes, with `levels` smaller versions.
 @overflow(wrap)
 fn find_image(c: Cpu, u: u64, levels: u32) -> u64 needs { std.Unsafe, Pool } {
@@ -124,7 +127,8 @@ fn find_image(c: Cpu, u: u64, levels: u32) -> u64 needs { std.Unsafe, Pool } {
     let lut = if paletted { ld64(u + T_LUT) } else { 0 }
     let shape = (w | h << 10 | f << 20 | (if paletted { ld32(u + T_LFMT) } else { 0 }) << 24).to_u64() | levels.to_u64() << 32
     let age = ld64(cache + C_AGE)
-    let at = stir(stir(stir(src, odd), lut), shape)
+    // Placed by where it is in the console, so that every run of a program does the same.
+    let at = stir(stir(stir(place(c, src), if odd != 0 { place(c, odd) } else { 0 }), if paletted { place(c, lut) } else { 0 }), shape)
     let spot: u64 = 0
     let old = false
     for k in 0..8u64 {
@@ -154,6 +158,8 @@ fn find_image(c: Cpu, u: u64, levels: u32) -> u64 needs { std.Unsafe, Pool } {
     for l in 0..levels + 1 { texels += (((w >> l) + 1) * ((h >> l) + 1)).to_u64() }
     let size = (texels * 4 + 128 + 63) & ~63u64
     let to = if ld64(spot + 40) != 0 && ld64(spot + 56) >= size { ld64(spot + 40) } else { 0 }
+    // Another unit may have found the image this replaces for the same draw.
+    for n in 0..8u32 { if tex_unit(c, n) != u && ld64(tex_unit(c, n) + T_PIX) == to { to = 0 } }
     if to == 0 {
         let next = ld64(cache + C_NEXT)
         if next + size > CACHE_SIZE {

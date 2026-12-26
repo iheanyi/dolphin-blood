@@ -74,7 +74,7 @@ for n in 'mp3player', 'oggplayer', 'modplay':
     report('sound ' + n, stored('sound.txt', n, hashlib.sha256(open(wav, 'rb').read()).hexdigest(), update), 'same samples as before')
 for n in 'acube', 'lesson06', 'texturetest', 'triangle', 'gxSprites':
     for how in [], ['--threads', 0]:
-        h = hashlib.sha256('\n'.join(l for l in run('--hash', '--fields', 200, *how, dol(n + '.dol')).splitlines() if l.startswith(('gpu', 'state'))).encode()).hexdigest()
+        h = hashlib.sha256('\n'.join(l for l in run('--hash', '--clock', 1000, '--fields', 200, *how, dol(n + '.dol')).splitlines() if l.startswith(('gpu', 'state'))).encode()).hexdigest()
         report('state ' + n, stored('state.txt', n, h, update and not how), 'same as before' + (', one thread' if how else ''))
 t = run('--lockstep', 100000, dol('bench.dol'))
 report('translator against interpreter', 'ok' in t.lower() and 'mismatch' not in t.lower(), t.strip().splitlines()[-1][:120])

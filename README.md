@@ -1,37 +1,68 @@
 # dolphin-blood
 
-The GameCube CPU core of Dolphin, ported to [Blood](https://github.com/anomalyco/blood) as an experiment:
-interpreter, ARM64 JIT, and enough hardware to run simple homebrew in a window. GPL-2.0-or-later,
-like Dolphin, whose instruction semantics it follows.
+A port of [Dolphin](https://dolphin-emu.org)'s GameCube emulation to
+[Blood](https://github.com/anomalyco/blood), for macOS and Android on ARM64. An experiment.
+GPL-2.0-or-later, like Dolphin, whose code it is ported from.
 
-**It does not run games.** Missing: the GPU (CP/XF/BP/TEV), the audio DSP, discs, memory cards, Wii,
-savestates, the MMU, and every setting and UI Dolphin has.
+**No commercial game has been tried yet.** Everything below was checked with homebrew and test programs.
+It is not a complete port of Dolphin: Dolphin is about 500,000 lines and this is about 20,000.
 
-## Build and run
+## What works
 
-Needs Blood 0.0.23; the window also needs SDL3 from Homebrew.
+| Part | State | Checked against Dolphin |
+|---|---|---|
+| CPU | interpreter and ARM64 JIT | interpreter: benchmark checksums; JIT against interpreter, block by block and with random programs |
+| Graphics | software renderer on several threads | 12,498 of 12,500 image hashes from 2,500 random scenes are equal |
+| Audio DSP | instruction-level interpreter | 60,000 random programs, no differences; three music players, same samples |
+| Discs | ISO/GCM, CISO, GCZ, WIA, RVZ | 349 results equal; 301 of 320 timings within 10 ticks |
+| Video, serial, expansion interfaces, memory cards | yes | 879 of 882 results equal; the other three hash the time of day |
+| Save states | yes, own format | - |
+| Mac app | window, sound, four gamepads, keyboard | - |
+| Android app | touch controls, gamepads, sound, save states | - |
 
-    blood build gekko.main -o out/gekko            # headless
-    blood build desktop.main -o out/dolphin-blood  # window
-    out/dolphin-blood guest/pageflip.dol
+## What does not
 
-    ANDROID_NDK_HOME=~/Library/Android/sdk/ndk/28.2.13676358 \
-      blood build gekko.main --target android-arm64 -o out/gekko-android
+- **MMU**: no page tables, so games that use virtual memory will not run
+- **GPU rendering**: everything is drawn on the CPU, at the console's own resolution
+- **High-level audio (HLE)**: only the slower instruction-level kind
+- **Wii**: nothing at all; GameCube comes first
+- Cheats, per-game fixes, disc swapping, GCI folders, netplay, debugger, settings UI, x86-64
 
-## Checking the JIT
+## Build
 
-    out/gekko --lockstep 1500000 guest/hello.dol   # JIT against interpreter, block by block
-    out/gekko --fuzz 100000 1 guest/hello.dol      # random programs, seed 1
-    python3 guest/stamp.py out/gekko guest/bench.dol
+Needs [Blood](https://github.com/anomalyco/blood) 0.0.23. The Mac app needs SDL3 (`brew install sdl3`). The
+Android app needs a JDK and the Android SDK with its build tools, platform 36 and NDK.
 
-Known differences from the interpreter, which Dolphin's ARM64 JIT shares: denormals stored by
-`psq_st` are not flushed, denormal double multiplicands are rounded as normals, and NaN payloads differ.
+    ./build.sh          # out/gekko (command line) and out/desktop
+    ./build.sh android  # out/gekko-android and out/dolphin-blood.apk
+    ./build.sh all
+
+## Run
+
+    out/desktop [--pal] [--threads N] [--saves DIR] FILE
+
+`FILE` is a disc image or a DOL. Saves go to `~/.dolphin-blood`. F5 saves the state, F7 loads it, F9 resets,
+F11 is fullscreen, Tab runs at full speed and Esc quits. On Android, "Open a game" picks a file.
+
+`out/gekko` runs without a window; run it alone for its options.
+
+## Check
+
+    guest/check.py
+
+This runs the test programs and compares them with Dolphin's recorded output in `guest/ref`, so Dolphin
+itself is not needed. The test disc and devkitPro's sample programs are not in the repository. The scripts in
+`guest/` build them with Docker (`gxbuild.sh`, `discbuild.sh`); until then their checks cannot pass.
+
+Known differences from the interpreter, which Dolphin's ARM64 JIT shares: denormals stored by `psq_st` are
+not flushed, denormal double multiplicands are rounded as normals, and NaN payloads differ.
 
 ## Layout
 
-- `core/src/interp.blood`, `fp.blood`: interpreter and Gekko floating point
-- `core/src/jit.blood`, `arm64.blood`: JIT and instruction encoders
-- `core/src/hw.blood`: video timing, interrupts, controller, EXI; stubs for audio and disc
-- `core/csrc/host.c`: executable memory and the guest address space
-- `desktop/`: SDL3 window
-- `guest/`: benchmark and homebrew
+- `core/src/`: the machine. `interp`, `fp`: interpreter; `jit`, `arm64`: translator; `gx`, `vertex`, `raster`,
+  `texture`, `copy`, `pool`: graphics; `dsp`, `dsprom`, `audio`: sound; `blob`, `unpack`, `disc`, `boot`: discs;
+  `vi`, `si`, `exi`, `hw`: devices; `save`: save states; `lockstep`, `fuzz`: self-checks
+- `core/csrc/host.c`: memory, threads and files from the operating system
+- `desktop/`: the Mac app (SDL3)
+- `android/`: the Android app
+- `guest/`: programs that run on the emulated console, and the checks
