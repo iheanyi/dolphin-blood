@@ -108,6 +108,7 @@ pub struct Jit {
     fpu_ok: bool
     gqr: [u32; 8] // load/store types verified so far in this block, or NOREG
     pub compiled: u64
+    idle: SpIdle
 }
 
 @inline(always) @overflow(wrap) fn e(mut j: Jit, w: u32) needs { std.Unsafe } {
@@ -1576,7 +1577,7 @@ pub fn Jit.new(c: Cpu) -> Jit needs { std.Unsafe, Host, Sym } fails { BootError 
     let j = Jit {
         c, base, p: base, start: 0, enter: 0, leave: 0, link_exit: 0, dispatch: 0, s_interp: 0, s_load: 0, s_store: 0,
         links: [], blocks: Map.new(), variants: Map.new(), far: [], first: 0, forms: [0; 32], flags: NOREG, fpflags: false,
-        fpu_ok: false, gqr: [NOREG; 8], compiled: 0
+        fpu_ok: false, gqr: [NOREG; 8], compiled: 0, idle: SpIdle.new()
     }
     build_stubs(mut j)
     j
@@ -1621,12 +1622,13 @@ fn link(mut j: Jit, n: u32) needs { std.Unsafe, Host } {
 }
 
 /// Runs on the JIT until the guest stops or `fields` video fields pass (0 = no limit).
-pub fn run_jit(mut j: Jit, fields: u32) needs { std.Unsafe, Host, Code } {
+pub fn run_jit(mut j: Jit, fields: u32) needs { std.Unsafe, Host, Code, Pool } {
     let c = j.c
     while get(c, O_STOP) == 0 && (fields == 0 || get(c, H_FRAMES) < fields) {
         if get(c, O_DOWN).to_i32() <= 0 {
             next_slice(c)
             if get(c, H_LOG) != 0 { drain_log(c) }
+            sp_skip(mut j.idle, c)
         }
         if get(c, O_FLUSH) != 0 || j.p - j.base > CODE_SIZE - 0x10_0000 { reset(mut j) }
         enter(mut j)
