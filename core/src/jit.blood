@@ -1708,6 +1708,7 @@ fn build_stubs(mut j: Jit) needs { std.Unsafe, Host } {
     e(mut j, a64.str(1, ST, O_LINK))
     // leave: w0 is the next PC.
     j.leave = j.p
+    logic_imm(mut j, a64.ANDI, a64.AND, 0, 0, 0xFFFF_FFFC) // LR, CTR and SRR0 can hold anything
     e(mut j, a64.str(0, ST, O_PC))
     gprs(mut j, true)
     fprs(mut j, true, O_PS)
