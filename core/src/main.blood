@@ -164,6 +164,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let lle = false
     let clock: u32 = 0
     let threads: Option<u32> = .None
+    let language: u32 = 0
+    let component = false
+    let imports: Vec<str> = []
+    let exports = ""
     let fields: u32 = 0
     let shot = ""
     let splash = ""
@@ -249,6 +253,26 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             k += 1
             continue
         }
+        if args[k] == "--language" && k + 1 < args.len() {
+            language = (std.num.parse_u64(args[k + 1]) ?? 0).to_u32()
+            k += 2
+            continue
+        }
+        if args[k] == "--import-save" && k + 1 < args.len() {
+            imports.push(args[k + 1].clone())
+            k += 2
+            continue
+        }
+        if args[k] == "--export-saves" && k + 1 < args.len() {
+            exports = args[k + 1].clone()
+            k += 2
+            continue
+        }
+        if args[k] == "--component" {
+            component = true
+            k += 1
+            continue
+        }
         if args[k] == "--pal" {
             pal = true
             k += 1
@@ -295,7 +319,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         return 0
     }
     if path == "" {
-        std.sys.Stdio.eprintln("usage: gekko [--interp] [--pal] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--sram FILE] [--disc2 FILE] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--hash] [--dsp hle|lle] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
+        std.sys.Stdio.eprintln("usage: gekko [--interp] [--pal] [--component] [--language 0-5] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--sram FILE] [--import-save FILE.gci]... [--export-saves PREFIX] [--disc2 FILE] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--hash] [--dsp hle|lle] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
         return 2
     }
     provide { std.Unsafe } {
@@ -316,9 +340,14 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             if (threads ?? 1) != 0 { gpu_threads(c, threads ?? 0) }
             if sram != "" { load_sram(c, std.sys.Fs.read(sram) catch { _ => std.bytes.of_str("") }) }
             if clock != 0 { set_clock(c, clock) }
+            set_language(c, language)
+            set_component(c, component)
             set_pad(c, 0, held.0, held.1, 0)
             for n in 0..2u64 {
                 if cards[n] != "" && !use_card(c, n.to_u32(), cards[n]) { std.sys.Stdio.eprintln("could not use the memory card ${cards[n]}") }
+            }
+            for f in imports {
+                if !add_save(c, 0, std.sys.Fs.read(f) catch { _ => std.bytes.of_str("") }) { std.sys.Stdio.eprintln("could not add the save $f to the card") }
             }
             if other != "" && !disc_other(c, other) { std.sys.Stdio.eprintln("could not use the disc $other") }
             if resume != "" && !load_state(c, std.sys.Fs.read(resume) catch { _ => std.bytes.of_str("") }) {
@@ -392,6 +421,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                 std.sys.Stdio.eprintln("${j.compiled} blocks, ${(j.p - j.base) / 1024} KiB of code")
             }
             if sram != "" { std.sys.Fs.write(sram, save_sram(c)) catch { _ => std.sys.Stdio.eprintln("could not write $sram") } }
+            if exports != "" { for f in 0..CARD_FILES {
+                let gci = get_save(c, 0, f)
+                if gci.len() != 0 { std.sys.Fs.write("$exports$f.gci", gci) catch { _ => std.sys.Stdio.eprintln("could not write $exports$f.gci") } }
+            } }
             gpu_finish(c)
             if hash { std.sys.Stdio.eprintln("gpu draws ${get(c, G_DRAWS)} pixels ${get(c, G_PERF + 16)}") }
             if hash { std.sys.Stdio.eprintln("state ${state_hash(c)}") }

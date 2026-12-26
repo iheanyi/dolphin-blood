@@ -47,6 +47,10 @@ void cmain(void) {
   EXI[0] = (1 << 8) | (3 << 4); exi_imm(0x20000000, 4); u32 rtc = exi_get(); EXI[0] = 0;
   EXI[0] = (1 << 8) | (3 << 4); exi_imm(0x20000400, 4); bias = exi_get(); EXI[0] = 0;
   d(t % 40500000); d(rtc + bias - secs < 60); d(secs > 0x2F000000);
+  // So does the time base, which is all that OSGetTime reads.
+  u32 hi, lo;
+  asm volatile("mftbu %0; mftb %1" : "=r"(hi), "=r"(lo));
+  d((u32)(((u64)hi << 32 | lo) / 40500000) - secs < 60);
   // Hardware a game's first instructions look at.
   id = 0x300;
   for (u32 a = 0; a < 0x34; a += 4) if (a != 0x18) d(WORD(0xCC003000 + a));
@@ -57,6 +61,13 @@ void cmain(void) {
   for (u32 a = 0; a < 0x10; a += 4) d(WORD(0xCC006C00 + a));
   d(WORD(0xCC006430)); d(WORD(0xCC00643C)); // the two between depend on when the pads were last read
   d(HALF(0xCC00206C)); d(HALF(0xCC00206E)); d(HALF(0xCC002002));
+  // Settings memory up to the memory card keys: checksums, language, flags.
+  id = 0x400;
+  EXI[0] = (1 << 8) | (3 << 4); exi_imm(0x20000100, 4);
+  u32 set[5];
+  for (int k = 0; k < 5; k++) set[k] = exi_get();
+  EXI[0] = 0;
+  for (int k = 0; k < 5; k++) d(set[k]);
   uart("BENCH end");
   WORD(0xCC003024) = 0;
   for (;;);

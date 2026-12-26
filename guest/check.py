@@ -85,7 +85,29 @@ for field, what in (200, 'lid open'), (450, 'second disc'):
 
 for f in 'boottest.dol', 'bootE.iso', 'bootJ.iso', 'bootP.iso':
     compare('start of ' + f, ref(f[:-4] + '.txt.gz'), run('--fields', 400, dol(f)))
+compare('start in French', ref('boot_french.txt.gz'), run('--fields', 400, '--language', 2, dol('bootP.iso')))
+compare('start with a component cable', ref('boot_component.txt.gz'), run('--fields', 400, '--component', dol('bootE.iso')))
 compare('graphics FIFO', ref('fifo.txt.gz'), run('--fields', 600, dol('fifotest.dol')), slack=8)
+
+# Blank cards: text encoding by region, and a size that the game takes. Then a save in, out and refused twice.
+def blank(name, code, *args):
+    disc = os.path.join(tmp, code + '.iso')
+    b = bytearray(open(dol(name), 'rb').read()); b[:6] = code.encode(); open(disc, 'wb').write(b)
+    return run('--card-a', os.path.join(tmp, code + '.raw'), *args, '--fields', 2, disc)
+def header(name):
+    b = open(os.path.join(tmp, name), 'rb').read()
+    return len(b) >> 17, b[0x22] << 8 | b[0x23], b[0x24] << 8 | b[0x25]
+for name, code in ('bootE.iso', 'GZZE01'), ('bootJ.iso', 'GZZJ01'), ('bootE.iso', 'GDKE01'), ('bootJ.iso', 'GPXJ01'): blank(name, code)
+got = [header(n) for n in ('GZZE01.raw', 'GZZJ01.jp.raw', 'GDKE01.251.raw', 'GPXJ01.jp.59.raw')]
+report('blank cards', got == [(128, 128, 0), (128, 128, 1), (16, 16, 0), (4, 4, 1)], str(got))
+r = random.Random(3)
+gci = bytearray(b'GZZE01\xff\0' + b'a save'.ljust(32, b'\0') + r.randbytes(24)) + r.randbytes(5 * 0x2000)
+gci[0x38:0x3A] = b'\0\5'
+save = os.path.join(tmp, 'a.gci'); open(save, 'wb').write(gci)
+first = blank('bootE.iso', 'GZZE01', '--import-save', save, '--export-saves', os.path.join(tmp, 'out'))
+again = blank('bootE.iso', 'GZZE01', '--import-save', save)
+back = bytearray(open(os.path.join(tmp, 'out0.gci'), 'rb').read()); back[0x36:0x38] = gci[0x36:0x38]
+report('save in and out of a card', back == gci and 'could not add' not in first and 'could not add' in again, f'{len(back)} bytes')
 
 a, b = lines(ref('gx.txt.gz')), lines(run(dol('gxtest.dol')))
 bad = sorted(k for k in a if a[k] != b.get(k))

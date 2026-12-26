@@ -19,6 +19,7 @@ const J_HEAD: u64 = 128 // u64 jobs done
 const J_RING: u64 = 256 // u64 x JOBS: slot number, or JOB_TOUCH and a file offset
 const JOBS: u64 = 64
 const JOB_TOUCH: u64 = 0x8000_0000_0000_0000
+const J_STATE: u64 = 200 // u64 address of the machine's state
 const TOUCH: u64 = 0x2_0000 // bytes paged in by one job
 
 // One cached block, 32 bytes.
@@ -33,15 +34,16 @@ pub fn read_thread(c: Cpu) needs { std.Unsafe, Host, Pool, PoolSym } {
     if get64(c, RT_READER) != 0 { return }
     let q = Host.zeroed(0x1000)
     if q == 0 { return }
+    // The thread gets the queue itself: by the time it runs, a save state may be loading over the pointer to it.
+    st64(q + J_STATE, c.st)
     put64(c, RT_READER, q)
-    if Pool.start(std.ffi.CFn.raw(PoolSym.read()), c.st, c.mem, 1) == 0 { put64(c, RT_READER, 0) }
+    if Pool.start(std.ffi.CFn.raw(PoolSym.read()), q, c.mem, 1) == 0 { put64(c, RT_READER, 0) }
 }
 
 @c_fn("gekko_read") @overflow(wrap)
-fn on_read(st: u64, mem: u64, index: u32, count: u32) {
+fn on_read(q: u64, mem: u64, index: u32, count: u32) {
     provide { std.Unsafe, Pool } {
-        let c = Cpu { st, mem }
-        let q = get64(c, RT_READER)
+        let c = Cpu { st: ld64(q + J_STATE), mem }
         let n: u64 = 0
         while true {
             if Pool.load(q + J_TAIL) == n {
@@ -49,7 +51,7 @@ fn on_read(st: u64, mem: u64, index: u32, count: u32) {
                 continue
             }
             let job = ld64(q + J_RING + n % JOBS * 8)
-            if (job & JOB_TOUCH) != 0 { touch(c, job & ~JOB_TOUCH) } else { slot_fill(c, job) }
+            if (job & JOB_TOUCH) != 0 { touch(c, q, job & ~JOB_TOUCH) } else { slot_fill(c, job) }
             n += 1
             Pool.store(q + J_HEAD, n)
         }
@@ -58,7 +60,7 @@ fn on_read(st: u64, mem: u64, index: u32, count: u32) {
 
 /// Reads a byte of each page, so that the system fetches them.
 @overflow(wrap)
-fn touch(c: Cpu, from: u64) needs { std.Unsafe } {
+fn touch(c: Cpu, q: u64, from: u64) needs { std.Unsafe } {
     let end = std.num.min(from + TOUCH, get64(c, B_LEN))
     let at = from
     let sum: u32 = 0
@@ -67,7 +69,7 @@ fn touch(c: Cpu, from: u64) needs { std.Unsafe } {
         at += 0x1000
     }
     // Stored so that the reads aren't dropped.
-    st32(get64(c, RT_READER) + 192, sum)
+    st32(q + 192, sum)
 }
 
 /// Room for as many blocks of `block` bytes as is reasonable.

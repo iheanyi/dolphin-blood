@@ -95,6 +95,12 @@ pub fn load_sram(c: Cpu, b: [u8]) needs { std.Unsafe } {
     st8(c.st + X_SRAM + 0x16, 0)
     sram_checksum(c)
 }
+/// The console's language: 0 English, 1 German, 2 French, 3 Spanish, 4 Italian, 5 Dutch. European games start in
+/// it. Call after `load_sram`, before a game starts.
+pub fn set_language(c: Cpu, n: u32) needs { std.Unsafe } {
+    st8(c.st + X_SRAM + 0x16, std.num.min(n, 5).to_u8())
+    sram_checksum(c)
+}
 pub fn save_sram(c: Cpu) -> Vec<u8> needs { std.Unsafe } { bytes_at(c.st + X_SRAM, SRAM_LEN) }
 
 // ---- Memory cards ------------------------------------------------------------------------------
@@ -117,9 +123,9 @@ fn card_sums(p: u64, n: u64, to: u64) needs { std.Unsafe } {
     be16_to(to + 2, if (b & 0xFFFF) == 0xFFFF { 0 } else { b })
 }
 
-/// Formats an empty card of `size` bytes the way the console does.
+/// Formats an empty card of `size` bytes the way the console does. `japan` is for file names in Shift JIS.
 @overflow(wrap)
-pub fn format_card(c: Cpu, p: u64, size: u32, now: u64) needs { std.Unsafe } {
+pub fn format_card(c: Cpu, p: u64, size: u32, now: u64, japan: bool) needs { std.Unsafe } {
     for k in 0..size.to_u64() / 8 { st64(p + k * 8, 0xFFFF_FFFF_FFFF_FFFF) }
     let r = now
     for k in 0..12u64 {
@@ -131,7 +137,7 @@ pub fn format_card(c: Cpu, p: u64, size: u32, now: u64) needs { std.Unsafe } {
     for k in 20..34u64 { st8(p + k, 0) }
     st8(p + 27, ld8(c.st + X_SRAM + 0x16))
     be16_to(p + 34, size / MBIT)
-    be16_to(p + 36, 0)
+    be16_to(p + 36, if japan { 1 } else { 0 })
     card_sums(p, 508, p + 508)
     for d in 1..3u64 {
         let q = p + d * 0x2000

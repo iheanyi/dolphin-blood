@@ -1,0 +1,70 @@
+/// What particular games need, from Dolphin's settings for them (Data/Sys/GameSettings). Only what has a meaning
+/// here is kept; `guest/mkgames.py` makes the table.
+namespace gekko
+
+pub const RT_MMU: u32 = 0x1 // pages memory, or relies on faults: needs address translation in full
+pub const RT_IN_STEP: u32 = 0x2 // breaks if the GPU runs apart from the processor
+pub const RT_FP_TRAPS: u32 = 0x4 // relies on the exception for dividing by zero
+pub const RT_EFB_ACCESS: u32 = 0x8 // reads or writes pixels from the processor and needs it to work
+pub const RT_EFB_TO_RAM: u32 = 0x10 // looks at copies of the picture in memory, so they can't stay textures
+pub const RT_XFB_TO_RAM: u32 = 0x20 // the same for the finished picture
+pub const RT_EFB_FORMATS: u32 = 0x40 // relies on what is left in the framebuffer when its pixel format changes
+pub const RT_BBOX: u32 = 0x80 // uses the bounding box registers
+pub const RT_PERF: u32 = 0x100 // uses the pixel counters
+pub const RT_HASH_ALL: u32 = 0x200 // changes textures in small places: hash all of them
+pub const RT_HASH_MORE: u32 = 0x400 // the same, less so: hash 512 samples or more
+pub const RT_ROUND: u32 = 0x800 // 2D lines up only at the original resolution unless vertices are rounded
+pub const RT_NO_FILTER: u32 = 0x1000 // forced texture filtering breaks it
+pub const RT_MIPS: u32 = 0x2000 // mipmap levels hold different pictures
+pub const RT_CARD_59: u32 = 0x4000 // takes no memory card of more than 59 blocks
+pub const RT_CARD_251: u32 = 0x8000 // or 251 blocks
+
+/// Game codes: three characters for every region, or all six.
+const RT_GAMES: [(u32, str); 16] = [
+    (RT_MMU, "D85 D86 DLS G3F G3X G99 GFH GH9 GIS GJXP51 GK2 GK5 GLR GLZ GOS GQC GS2 GSW GSX GUM GUT GWJ GWX GWY GXU GXX PM4"),
+    (RT_IN_STEP, "DLS G2M G4Z G96 G97 GDV GEA GFZ GGC GGV GIC GIH GIQ GIS GIT GKB GL5 GLR GLS GM2 GMB GPL GPO GPS GQN GQP GR6 GRA GSB GSN GST GSZ GT3 GU2 GU3 GU4 GUP GVD GVS GWH GWR GWT GWX GXX P2M"),
+    (RT_FP_TRAPS, "G2C GCO"),
+    (RT_EFB_ACCESS, "D44 DAX G6S GCDP08 GFH GIZ GJF GJN GK7 GKH GMS GN7 GTB GTY GYT GZL"),
+    (RT_EFB_TO_RAM, "D43 D44 D56E01 G2M G3R G4P G5B G8M GAA GCC GCD GCI GEA GF7 GGZ GHV GIA GK4 GKA GKB GL8 GMS GMX GNO GP5 GPA GR6 GRJ GSV GVD GW2 GW9 GWP GWY GYA GYM GZL P2M PZL"),
+    (RT_XFB_TO_RAM, "GBZ GED"),
+    (RT_EFB_FORMATS, "DAX GCC GP3 GP6 GZD"),
+    (RT_BBOX, "D56E01 G8M GAA GDM GHV GUT"),
+    (RT_PERF, "G3F GMS GOW"),
+    (RT_HASH_ALL, "G3A G4P G5N G6Q G9S G9T GAK GAY GC6 GCI GE3 GLE GM6 GNM GNO GR6 GREJ08 GVD GVW GXG GXX GYA PCK PCS PZL UGP"),
+    (RT_HASH_MORE, "DD2 DPOJ8P DPSJ8P DSR G2B G2M G2O G2X G3Q G3X G4M G4S G5T G6S G6T G6W GAF GAS GAV GC9 GCC GCD GCZ GDE GE9 GEA GED GEN GEO GEZ GF7 GFO GFW GFY GGS GGY GH7 GHR GIHP78 GIL GIZ GJB GJF GJK GJY GK5 GKL GKM GKO GKU GLC GLZ GM5 GM8 GNN GOM GOY GP6 GPA GPH GPO GPS GQ4 GQQ GQS GRK GSB GSN GSO GT7 GTK GTO GUB GUN GUP GWY GXN GXS GZE GZW P2M"),
+    (RT_ROUND, "G3Q G4I G9S GFP GGV GIC GIH GIQ GNI GQN GQP GTY GU2 GU3 GU4 GUP"),
+    (RT_NO_FILTER, "DD2 GMP GMS GOQ GP5 GP6 GP7 GXG GXU GZW PZL"),
+    (RT_MIPS, "D44 DAX GMS GZ2 GZL"),
+    (RT_CARD_59, "GPXJ01"),
+    (RT_CARD_251, "GDK GDQ GDX GQ4 GST GWL GWT"),
+]
+
+/// The RT_ flags of the game `id`, its six-character code.
+pub fn game_flags_of(id: str) -> u32 {
+    let b = std.bytes.of_str(id)
+    if b.len() != 6 { return 0 }
+    let flags: u32 = 0
+    for g in RT_GAMES {
+        let list = std.bytes.of_str(g.1)
+        let same = true // the word matches so far
+        let n: u64 = 0 // characters of the word seen
+        for k in 0..list.len() + 1 {
+            if k == list.len() || list[k] == 32 {
+                if same && (n == 3 || n == 6) { flags |= g.0 }
+                same = true
+                n = 0
+            } else {
+                if n >= 6 || list[k] != b[n] { same = false }
+                n += 1
+            }
+        }
+    }
+    flags
+}
+
+/// The code of the game in memory, such as "GALE01"; empty for a program that isn't a disc's.
+pub fn game_id(c: Cpu) -> str needs { std.Unsafe } {
+    if !has_disc(c) { return "" }
+    std.text.from_utf8_lossy(bytes_at(host(c, 0x8000_0000), 6))
+}
+pub fn game_flags(c: Cpu) -> u32 needs { std.Unsafe } { game_flags_of(game_id(c)) }
