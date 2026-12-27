@@ -336,7 +336,7 @@ fn glx_caps(d: u64) -> u32 needs { std.Unsafe, Pool } {
         // Runs the programs meant for GPUs that can read the framebuffer: slow, but blends exactly.
         if glx_env(c"GEKKO_FETCH") is .Some(_) { if glx_has(d, "GL_NV_texture_barrier") && ld64(d + GLX_TEXTURE_BARRIER) != 0 { caps |= GLC_FETCH | GLC_BARRIER } }
     }
-    if ld64(d + GLX_CULL_FACE) != 0 && ld64(d + GLX_ELEMENTS) != 0 && ((caps & GLC_ES) == 0 || glx_has(d, "GL_EXT_clip_cull_distance")) { caps |= GLC_HARD }
+    if ld64(d + GLX_CULL_FACE) != 0 && ld64(d + GLX_ELEMENTS) != 0 && ((caps & GLC_ES) == 0 || glx_has(d, "GL_EXT_clip_cull_distance") || glx_has(d, "GL_ANGLE_clip_cull_distance")) { caps |= GLC_HARD }
     // GL_NUM_PROGRAM_BINARY_FORMATS
     if glx_integer(d, 0x87FE).to_i32() > 0 && ld64(d + GLX_GET_BINARY) != 0 && ld64(d + GLX_BINARY) != 0 && ld64(d + GLX_PROGRAM_PARAMETER) != 0 { caps |= GLC_BINARY }
     caps

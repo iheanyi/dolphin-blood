@@ -11,7 +11,7 @@ fn gl_head(mut b: std.bytes.Bytes, k: u64, blend: u32) needs { std.Unsafe } {
     }
     b.push_str("#version 300 es\n")
     if (blend & GLB_FETCH) != 0 { b.push_str("#extension GL_EXT_shader_framebuffer_fetch : require\n") }
-    if (blend & GLB_CLIP) != 0 { b.push_str("#extension GL_EXT_clip_cull_distance : require\n") }
+    if (blend & GLB_CLIP) != 0 { b.push_str("#extension GL_EXT_clip_cull_distance : enable\n#extension GL_ANGLE_clip_cull_distance : enable\n") }
     if (blend & GLB_DUAL) != 0 { b.push_str("#extension GL_EXT_blend_func_extended : require\n") }
     b.push_str("precision highp float;\nprecision highp int;\nprecision highp sampler2D;\n")
 }
