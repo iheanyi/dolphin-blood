@@ -8,7 +8,7 @@ const SP_LOADERS: u64 = SP_DRAW + 0xFF8 // host address of the memory below, 0 u
 const SP_L_BYTES: u64 = 0x10_0000
 const SP_L_NEXT: u64 = 0 // offset of the first free byte of code
 const SP_L_COUNT: u64 = 8
-const SP_L_KEYS: u64 = 16 // keys, each followed by the offset of its code
+const SP_L_KEYS: u64 = 16 // keys, each followed by the offset of its code, or by 0 if there is none; placed by hash
 const SP_L_KEY: u64 = 640 // size, stride, indices, attributes, then those as SpAttr and the size of an array's entry
 const SP_L_MOST: u64 = 512
 const SP_L_CODE: u64 = SP_L_KEYS + SP_L_MOST * (SP_L_KEY + 8)
@@ -63,19 +63,24 @@ fn sp_loader(c: Cpu, attrs: u64, count: u32, size: u32, stride: u32, lo: u32) ->
         key[12 + k * 9] = cp(c, 0xB0 + sp_attr(attrs + k * 32).array) & 0xFF
     }
     let used = (4 + count * 9).to_u64()
-    let n = ld64(m + SP_L_COUNT)
-    for i in 0..n {
-        let e = m + SP_L_KEYS + i * (SP_L_KEY + 8)
+    let h: u64 = 0
+    for k in 0..used { h = stir(h, key[k].to_u64()) }
+    let e: u64 = 0
+    while true {
+        e = m + SP_L_KEYS + h % SP_L_MOST * (SP_L_KEY + 8)
+        if ld64(e + SP_L_KEY) == 0 { break }
         let k: u64 = 0
         while k < used && ld32(e + k * 4) == key[k] { k += 1 }
         if k == used { return m + ld64(e + SP_L_KEY) }
+        h += 1
     }
     Pool.sp_writable(1)
-    if n == SP_L_MOST || ld64(m + SP_L_NEXT) > SP_L_BYTES - 0x2000 {
+    let n = ld64(m + SP_L_COUNT)
+    if n > SP_L_MOST / 2 || ld64(m + SP_L_NEXT) > SP_L_BYTES - 0x2000 {
+        for k in 0..SP_L_MOST { st64(m + SP_L_KEYS + k * (SP_L_KEY + 8) + SP_L_KEY, 0) }
         st64(m + SP_L_NEXT, SP_L_CODE)
         n = 0
     }
-    let e = m + SP_L_KEYS + n * (SP_L_KEY + 8)
     for k in 0..used { st32(e + k * 4, key[k]) }
     st64(e + SP_L_KEY, ld64(m + SP_L_NEXT))
     st64(m + SP_L_COUNT, n + 1)
