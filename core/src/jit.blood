@@ -337,7 +337,19 @@ fn exit_to(mut j: Jit, to: u32, n: u32) needs { std.Unsafe } {
 fn exit_indirect(mut j: Jit, n: u32) needs { std.Unsafe } {
     all_pairs(mut j, j.forms)
     e(mut j, a64.imm12(a64.SUBSI, DOWN, DOWN, n))
-    go(mut j, a64.B, j.dispatch)
+    sp_dispatch(mut j)
+}
+/// Goes on at the address in w0, in generated code if possible; the flags are from the cycle charge. Where this is
+/// repeated, the host can tell the branches apart and foresee each better.
+fn sp_dispatch(mut j: Jit) needs { std.Unsafe } {
+    let late = hole(mut j, a64.b_cond(a64.LE))
+    e(mut j, a64.ldr_x(2, ST, O_TABLE))
+    e(mut j, 0xD342_7C01) // ubfx x1, x0, #2, #30
+    e(mut j, 0xF861_7841) // ldr x1, [x2, x1, lsl #3]
+    let unknown = hole(mut j, a64.cbz(1) | a64.X)
+    e(mut j, 0xD61F_0000 | 1 << 5)
+    for h in [late, unknown] { patch(h, j.p) }
+    go(mut j, a64.B, j.leave)
 }
 
 // ---- Fallback ----------------------------------------------------------------------------------
@@ -2250,12 +2262,7 @@ fn build_stubs(mut j: Jit) needs { std.Unsafe, Host } {
     e(mut j, a64.RET)
     // dispatch: flags from the cycle charge, w0 is the next PC. Stay in generated code if possible.
     j.dispatch = j.p
-    go(mut j, a64.b_cond(a64.LE), j.leave)
-    e(mut j, a64.ldr_x(2, ST, O_TABLE))
-    e(mut j, 0xD342_7C01) // ubfx x1, x0, #2, #30
-    e(mut j, 0xF861_7841) // ldr x1, [x2, x1, lsl #3]
-    go(mut j, a64.cbz(1) | a64.X, j.leave)
-    e(mut j, 0xD61F_0000 | 1 << 5)
+    sp_dispatch(mut j)
     j.s_interp = callback_stub(mut j, 0, [a64.mov(2, 0), a64.mov(3, 1)])
     j.s_load = callback_stub_value(mut j)
     j.s_store = callback_stub(mut j, 2, [a64.mov(3, 2), a64.mov(4, 0), a64.mov(2, 1)])
