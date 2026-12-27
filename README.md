@@ -51,8 +51,11 @@ on a busier Mac. Vulkan on a phone hasn't been measured.
 | Part of the game | Dolphin | This port |
 |---|---|---|
 | Metroid Prime, logos and title, first 20 s (median of 5) | 3.3 s | 2.5 s |
-| Metroid Prime, space cutscene, 50 s of 3D (median of 4) | 21.8 s | 20.7 s |
-| Twilight Princess, opening ride, 50 s of 3D (median of 4) | 6.6 s | 9.2 s |
+| Metroid Prime, space cutscene, 50 s of 3D (median of 5) | 22.3 s | 17.6 s |
+| Twilight Princess, opening ride, 50 s of 3D (median of 5) | 6.6 s | 6.7 s |
+
+The first start of a game is slower than this: Metal has to compile programs the Mac hasn't seen, or has
+forgotten. In Twilight Princess that is 4 to 7 s in all, which these numbers leave out as another process does it. It shows as stutter.
 
 Idle loops are skipped when one lap provably changes nothing. In 3D most of the time goes to the game's own translated code.
 
