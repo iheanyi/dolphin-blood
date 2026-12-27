@@ -220,6 +220,7 @@ pub fn fuzz(mut j: Jit, b: Cpu, rounds: u64, seed: u64) -> Option<u64> needs { s
     let paged = get(a, O_MMUON) != 0
     let code: u32 = if paged { FUZZ_CODE } else { 0x8010_0000 }
     let data: u32 = if paged { FUZZ_DATA } else { 0x8020_0000 }
+    if !paged && sp_fuzz_pipe(mut j, b, rounds / 5, seed) is .None { return .None }
     for round in 0..rounds {
         reset(mut j)
         let missing: u32 = 0
@@ -364,4 +365,78 @@ pub fn fuzz(mut j: Jit, b: Cpu, rounds: u64, seed: u64) -> Option<u64> needs { s
         whole += 1
     }
     .Some(whole)
+}
+
+/// Runs `rounds` programs that write to the gather pipe, with the FIFO in a random state, and compares what they
+/// leave with what `gather` does. Returns the number of bursts, or none on a mismatch.
+@overflow(wrap)
+fn sp_fuzz_pipe(mut j: Jit, b: Cpu, rounds: u64, seed: u64) -> Option<u64> needs { std.Unsafe, Host, Code, std.sys.Stdio, Pool } {
+    let a = j.c
+    let r = Rng { s: seed * 0x9E37_79B9_7F4A_7C15 | 1 }
+    let code: u32 = 0x8010_0000
+    let fifo: u32 = 0x20_0000
+    let bursts: u64 = 0
+    for round in 0..rounds {
+        reset(mut j)
+        // Now and then something is out of the ordinary.
+        let odd = [pick(mut r, 6), pick(mut r, 6), pick(mut r, 6), pick(mut r, 6)]
+        let end = fifo + 32 * pick(mut r, 6)
+        let wp = fifo + 32 * pick(mut r, 6)
+        let ctrl = if odd[0] == 0 { next(mut r) & 0x3F } else { 0x11 | next(mut r) & 0x26 }
+        let words = [32 * pick(mut r, 4), 32 * pick(mut r, 4), 32 * pick(mut r, 8)] // low mark, distance, high mark
+        let marks = [0u32, 1, 2, 0x10][pick(mut r, 4).to_u64()] & (if odd[1] == 0 { 0xFFu32 } else { 0xF })
+        let have = pick(mut r, 32)
+        let elsewhere = if odd[2] == 0 { 32 * pick(mut r, 6) } else { 0 }
+        for c in [a, b] {
+            for k in 0..0x500u64 { put64(c, O_HW + k * 8, 0) }
+            w16(c, 2, ctrl)
+            set_cp32(c, 0x20, fifo)
+            set_cp32(c, 0x24, end)
+            set_cp32(c, 0x2C, words[0])
+            set_cp32(c, 0x30, words[1])
+            set_cp32(c, 0x28, words[2])
+            set_cp32(c, 0x34, wp)
+            set_cp32(c, 0x38, fifo)
+            w32(c, 0x300C, fifo)
+            w32(c, 0x3010, end)
+            w32(c, 0x3014, wp + elsewhere)
+            put(c, H_CAUSE, if (marks & 1) != 0 { INT_CP } else { 0 })
+            put(c, RT_H_IRQ, 0)
+            put(c, RT_MARKS, marks)
+            put64(c, RT_AT, if odd[3] == 0 { 0 } else { 5000 })
+            put(c, G_GATHER, have)
+            for k in 0..16u64 { put(c, G_PIPE + k * 4, k.to_u32() * 0x0101_0101) }
+            for k in 0..128u32 { wr32(c, 0x8000_0000 + fifo + k * 4, 0) }
+            set_msr(c, 0x2032)
+            put(c, O_PC, code)
+            put(c, O_LINK, 0)
+            put64(c, O_CYCLES, 0)
+            put(c, O_SLICE, 9000)
+            put(c, O_DOWN, 9000)
+        }
+        let len = 1 + pick(mut r, 30)
+        set_gpr(a, 31, 0xCC00_8000)
+        for k in 0..len {
+            let v = next(mut r)
+            let size = pick(mut r, 3)
+            set_gpr(a, k, v)
+            wr32(a, code + k * 4, [38u32, 44, 36][size.to_u64()] << 26 | k << 21 | 31 << 16)
+            let n = 1u32 << size
+            if get(b, G_GATHER) + n >= 32 { bursts += 1 }
+            gather(b, v & (0xFFFF_FFFFu32 >> (32 - 8 * n)), n)
+        }
+        wr32(a, code + len * 4, 0x4800_0000)
+        while get(a, O_PC) != code + len * 4 { enter(mut j) }
+        let same = get(a, O_SLICE) == get(b, O_SLICE) && get(a, G_GATHER) == get(b, G_GATHER) && get(a, RT_MARKS) == get(b, RT_MARKS)
+        same = same && get64(a, RT_AT) == get64(b, RT_AT) && get(a, H_CAUSE) == get(b, H_CAUSE) && get(a, RT_H_IRQ) == get(b, RT_H_IRQ)
+        for k in 0..0x40u64 { same = same && get64(a, O_HW + k * 8) == get64(b, O_HW + k * 8) }
+        for k in 0..8u64 { same = same && get(a, O_HW + 0x3000 + k * 4) == get(b, O_HW + 0x3000 + k * 4) }
+        for k in 0..get(b, G_GATHER).to_u64() { same = same && ld8(a.st + G_PIPE + k) == ld8(b.st + G_PIPE + k) }
+        for k in 0..128u32 { same = same && rd32(a, 0x8000_0000 + fifo + k * 4) == rd32(b, 0x8000_0000 + fifo + k * 4) }
+        if !same {
+            std.sys.Stdio.eprintln("round $round, seed $seed: the gather pipe differs")
+            return .None
+        }
+    }
+    .Some(bursts)
 }
