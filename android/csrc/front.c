@@ -10,7 +10,7 @@
 #include <string.h>
 #include <time.h>
 
-extern int32_t gekko_run(const uint8_t *path, size_t, const uint8_t *saves, size_t, const uint8_t *name, size_t, int32_t pal, int32_t renderer, int32_t scale);
+extern int32_t gekko_run(const uint8_t *path, size_t, const uint8_t *saves, size_t, const uint8_t *name, size_t);
 
 // What Java asks for without a game: see `app` in main.blood. The answer comes through front_answer.
 extern void gekko_app(int32_t what, const uint8_t *path, size_t, const uint8_t *data, size_t, int32_t n);
@@ -26,10 +26,11 @@ static int view_w, view_h, moved;  // the size on the screen, and whether it cha
 static uint32_t pads[4][3] = {{1, 0x00808080u, 0x80800000u}};
 // Buttons touched since the machine last looked, so that a tap shorter than a field still counts.
 static uint32_t tapped[4];
-static uint32_t asked;
-static int paused, resting, fast;  // resting: the machine was told that it is paused
+// The hotkeys pressed since then, those that are down, and in the bits above them what else is asked for (input_play.blood).
+enum { QUIT = 56, DISC = 58, WAIT = 61 };
+static uint64_t asked, down;
+static int paused, resting;  // resting: the machine was told that it is paused
 static uint8_t keys[256];
-static int options[4];  // language, component cable, interpreted sound, vertices on the processor
 static int next_disc = -1;  // the file of the disc to change to
 static pthread_t runner;
 static int running;
@@ -42,19 +43,15 @@ static JNIEnv *env_here(void) {
 
 // ---- Called by the machine -------------------------------------------------------------------------
 
-uint32_t front_poll(uint64_t out) {
+uint64_t front_poll(uint64_t out) {
   pthread_mutex_lock(&lock);
-  if (paused && !resting) {
-    resting = 1;
-    pthread_mutex_unlock(&lock);
-    return 128;
-  }
-  while (paused && !(asked & 1)) pthread_cond_wait(&changed, &lock);
+  while (paused && resting && !asked) pthread_cond_wait(&changed, &lock);
   memcpy((void *)out, pads, sizeof pads);
   for (int k = 0; k < 4; k++) ((uint32_t *)out)[k * 3 + 1] |= tapped[k], tapped[k] = 0;
-  uint32_t a = asked | (fast ? 16 : 0);
-  resting = 0;
-  asked &= 1;
+  memcpy((char *)out + sizeof pads, &down, sizeof down);
+  uint64_t a = asked | (uint64_t)paused << WAIT;
+  asked &= 1ull << QUIT;
+  resting = paused;
   pthread_mutex_unlock(&lock);
   return a;
 }
@@ -79,7 +76,6 @@ void front_say(const uint8_t *s, size_t n) {
   (*e)->DeleteLocalRef(e, t);
 }
 
-int32_t front_option(uint32_t k) { return options[k]; }
 int32_t front_disc(void) {
   pthread_mutex_lock(&lock);
   int fd = next_disc;
@@ -231,11 +227,11 @@ int32_t front_pace(uint64_t ns) {
 
 // ---- Called by Java --------------------------------------------------------------------------------
 
-struct job { char *path, *saves, *name; int pal, renderer, scale; };
+struct job { char *path, *saves, *name; };
 static void *run_job(void *p) {
   struct job *j = p;
   env_here();
-  gekko_run((uint8_t *)j->path, strlen(j->path), (uint8_t *)j->saves, strlen(j->saves), (uint8_t *)j->name, strlen(j->name), j->pal, j->renderer, j->scale);
+  gekko_run((uint8_t *)j->path, strlen(j->path), (uint8_t *)j->saves, strlen(j->saves), (uint8_t *)j->name, strlen(j->name));
   (*vm)->DetachCurrentThread(vm);
   return 0;
 }
@@ -245,8 +241,7 @@ static char *text(JNIEnv *e, jstring s) {
   (*e)->ReleaseStringUTFChars(e, s, c);
   return r;
 }
-// `renderer` is 0 for software, 1 for OpenGL and 2 for OpenGL that never waits for the GPU's pictures.
-static void j_start(JNIEnv *e, jobject self, jstring path, jstring saves, jstring name, jboolean pal, jint renderer, jint scale) {
+static void j_start(JNIEnv *e, jobject self, jstring path, jstring saves, jstring name) {
   if (running) return;
   screen = (*e)->NewGlobalRef(e, self);
   jclass k = (*e)->GetObjectClass(e, self);
@@ -255,7 +250,7 @@ static void j_start(JNIEnv *e, jobject self, jstring path, jstring saves, jstrin
   m_want_disc = (*e)->GetMethodID(e, k, "wantDisc", "(I)V");
   m_shape = (*e)->GetMethodID(e, k, "shape", "(F)V");
   struct job *j = malloc(sizeof *j);
-  *j = (struct job){text(e, path), text(e, saves), text(e, name), pal, renderer, scale};
+  *j = (struct job){text(e, path), text(e, saves), text(e, name)};
   pthread_attr_t a;
   pthread_attr_init(&a);
   pthread_attr_setstacksize(&a, 8 << 20);
@@ -263,7 +258,7 @@ static void j_start(JNIEnv *e, jobject self, jstring path, jstring saves, jstrin
 }
 static void j_stop(JNIEnv *e, jobject self) {
   pthread_mutex_lock(&lock);
-  asked |= 1;
+  asked |= 1ull << QUIT;
   pthread_cond_broadcast(&changed);
   pthread_mutex_unlock(&lock);
   if (running) pthread_join(runner, 0);
@@ -291,26 +286,27 @@ static void j_pad(JNIEnv *e, jobject self, jint port, jboolean there, jint hi, j
   tapped[port & 3] |= (uint32_t)hi & 0x1f7f0000u;
   pthread_mutex_unlock(&lock);
 }
-static void j_ask(JNIEnv *e, jobject self, jint what) {
+static void j_keys(JNIEnv *e, jobject self, jlong pressed, jlong held) {
   pthread_mutex_lock(&lock);
-  asked |= (uint32_t)what & ~1u;
+  asked |= (uint64_t)pressed;
+  down = (uint64_t)held;
+  pthread_cond_broadcast(&changed);
   pthread_mutex_unlock(&lock);
 }
 static void j_pause(JNIEnv *e, jobject self, jboolean on) {
   pthread_mutex_lock(&lock);
   paused = on;
+  // Keys that are let go of in a menu say so there.
+  if (on) memset(keys, 0, sizeof keys);
   pthread_cond_broadcast(&changed);
   pthread_mutex_unlock(&lock);
 }
-static void j_key(JNIEnv *e, jobject self, jint scan, jboolean down) { keys[scan & 255] = down; }
-static void j_fast(JNIEnv *e, jobject self, jboolean on) { fast = on; }
-static void j_options(JNIEnv *e, jobject self, jint language, jboolean component, jboolean lle, jboolean vertices) {
-  options[0] = language, options[1] = component, options[2] = lle, options[3] = vertices;
-}
+static void j_key(JNIEnv *e, jobject self, jint scan, jboolean on) { keys[scan & 255] = on; }
 static void j_disc(JNIEnv *e, jobject self, jint fd) {
   pthread_mutex_lock(&lock);
   next_disc = fd;
-  asked |= 64;
+  asked |= 1ull << DISC;
+  pthread_cond_broadcast(&changed);
   pthread_mutex_unlock(&lock);
 }
 static jbyteArray j_call(JNIEnv *e, jclass self, jint what, jstring path, jbyteArray data, jint n) {
@@ -333,10 +329,9 @@ int32_t front_on_load(uint64_t v) {
   JNIEnv *e;
   if ((*vm)->GetEnv(vm, (void **)&e, JNI_VERSION_1_6) != JNI_OK) return -1;
   static const JNINativeMethod m[] = {
-      {"start", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZII)V", j_start}, {"stop", "()V", j_stop},
+      {"start", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V", j_start}, {"stop", "()V", j_stop},
       {"surface", "(Landroid/view/Surface;)V", j_surface}, {"resized", "(II)V", j_resized}, {"pad", "(IZII)V", j_pad},
-      {"ask", "(I)V", j_ask}, {"pause", "(Z)V", j_pause}, {"fast", "(Z)V", j_fast},
-      {"options", "(IZZZ)V", j_options}, {"disc", "(I)V", j_disc}, {"key", "(IZ)V", j_key}};
+      {"keys", "(JJ)V", j_keys}, {"pause", "(Z)V", j_pause}, {"disc", "(I)V", j_disc}, {"key", "(IZ)V", j_key}};
   jclass k = (*e)->FindClass(e, "org/dolphinblood/GameActivity");
   if (!k || (*e)->RegisterNatives(e, k, m, sizeof m / sizeof *m) != 0) return -1;
   static const JNINativeMethod call = {"call", "(ILjava/lang/String;[BI)[B", j_call};
