@@ -290,6 +290,7 @@ fn show(mut j: gekko.Jit, o: Options, cf: gekko.InConfig) -> u8 needs { std.Unsa
     }
     gekko.log_start(c, "${o.saves}/log.txt", "${o.path}, on macOS")
     let screen = open_screen(c, o)
+    gekko.gl_folders(c, "${o.saves}/Load/Textures", "${o.saves}/Dump/Textures", o.path)
     gekko.gl_apply(c, cf)
     let window = screen.window
     let ren = screen.ren

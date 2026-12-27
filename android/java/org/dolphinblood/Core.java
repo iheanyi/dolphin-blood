@@ -114,5 +114,15 @@ class Core {
     static byte[] carry(File old, byte[] fresh) { return call(29, old.getPath(), fresh, 0); }
 
     static String folder(Context c) { return c.getFilesDir() + "/saves"; }
+    /** Texture packs and dumps belong where a computer can reach them, so `saves/Load` and `saves/Dump` lead there. */
+    static void share(Context c) {
+        File out = c.getExternalFilesDir(null);
+        if (out == null) return;
+        new File(folder(c)).mkdirs();
+        for (String s : new String[] { "Load", "Dump" }) {
+            new File(out, s + "/Textures").mkdirs();
+            try { android.system.Os.symlink(out + "/" + s, folder(c) + "/" + s); } catch (android.system.ErrnoException e) { /* It is there already. */ }
+        }
+    }
     private static String[] lines(byte[] b) { return b == null ? new String[0] : new String(b, StandardCharsets.UTF_8).split("\n"); }
 }

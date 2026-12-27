@@ -142,6 +142,7 @@ fn play(path: str, saves: str, name: str) -> i32 needs { std.Unsafe, gekko.Host,
             Front.say(std.bytes.of_str("This device's Vulkan can't be used, so drawing with OpenGL"))
         } else if !ready { Front.say(std.bytes.of_str("This device's GPU can't be used, so drawing without it")) }
     }
+    gekko.gl_folders(c, "$saves/Load/Textures", "$saves/Dump/Textures", name)
     gekko.gl_apply(c, cf)
     if !gekko.gl_alone(c) { gekko.gpu_threads(c, 0) }
     let pads = gekko.Host.zeroed(4096)

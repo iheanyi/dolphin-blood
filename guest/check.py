@@ -339,8 +339,8 @@ else:
 # filtering should make it, and the fourth is a floor that anisotropic filtering makes sharper. The fifth is made for
 # 4:3 and the sixth is the same for 16:9, so showing more of the one's world has to give the other. The seventh is a
 # slanted square in one colour on another, and the ninth shows its depths.
-def scene(r, k, *how):
-    run('--renderer', r, *how, '--shot', os.path.join(tmp, 'nice'), 40 * k + 30, '--fields', 40 * k + 30, dol('nicetest.dol'))
+def scene(r, k, *how, **env):
+    run('--renderer', r, *how, '--shot', os.path.join(tmp, 'nice'), 40 * k + 30, '--fields', 40 * k + 30, dol('nicetest.dol'), **env)
     p = os.path.join(tmp, f'nice{40 * k + 30}.bmp')
     if not os.path.exists(p): return None
     b = open(p, 'rb').read()
@@ -368,6 +368,50 @@ for r in ['gl'] + ['metal'] * (sys.platform == 'darwin') + ['vulkan'] * (scene('
     quarters = {bytes((p * k + q * (4 - k)) // 4 for p, q in zip(a, b)) for k in range(5)}
     deep = colours(scene(r + '-fast', 8, '--msaa', 4))
     report('antialiasing, ' + r, len(flat) == 2 and set(mixed) == quarters and each == mixed and len(deep) == 2, 'the edge is mixed from 4 samples, the depths are not')
+
+# Textures from files. What is dumped has to be what Dolphin dumps: names and texels. Put back as it is, that changes
+# nothing; packs of one colour show that PNG and the compressed kinds are read alike, by the GPU and by us.
+def png(w, h, texels):
+    part = lambda kind, b: struct.pack('>I', len(b)) + kind + b + struct.pack('>I', zlib.crc32(kind + b))
+    rows = b''.join(b'\0' + texels[y * w * 4:(y + 1) * w * 4] for y in range(h))
+    return b'\x89PNG\r\n\x1a\n' + part(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 6, 0, 0, 0)) + part(b'IDAT', zlib.compress(rows)) + part(b'IEND', b'')
+def texels(b):
+    # Of the PNGs we write, whose rows are never filtered.
+    w, h = struct.unpack_from('>II', b, 16)
+    at, rows = 8, b''
+    while at < len(b):
+        n, kind = struct.unpack_from('>I4s', b, at)
+        if kind == b'IDAT': rows += b[at + 8:at + 8 + n]
+        at += n + 12
+    rows = zlib.decompress(rows)
+    return w, h, b''.join(rows[y * (w * 4 + 1) + 1:(y + 1) * (w * 4 + 1)] for y in range(h))
+def dds(w, h, code, block):
+    head = struct.pack('<7I44x2I4s20x5I', 124, 0x81007, h, w, 0, 0, 1, 32, 4, b'DX10' if code else b'DXT1', 0x1000, 0, 0, 0, 0)
+    return b'DDS ' + head + (struct.pack('<5I', code, 3, 0, 1, 0) if code else b'') + block * (((w + 3) // 4) * ((h + 3) // 4))
+def pack(name, make):
+    for f, (w, h, t) in dumped.items():
+        ending, b = make(w, h, t)
+        p = os.path.join(tmp, name, 'ID-nicetest', f[:-4] + ending)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        open(p, 'wb').write(b)
+    return '--textures', os.path.join(tmp, name)
+for r in ['gl'] + ['metal'] * (sys.platform == 'darwin') + ['vulkan'] * (scene('vulkan', 0) is not None):
+    to = os.path.join(tmp, 'dump-' + r)
+    run('--renderer', r + '-fast', '--dump-textures', to, '--fields', 400, dol('nicetest.dol'))
+    to = os.path.join(to, 'ID-nicetest')
+    dumped = {f: texels(open(os.path.join(to, f), 'rb').read()) for f in sorted(os.listdir(to))} if os.path.isdir(to) else {}
+    report('dumped textures, ' + r, ''.join(f'{f} {hashlib.sha256(t[2]).hexdigest()}\n' for f, t in dumped.items()) == open(dol('ref/textures.txt')).read(), f'{len(dumped)} files as Dolphin writes them')
+    same = pack('same', lambda w, h, t: ('.png', png(w, h, t)))
+    red = pack('red', lambda w, h, t: ('.png', png(w, h, b'\xff\0\0\xff' * (w * h))))
+    bc1 = pack('bc1', lambda w, h, t: ('.dds', dds(w, h, 0, struct.pack('<HHI', 0xF800, 0xF800, 0))))
+    # The seventh kind keeps the lowest bit of a colour for all four parts at once, so red comes with a trace of the rest.
+    near = pack('near', lambda w, h, t: ('.png', png(w, h, b'\xff\1\1\xff' * (w * h))))
+    bc7 = pack('bc7', lambda w, h, t: ('.dds', dds(w, h, 98, (0x40 | 0x3FFF << 7 | 0x3FFF << 49 | 3 << 63).to_bytes(16, 'little'))))
+    bad = pack('bad', lambda w, h, t: ('.png', png(w, h, t)[:60]))
+    own = scene(r + '-fast', 3)
+    show = lambda p, how='wait': scene(r + '-fast', 3, *p, GEKKO_TEXTURES=how)
+    a, b = show(red), show(near)
+    report('texture packs, ' + r, own is not None and show(same) == show(bad) == own != a != b and show(bc1) == show(bc1, 'unpack') == a and show(bc7) == show(bc7, 'unpack') == b, 'PNG and compressed ones, unpacked by the GPU or by us')
 
 for n in 'mp3player', 'oggplayer', 'modplay':
     wav = os.path.join(tmp, n + '.wav')

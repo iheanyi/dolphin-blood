@@ -193,6 +193,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let slow: u32 = 0 // 32 to have the processor transform vertices
     let window = (0i32, 0i32) // size of the hardware renderers' pictures, if not 640 x 480 times the scale
     let programs = ""
+    let packs = ""
+    let dumps = ""
     let fields: u32 = 0
     let shot = ""
     let splash = ""
@@ -288,6 +290,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         }
         if args[k] == "--programs" && k + 1 < args.len() {
             programs = args[k + 1].clone()
+            k += 2
+            continue
+        }
+        if (args[k] == "--textures" || args[k] == "--dump-textures") && k + 1 < args.len() {
+            if args[k] == "--textures" { packs = args[k + 1].clone() } else { dumps = args[k + 1].clone() }
+            let _ = in_told(mut told, "Video_Settings.${if args[k] == "--textures" { "Hires" } else { "Dump" }}Textures=True")
             k += 2
             continue
         }
@@ -459,7 +467,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     if games.len() != 0 { return 0 }
     if in_number(in_run(told), "Core.FallbackRegion") == 2 { pal = true }
     if path == "" {
-        std.sys.Stdio.eprintln("usage: gekko [--interp] [--mmu] [--pal] [--component] [--language 0-5] [--set NAME=VALUE]... [--list-settings] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--folder-a DIR] [--folder-b DIR] [--folder-image FILE] [--device NAME VALUE]... [--keys USB,...] [--mic FILE] [--sram FILE] [--import-save FILE.gci]... [--export-saves PREFIX] [--disc2 FILE] [--cheats FILE.ini] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--renderer software|gl|gl-fast|both|vulkan|vulkan-fast|vulkan-both|metal|metal-fast|metal-both|metal-both-fast] [--scale N] [--window W H] [--vertices gpu|cpu] $GL_OPTIONS [--programs DIR] [--hash] [--dsp hle|lle] [--resets N] [--about] [--game ID[rREVISION]]... [--lockstep BLOCKS] [--fuzz ROUNDS SEED] [--fuzz-vertices ROUNDS SEED] FILE")
+        std.sys.Stdio.eprintln("usage: gekko [--interp] [--mmu] [--pal] [--component] [--language 0-5] [--set NAME=VALUE]... [--list-settings] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--folder-a DIR] [--folder-b DIR] [--folder-image FILE] [--device NAME VALUE]... [--keys USB,...] [--mic FILE] [--sram FILE] [--import-save FILE.gci]... [--export-saves PREFIX] [--disc2 FILE] [--cheats FILE.ini] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--renderer software|gl|gl-fast|both|vulkan|vulkan-fast|vulkan-both|metal|metal-fast|metal-both|metal-both-fast] [--scale N] [--window W H] [--vertices gpu|cpu] $GL_OPTIONS [--textures DIR] [--dump-textures DIR] [--programs DIR] [--hash] [--dsp hle|lle] [--resets N] [--about] [--game ID[rREVISION]]... [--lockstep BLOCKS] [--fuzz ROUNDS SEED] [--fuzz-vertices ROUNDS SEED] FILE")
         return 2
     }
     if about {
@@ -504,6 +512,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                     std.sys.Stdio.eprintln("no usable ${if metal { "Metal" } else if vulkan { "Vulkan" } else { "OpenGL" }}")
                     return 1
                 }
+                gl_folders(c, packs, dumps, path)
                 gl_apply(c, in_run(told))
             }
             // Test programs end with a software reset; `resets` of them are gone through before that.

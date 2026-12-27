@@ -9,7 +9,7 @@
 namespace gekko
 
 const GL_METAL: u64 = 80 // in the hardware renderer's block: host address of the block below, or 0 for OpenGL
-const MT_SIZE: u64 = 0x28_0000
+const MT_SIZE: u64 = MT_IMAGES + GLP_IMAGES * 32
 
 const MT_DEVICE: u64 = 0
 const MT_QUEUE: u64 = 8
@@ -66,7 +66,7 @@ const MT_ENDS: u64 = 0x600 // u64 x 64: MT_AT when each command buffer was hande
 const MT_BUFFERS: u64 = 0xA00 // u64 x 64: the ones the GPU may still be busy with
 const MT_TESTS: u64 = 0x800 // u64 x 32: depth states
 const MT_SAMPLERS: u64 = 0x1000 // word u64, object u64
-const MT_IMAGES: u64 = 0x5000 // texture u64, width, height, levels u32, number of the command buffer that last used it u64
+const MT_IMAGES: u64 = 0x28_0000 // texture u64, width, height, levels u32, number of the command buffer that last used it u64
 const MT_GROUPS: u64 = 0x2_7000 // u8 for each count: which group it is for
 const MT_FUNCS: u64 = 0x2_8000 // vertex and fragment function u64 of each program
 const MT_TRASH: u64 = 0x3_8000 // object u64, last command buffer using it u64
@@ -133,6 +133,7 @@ fn mtl_open(g: u64, scale: u32, dir: [u8]) -> u32 needs { std.Unsafe, Host, Pool
     st64(g + GL_METAL, m)
     st32(g + GL_SHARPEST, 4)
     let d = mtl_id(device)
+    st32(g + GL_BLOCKS, (if Pool.mtl_can_blocks(d) { 3 } else { 0 }) | 16384 << 8)
     let many = ld32(g + GL_SAMPLES)
     while many > 1 && !Pool.mtl_can_samples(d, many.to_u64()) { many /= 2 }
     st32(g + GL_SAMPLES, many)
@@ -595,6 +596,25 @@ fn mtl_image(g: u64, n: u32, w: u32, h: u32, most: u32, pixels: u64) needs { std
         let lw = (w >> l).to_u64() + 1
         Pool.mtl_replace(t, MtlArea { x: 0, y: 0, z: 0, w: lw, h: (h >> l).to_u64() + 1, d: 1 }, l.to_u64(), pixels + ld32(pixels + l.to_u64() * 4).to_u64() * 4, lw * 4)
     }
+}
+
+/// As `vk_or_picture` and `vk_or_piece`.
+fn mtl_picture(g: u64, n: u32, w: u32, h: u32, more: u32, kind: u32) -> bool needs { std.Unsafe, Pool } {
+    let m = ld64(g + GL_METAL)
+    let i = m + MT_IMAGES + n.to_u64() * 32
+    mtl_throw(m, ld64(i))
+    st64(i, 0)
+    if w == 0 { return true }
+    let pool = Pool.mtl_pool()
+    st64(i, mtl_texture(m, [MTL_RGBA8, 130, 132, 134, 152][kind.to_u64()], w.to_u64(), h.to_u64(), more, MTL_READ, MTL_SHARED))
+    Pool.mtl_unpool(pool)
+    ld64(i) != 0
+}
+@overflow(wrap)
+fn mtl_piece(g: u64, n: u32, l: u32, w: u32, h: u32, kind: u32, y: u32, rows: u32, from: u64) needs { std.Unsafe, Pool } {
+    let tall: u32 = if kind == GLP_RGBA { 1 } else { 4 }
+    let t = mtl_id(ld64(ld64(g + GL_METAL) + MT_IMAGES + n.to_u64() * 32))
+    Pool.mtl_replace(t, MtlArea { x: 0, y: (y * tall).to_u64(), z: 0, w: w.to_u64(), h: std.num.min(rows * tall, h - y * tall).to_u64(), d: 1 }, l.to_u64(), from, glp_row(kind, w))
 }
 
 // ---- Programs ---------------------------------------------------------------------------------------

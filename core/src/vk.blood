@@ -61,6 +61,7 @@ const VKO_RETIRED: u64 = 0x300 // u64 slots the GPU has finished
 const VKO_ACROSS: u64 = 0x318 // f32: width of the window over its height, once known
 const VKO_MANY: u64 = 0x31C // u32: samples of each pixel of the framebuffer
 const VKO_EACH: u64 = 0x320 // u32: work out the colour for each of them
+const VKO_KNOWN: u64 = 0x324 // u32: as GL_BLOCKS
 const VKO_SHARPEST: u64 = 0x314 // u32: power of two of samples an anisotropic sampler may take
 const VKO_DIR: u64 = 0x400
 const VKO_REC: u64 = 0x800 // what vkplay.blood remembers
@@ -73,7 +74,6 @@ const VKO_PIPE: u64 = 0x64_0000
 const VKO_RINGS: u64 = 0x7C_0000
 const VKO_RING: u64 = 0x84_0000 // u64 tail of each
 const VKO_TABLE: u64 = 0x86_0000 // u32 x 0x1_0000: pipelines + 1, by hash
-const VKO_IMAGES: u64 = 0x8A_0000
 const VKO_FREE: u64 = 0x8F_0000
 const VKO_BLOCKS: u64 = 0x91_0000
 const VKO_HOLES: u64 = 0x91_4000
@@ -81,7 +81,8 @@ const VKO_SAMPLERS: u64 = 0x93_0000
 const VKO_SETS: u64 = 0x93_4000
 const VKO_DESK: u64 = 0x94_0000 // 256 KiB for each worker
 const VKO_PROG: u64 = 0xA0_0000
-const VKO_SIZE: u64 = VKO_PROG + VK_MOST_PROGS.to_u64() * VK_PROG_SIZE
+const VKO_IMAGES: u64 = VKO_PROG + VK_MOST_PROGS.to_u64() * VK_PROG_SIZE
+const VKO_SIZE: u64 = VKO_IMAGES + GLP_IMAGES * VKE_SIZE
 
 // What this device is used with.
 const VKU_ORDERED: u32 = 1 // reads the framebuffer through VK_EXT_rasterization_order_attachment_access
@@ -402,6 +403,7 @@ fn vk_open(g: u64, scale: u32, fast: bool, dir: [u8]) -> u32 needs { std.Unsafe,
     let _ = Pool.vk_threads(std.ffi.CFn.raw(PoolSym.vk_work()), v, 0, count)
     st64(g + GL_VK, v)
     st32(g + GL_SHARPEST, ld32(v + VKO_SHARPEST))
+    st32(g + GL_BLOCKS, ld32(v + VKO_KNOWN))
     st32(g + GL_SAMPLES, ld32(v + VKO_MANY))
     st32(g + GL_EACH, ld32(v + VKO_EACH))
     ld32(v + VKO_CAPS)
@@ -510,6 +512,8 @@ fn vk_device(v: u64, t: u64, scale: u32, fast: bool) -> bool needs { std.Unsafe,
     let clamp = ld32(feature + 11 * 4) != 0 && !vk_wish(v, "noclamp")
     let exact = ld32(feature + 23 * 4) != 0
     let sharp = ld32(feature + 19 * 4) != 0
+    let blocks = ld32(feature + 22 * 4) != 0
+    st32(v + VKO_KNOWN, (if blocks { 3 } else { 0 }) | std.num.min(ld32(limits + 4), 16384) << 8)
     // What `glvertex.blood` needs. Everyone has to allow these numbers, but asking is cheap.
     let room = ld32(limits + 24).to_u64() >= VK_NUMBERS && ld32(limits + 128) >= 16 && ld32(limits + 144) >= 64 && ld32(limits + 200) >= 64
     let clip = ld32(feature + 37 * 4) != 0 && ld32(limits + 428) >= 2 && !vk_wish(v, "noclip")
@@ -535,6 +539,7 @@ fn vk_device(v: u64, t: u64, scale: u32, fast: bool) -> bool needs { std.Unsafe,
     st32(feature + 8 * 4, if logic { 1 } else { 0 })
     st32(feature + 11 * 4, if clamp { 1 } else { 0 })
     st32(feature + 19 * 4, if sharp { 1 } else { 0 })
+    st32(feature + 22 * 4, if blocks { 1 } else { 0 })
     st32(feature + 23 * 4, if exact { 1 } else { 0 })
     st32(feature + 37 * 4, if hard { 1 } else { 0 })
     st32(f + 0x214, 0)

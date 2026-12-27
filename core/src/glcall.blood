@@ -83,7 +83,8 @@ const GLX_CULL_FACE: u64 = 560
 const GLX_ELEMENTS: u64 = 568
 const GLX_BLIT: u64 = 0x2A8 // after those of EGL
 const GLX_SAMPLED: u64 = 0x2B0
-const GLX_NAMES: [(u64, str); 74] = [
+const GLX_BLOCKS: u64 = 0x2B8
+const GLX_NAMES: [(u64, str); 75] = [
     (GLX_ACTIVE_TEXTURE, "ActiveTexture"), (GLX_ATTACH_SHADER, "AttachShader"), (GLX_BEGIN_QUERY, "BeginQuery"),
     (GLX_BIND_BUFFER, "BindBuffer"), (GLX_BIND_BUFFER_RANGE, "BindBufferRange"), (GLX_BIND_FRAMEBUFFER, "BindFramebuffer"),
     (GLX_BIND_SAMPLER, "BindSampler"), (GLX_BIND_TEXTURE, "BindTexture"), (GLX_BIND_VERTEX_ARRAY, "BindVertexArray"),
@@ -108,7 +109,7 @@ const GLX_NAMES: [(u64, str); 74] = [
     (GLX_VIEWPORT, "Viewport"), (GLX_LOGIC_OP, "LogicOp"), (GLX_TEXTURE_BARRIER, "TextureBarrierNV"),
     (GLX_GET_BINARY, "GetProgramBinary"), (GLX_BINARY, "ProgramBinary"), (GLX_PROGRAM_PARAMETER, "ProgramParameteri"),
     (GLX_CULL_FACE, "CullFace"), (GLX_ELEMENTS, "DrawElementsBaseVertex"),
-    (GLX_BLIT, "BlitFramebuffer"), (GLX_SAMPLED, "TexImage2DMultisample"),
+    (GLX_BLIT, "BlitFramebuffer"), (GLX_SAMPLED, "TexImage2DMultisample"), (GLX_BLOCKS, "CompressedTexImage2D"),
 ]
 // EGL: the same, found by `glx_open_egl`.
 const GLX_EGL: u64 = 0x240

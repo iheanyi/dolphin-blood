@@ -87,7 +87,7 @@ const GLD_SET: u64 = 0xD00 // what the last batch left set, by GLT_..., NONE if 
 const GLD_SENT: u64 = 0xE00 // the numbers in block U
 const GLD_DIR: u64 = 0x2000 // the directory programs are saved in
 const GLD_SAMPLERS: u64 = 0x3000 // word and object, 1024 times
-const GLD_IMAGES: u64 = 0x5000 // object, size, levels. Those from C_WAYS on are copies of the framebuffer
+const GLD_IMAGES: u64 = 0xE4_0000 // object, size, levels. Those from C_WAYS on are copies of the framebuffer
 const GLD_HARD: u64 = 0x1_8000 // vertex arrays by the layouts of `glvertex.blood`
 const GLD_PROGRAMS: u64 = 0x2_0000 // object and where its `at` is
 const GLD_MOST: u32 = 0x1_0000
@@ -96,7 +96,7 @@ const GLD_FETCHED: u64 = 0x34_0000 // colour and depth, for comparing
 const GLD_TEXT: u64 = 0x60_0000 // shaders and compiled programs on their way
 const GLD_TEXT_ROOM: u64 = 0x80_0000
 const GLD_ATS: u64 = 0xE0_0000 // each program's `at`, as the scissor offset x | y << 15 | 1 << 31
-const GLD_SIZE: u64 = 0xE4_0000
+const GLD_SIZE: u64 = GLD_IMAGES + GLP_IMAGES * 16
 
 const GLT_FRAME: u64 = 0
 const GLT_VIEW: u64 = 1
@@ -488,6 +488,12 @@ fn glx_open(g: u64, how: u32, times: u32, dir: [u8]) -> u32 needs { std.Unsafe, 
     st32(d + GLD_CAPS, caps)
     // GL_MAX_TEXTURE_MAX_ANISOTROPY
     if glx_has(d, "GL_EXT_texture_filter_anisotropic") { st32(g + GL_SHARPEST, gl_power(glx_integer(d, 0x84FF))) }
+    let blocks: u32 = 0
+    if ld64(d + GLX_BLOCKS) != 0 {
+        if glx_has(d, "GL_EXT_texture_compression_s3tc") { blocks |= 1 }
+        if glx_has(d, "GL_ARB_texture_compression_bptc") || glx_has(d, "GL_EXT_texture_compression_bptc") { blocks |= 2 }
+    }
+    st32(g + GL_BLOCKS, blocks | std.num.min(glx_integer(d, 0x0D33), 16384) << 8)
     let scale = std.num.clamp(times, 1, 8)
     let most = glx_integer(d, 0x0D33)
     while scale > 1 && 640 * scale > most { scale -= 1 }
@@ -576,6 +582,33 @@ fn glx_image(g: u64, n: u32, w: u32, h: u32, more: u32, pixels: u64) needs { std
     glx_bind(d, 0, ld32(m), ld32(d + GLD_PLAIN))
     glx1(d, GLX_ACTIVE_TEXTURE, GLE_TEXTURE0)
     for l in 0..levels + 1 { glx_tex_fill(d, l.to_i32(), (w >> l).to_i32() + 1, (h >> l).to_i32() + 1, pixels + ld32(pixels + l.to_u64() * 4).to_u64() * 4) }
+}
+
+/// As `vk_or_picture`, and `vk_or_piece` for whole levels.
+@overflow(wrap)
+fn glx_own(g: u64, n: u32, w: u32, more: u32) -> bool needs { std.Unsafe, Pool } {
+    let d = ld64(g + GL_GLX)
+    let m = glx_at(d, n)
+    if ld32(m) != 0 {
+        for k in 0..9u64 { if ld32(d + GLD_NOW_TEX + k * 4) == ld32(m) { st32(d + GLD_NOW_TEX + k * 4, NONE) } }
+        Pool.glx_1p(ld64(d + GLX_DELETE_TEXTURES), 1, m)
+        st32(m, 0)
+    }
+    if w == 0 { return true }
+    st32(m, glx_make(d, GLX_GEN_TEXTURES))
+    glx_bind(d, 0, ld32(m), ld32(d + GLD_PLAIN))
+    glx1(d, GLX_ACTIVE_TEXTURE, GLE_TEXTURE0)
+    glx3(d, GLX_TEX_PARAMETER, GLE_TEXTURE, GLE_MAX_LEVEL, more)
+    true
+}
+@overflow(wrap)
+fn glx_level(g: u64, n: u32, l: u32, w: u32, h: u32, kind: u32, from: u64) needs { std.Unsafe, Pool } {
+    let d = ld64(g + GL_GLX)
+    glx_bind(d, 0, ld32(glx_at(d, n)), ld32(d + GLD_PLAIN))
+    glx1(d, GLX_ACTIVE_TEXTURE, GLE_TEXTURE0)
+    if kind == GLP_RGBA { glx_tex_image(d, l.to_i32(), GLE_RGBA8, w.to_i32(), h.to_i32(), GLE_RGBA, GLE_BYTE, from) } else {
+        Pool.glx_blocks(ld64(d + GLX_BLOCKS), GLE_TEXTURE, l.to_i32(), [0u32, 0x83F1, 0x83F2, 0x83F3, 0x8E8C][kind.to_u64()], w.to_i32(), h.to_i32(), 0, (glp_row(kind, w) * glp_rows(kind, h).to_u64()).to_i32(), from)
+    }
 }
 
 /// Samplers by the packed word `gl.blood` makes: wrap s and t, magnify, minify, between levels, least and

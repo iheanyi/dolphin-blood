@@ -55,6 +55,9 @@ pub extern service Pool {
     fn glx_file(path: [u8]) -> u64 = "host_file_map";
     fn glx_file_size() -> u64 = "host_file_size";
     fn glx_unmap(p: u64, n: u64) -> i32 = "munmap";
+    fn glp_zeroed(n: u64) -> u64 = "host_zeroed";
+    fn glp_copy_out(@ptr mut to: [u8], from: u64, n: u64) -> u64 = "memcpy";
+    fn glp_system(what: i32) -> i64 = "sysconf";
     fn glx_save(path: [u8], bytes: u64, n: u64) -> i32 = "host_file_write";
     fn glx_save_bytes(path: [u8], bytes: [u8]) -> i32 = "host_file_write";
     @indirect fn glx_0(f: u64);
@@ -83,6 +86,7 @@ pub extern service Pool {
     @indirect fn glx_elements(f: u64, kind: u32, n: i32, wide: u32, at: u64, first: i32);
     @indirect fn glx_read(f: u64, x: i32, y: i32, w: i32, h: i32, format: u32, kind: u32, to: u64);
     @indirect fn glx_texels(f: u64, target: u32, level: i32, a: i32, b: i32, c: i32, d: i32, e: u32, kind: u32, from: u64);
+    @indirect fn glx_blocks(f: u64, target: u32, level: i32, kind: u32, w: i32, h: i32, border: i32, n: i32, from: u64);
     @indirect fn glx_binary(f: u64, program: u32, room: i32, n: u64, format: u64, to: u64);
     @indirect fn glx_from_binary(f: u64, program: u32, format: u32, from: u64, n: i32);
     // EGL, CGL and Android's log.
@@ -131,6 +135,7 @@ pub extern service Pool {
     @target(os: "macos") @objc("setResolveTexture:") fn mtl_set_resolve(o: MtlId, t: u64)
     @target(os: "macos") @objc("setDepthResolveFilter:") fn mtl_set_resolve_depth(o: MtlId, how: u64)
     @target(os: "macos") @objc("supportsTextureSampleCount:") fn mtl_can_samples(o: MtlId, n: u64) -> bool
+    @target(os: "macos") @objc("supportsBCTextureCompression") fn mtl_can_blocks(o: MtlId) -> bool
     @target(os: "macos") @objc("setTextureType:") fn mtl_set_kind(o: MtlId, v: u64)
     @target(os: "macos") @objc("setSampleCount:") fn mtl_set_samples(o: MtlId, n: u64)
     @target(os: "macos") @objc("setRasterSampleCount:") fn mtl_set_raster(o: MtlId, n: u64)
@@ -212,6 +217,7 @@ pub extern service PoolSym {
     // Vulkan's threads and its validation.
     @c_symbol("gekko_vk_play") fn vk_play() -> std.ffi.CFn<fn(u64, u64, u32, u32)>;
     @c_symbol("gekko_vk_work") fn vk_work() -> std.ffi.CFn<fn(u64, u64, u32, u32)>;
+    @c_symbol("gekko_glp_work") fn glp_work() -> std.ffi.CFn<fn(u64, u64, u32, u32)>;
     @c_symbol("gekko_vk_says") fn vk_says() -> std.ffi.CFn<fn(u32, u32, u64, u64) -> u32>;
 }
 

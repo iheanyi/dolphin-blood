@@ -228,7 +228,7 @@ fn gl_program(g: u64, k: u64) -> u32 needs { std.Unsafe, Pool } {
 
 /// Fills in the key with everything the program depends on and nothing else.
 @overflow(wrap)
-fn gl_key(c: Cpu, k: u64) needs { std.Unsafe } {
+fn gl_key(c: Cpu, k: u64) needs { std.Unsafe, Pool } {
     let g = get64(c, GL_AT)
     let gen = bp(c, 0)
     let ntex = std.num.min(gen & 15, 8)
@@ -304,7 +304,7 @@ fn gl_key(c: Cpu, k: u64) needs { std.Unsafe } {
         let kept = ld32(u + T_IMAGE) >= C_WAYS.to_u32()
         // Hardware can only do sizes and wraps that it agrees with the console about.
         let odd = odd_w && ((m & 3) == 1 || (m & 3) == 2) || odd_h && ((m >> 2 & 3) == 1 || (m >> 2 & 3) == 2) || (odd_w || odd_h) && mip != 0
-        let fast = ld32(g + GL_FAST) != 0 && !odd && pg_on(c, PG_FAST_SAMPLING) || kept
+        let fast = ld32(g + GL_FAST) != 0 && !odd && pg_on(c, PG_FAST_SAMPLING) || kept || glp_of(g, u) != 0
         gl_put(k, GLK_UNIT + i.to_u64(), m & 15 | (m >> 8 & 1) << 8 | gl_filter(c, g, u, fast) | (if fast { 0x1200 } else { 0x1000 }))
     }
 }
@@ -312,7 +312,7 @@ fn gl_key(c: Cpu, k: u64) needs { std.Unsafe } {
 /// The parts of the pipeline that aren't programmable. Also finishes the key, since blending is shared
 /// between the program and OpenGL.
 @overflow(wrap)
-fn gl_fixed(c: Cpu, g: u64, k: u64, n: u64) needs { std.Unsafe } {
+fn gl_fixed(c: Cpu, g: u64, k: u64, n: u64) needs { std.Unsafe, Pool } {
     let gen = gl_get(k, GLK_GEN)
     let caps = ld32(g + GL_CAPS)
     let zm = bp(c, 0x40)
@@ -324,7 +324,8 @@ fn gl_fixed(c: Cpu, g: u64, k: u64, n: u64) needs { std.Unsafe } {
         let v = gl_get(k, GLK_UNIT + i.to_u64())
         if v == 0 { continue }
         let o = GLR_TEX + (i * 2).to_u64()
-        gl_put(n, o, ld32(tex_unit(c, i) + T_IMAGE) + 1)
+        let own = glp_of(g, tex_unit(c, i))
+        gl_put(n, o, if own != 0 { glp_image(g, own) } else { ld32(tex_unit(c, i) + T_IMAGE) } + 1)
         // Without mipmaps a unit may still filter differently near and far.
         let mips: u32 = match v >> 6 & 3 {
             0 => 0,
@@ -336,6 +337,7 @@ fn gl_fixed(c: Cpu, g: u64, k: u64, n: u64) needs { std.Unsafe } {
         if (v & 0x2000) != 0 {
             let t = ld32(tex_unit(c, i) + T_LODS)
             if mips != 0 { lim = std.num.min(t & 255, t >> 8 & 255) | t & 0xFF00 }
+            if own != 0 { lim |= 0xFF00 }
             lim |= gl_sharp(g) << 16
         }
         gl_put(n, o + 1, if (v & 0x200) != 0 { v & 63 | mips << 6 | lim << 8 } else { 1 << 31 })
@@ -454,7 +456,7 @@ fn gl_logic(n: u64, op: u32) needs { std.Unsafe } {
 
 /// The numbers a program works with. Those its key says it ignores stay 0, so they don't end a batch.
 @overflow(wrap)
-fn gl_numbers(c: Cpu, k: u64, u: u64) needs { std.Unsafe } {
+fn gl_numbers(c: Cpu, k: u64, u: u64) needs { std.Unsafe, Pool } {
     for i in 0..32u64 { gl_put(u, GLU_REG * 4 + i, get(c, G_TEVC + i * 4)) }
     let m = GLU_MISC * 4
     let at = bp(c, 0xF3)
@@ -513,6 +515,15 @@ fn gl_numbers(c: Cpu, k: u64, u: u64) needs { std.Unsafe } {
         }
         if (v >> 10 & 3) == 0 {
             let lim = ld32(t + T_LODS)
+            let own = glp_of(get64(c, GL_AT), t)
+            if own != 0 {
+                // Past what the game knows there may be more levels, even where it has none.
+                let mips = (ld32(t + T_MODE) >> 5 & 3) != 0
+                let bias = if mips { (sbits(ld32(t + T_MODE), 9, 8) >> 1).to_u32() } else { 0 }
+                gl_put(u, o + 2, bias + glp_lod(get64(c, GL_AT), own, ld32(t + T_W) + 1, ld32(t + T_H) + 1, mips))
+                gl_put(u, o + 3, (if mips { lim & 255 } else { 0 }) | 0xFF00 | glp_more(own) << 16)
+                continue
+            }
             gl_put(u, o + 2, (sbits(ld32(t + T_MODE), 9, 8) >> 1).to_u32() + pg_lod(t, ld32(get64(c, GL_AT) + GL_SCALE)))
             let most = std.num.max(lim & 255, lim >> 8 & 255) / 16 + 1
             let end = gl_last(ld32(t + T_W), ld32(t + T_H), most)
@@ -752,7 +763,10 @@ fn gl_copy(c: Cpu, v: u32, left: i32, top: i32, right: i32, bottom: i32, stride:
     let screen = (v >> 14 & 1) != 0
     gl_flush(c)
     let old = ld32(g + GL_BOXING)
-    if screen { gl_wide_frame(c, g) }
+    if screen {
+        gl_wide_frame(c, g)
+        glp_field(c, g)
+    }
     if screen && old != 0 {
         st32(g + GL_BOXING, old - 1)
         if old == 1 { gx_dirty(c) }

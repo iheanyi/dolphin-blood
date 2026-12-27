@@ -19,6 +19,8 @@ const VKC_START: u32 = 12 // w, h, GL_SHAPE
 const VKC_SHOW: u32 = 13 // image, top, bottom, of, lines of texels or 0 if not YUYV, their width
 const VKC_PRESENT: u32 = 14
 const VKC_READ: u32 = 15
+const VKC_OWN: u32 = 16 // image, w, h, further levels, kind of a picture from a file, entry at 10. Without a size it goes
+const VKC_PIECE: u32 = 17 // of the last of those made: level, w, h, first row, where from, whether it is the last
 
 // Images past those of the texture cache and the copies.
 const VKI_COLOR: u64 = 4352 // two halves, for conversions
@@ -53,6 +55,7 @@ const VKK_READ: u32 = 4
 const VKK_SHOWN: u32 = 5
 const VKK_MANY: u32 = 6
 const VKK_DEEP: u32 = 7
+const VKK_OWN: u32 = 8 // pictures from files, by the kinds of `glfile.blood`
 
 // What the recording thread remembers, from VKO_REC.
 const VKR_CB: u64 = 0
@@ -87,6 +90,9 @@ const VKR_AT: u64 = 0x250 // the picture's rectangle in it
 const VKR_SHOW: u64 = 0x260 // pipelines for the window
 const VKR_SHOWS: u64 = 0x268 // pictures presented
 const VKR_DEEP: u64 = 0x26C // the pipeline that makes VKI_DEEP
+const VKR_FILL: u64 = 0x270 // u64 the picture from a file that is being filled, and its levels
+const VKR_LEVELS: u64 = 0x278
+const VKR_OWNED: u64 = 0x27C // u32 of those that wait to be destroyed
 const VKR_WORDS: u64 = 0x280
 const VKR_PUSH: u64 = 0x2C0
 const VKR_POOL: u64 = 0x2F0
@@ -148,15 +154,15 @@ fn vk_new_image(v: u64, t: u64, e: u64, w: u32, h: u32, levels: u32, kind: u32) 
     st32(e + VKE_SHAPE, w | h << 16)
     st32(e + VKE_KIND, levels | kind << 8)
     let deep = kind == VKK_DEPTH
-    let format: u32 = if deep { 126 } else if kind == VKK_DEEP { 100 } else { 37 }
-    let usage = match kind {
+    let format: u32 = if deep { 126 } else if kind == VKK_DEEP { 100 } else if kind > VKK_OWN { [133u32, 135, 137, 145][(kind - VKK_OWN - 1).to_u64()] } else { 37 }
+    let usage = if kind >= VKK_OWN { 2 | 4 } else { match kind {
         VKK_TEXTURE => 2 | 4,
         VKK_COPY | VKK_DEEP => 4 | 16,
         VKK_MANY => 16,
         VKK_COLOR => 4 | 16 | (if (ld32(v + VKO_CAPS) & GLC_FETCH) != 0 { 128 } else { 0 }),
         VKK_DEPTH => 4 | 32,
         _ => 1 | 16,
-    }
+    } }
     let image = vk_make(v, VKF_IMAGE, vk_put(t, [14, 0, vk_two(0, 1), vk_two(format, w), vk_two(h, 1), vk_two(levels + 1, 1), vk_two(if deep || kind == VKK_MANY { ld32(v + VKO_MANY) } else { 1 }, 0), usage, 0, 0, 0]))
     if image == 0 { return false }
     st64(e, image)
@@ -209,7 +215,28 @@ fn vk_part_with(v: u64, t: u64, e: u64) needs { std.Unsafe, Pool } {
     st64(e + VKE_LAST, serial)
     blit(to, e, VKE_SIZE.to_u32())
     st32(r + VKR_FREE, ld32(r + VKR_FREE) + 1)
+    if ld32(e + VKE_KIND) >> 8 >= VKK_OWN { st32(r + VKR_OWNED, ld32(r + VKR_OWNED) + 1) }
     st64(e, 0)
+}
+/// Destroys pictures from files that went, since they are large and seldom alike.
+@overflow(wrap)
+fn vk_lose_owned(v: u64) needs { std.Unsafe, Pool } {
+    let r = v + VKO_REC
+    let kept: u32 = 0
+    st32(r + VKR_OWNED, 0)
+    for k in 0..ld32(r + VKR_FREE).to_u64() {
+        let o = v + VKO_FREE + k * VKE_SIZE
+        if ld32(o + VKE_KIND) >> 8 >= VKK_OWN {
+            if ld64(o + VKE_LAST) + VK_SLOTS <= ld64(r + VKR_SERIAL) {
+                vk_lose(v, o)
+                continue
+            }
+            st32(r + VKR_OWNED, ld32(r + VKR_OWNED) + 1)
+        }
+        if kept.to_u64() != k { blit(v + VKO_FREE + kept.to_u64() * VKE_SIZE, o, VKE_SIZE.to_u32()) }
+        kept += 1
+    }
+    st32(r + VKR_FREE, kept)
 }
 /// Destroys an image the GPU no longer uses, but keeps its memory for others.
 @overflow(wrap)
@@ -221,6 +248,16 @@ fn vk_lose(v: u64, e: u64) needs { std.Unsafe, Pool } {
     st64(e, 0)
     let r = v + VKO_REC
     let n = ld32(r + VKR_HOLES).to_u64()
+    if ld64(e + VKE_BYTES) > 0x80_0000 {
+        // Nothing else is in this memory.
+        for k in 0..ld32(r + VKR_BLOCKS).to_u64() {
+            if ld64(v + VKO_BLOCKS + k * 32) != ld64(e + VKE_MEMORY) { continue }
+            vk_drop(v, VKF_FREE, ld64(e + VKE_MEMORY))
+            st32(r + VKR_BLOCKS, ld32(r + VKR_BLOCKS) - 1)
+            blit(v + VKO_BLOCKS + k * 32, v + VKO_BLOCKS + ld32(r + VKR_BLOCKS).to_u64() * 32, 32)
+            return
+        }
+    }
     if n == 3584 { return }
     let kind: u64 = 0
     for k in 0..ld32(r + VKR_BLOCKS).to_u64() { if ld64(v + VKO_BLOCKS + k * 32) == ld64(e + VKE_MEMORY) { kind = ld64(v + VKO_BLOCKS + k * 32 + 24) } }
@@ -354,7 +391,7 @@ fn vk_enter_efb(v: u64, t: u64, p: u64, end: u64) needs { std.Unsafe, Pool } {
         } else if k == VKC_CLEAR {
             vk_widen(a, ld32(o + 8).to_i32(), ld32(o + 12).to_i32(), ld32(o + 16).to_i32(), ld32(o + 20).to_i32())
             if (ld32(o + 32) & 4) != 0 { deep = 2 }
-        } else if k != VKC_IMAGE { break }
+        } else if k != VKC_IMAGE && k != VKC_OWN && k != VKC_PIECE { break }
         o += ld32(o + 4).to_u64() * 8
     }
     let c = r + VKR_WAIT_C
@@ -676,6 +713,7 @@ fn vk_barrier(v: u64, cb: u64, src: u32, dst: u32, general: u64, n: u32, p: u64)
 fn vk_uploads(v: u64, t: u64, list: u64, end: u64) needs { std.Unsafe, Pool } {
     let r = v + VKO_REC
     let cb = ld64(r + VKR_EARLY)
+    if ld32(r + VKR_OWNED) != 0 { vk_lose_owned(v) }
     let p = list
     while p < end {
         // Up to 64 at a time.
@@ -703,6 +741,7 @@ fn vk_uploads(v: u64, t: u64, list: u64, end: u64) needs { std.Unsafe, Pool } {
                 }
                 let _ = vk_run(v, VKF_CMD_UPLOAD, cb, ld64(ld64(r + VKR_SLOT) + VKS_STREAM), ld64(o + 40), 7, levels, t, 0, 0)
             }
+            if ld32(p) == VKC_OWN || ld32(p) == VKC_PIECE { vk_fill(v, t, cb, ld32(p), o) }
             p += ld32(p + 4).to_u64() * 8
         }
         for k in 0..n.to_u64() {
@@ -712,6 +751,29 @@ fn vk_uploads(v: u64, t: u64, list: u64, end: u64) needs { std.Unsafe, Pool } {
         }
         if n != 0 { vk_barrier(v, cb, 0x1000, 128, 0, n, t + 0x1000) }
     }
+}
+
+/// Makes a picture from a file, or uploads a piece of the last one made.
+@overflow(wrap)
+fn vk_fill(v: u64, t: u64, cb: u64, what: u32, o: u64) needs { std.Unsafe, Pool } {
+    let r = v + VKO_REC
+    if what == VKC_OWN {
+        if ld32(o + 4) == 0 { return }
+        st64(r + VKR_FILL, 0)
+        if !vk_new_image(v, t, o + 40, ld32(o + 4), ld32(o + 8), ld32(o + 12), VKK_OWN + ld32(o + 16)) { return }
+        st64(r + VKR_FILL, ld64(o + 40))
+        st32(r + VKR_LEVELS, ld32(o + 12) + 1)
+        vk_turn(t, ld64(o + 40), 0, 7, 0, 0x1000, ld32(o + 12) + 1)
+        vk_barrier(v, cb, 1, 0x1000, 0, 1, t)
+        return
+    }
+    let image = ld64(r + VKR_FILL)
+    if image == 0 { return }
+    let _ = vk_put(t, [ld32(o + 16).to_u64(), 0, vk_two(1, ld32(o)), vk_two(0, 1), vk_two(0, ld32(o + 12)), vk_two(0, ld32(o + 4)), vk_two(ld32(o + 8), 1)])
+    let _ = vk_run(v, VKF_CMD_UPLOAD, cb, ld64(ld64(r + VKR_SLOT) + VKS_STREAM), image, 7, 1, t, 0, 0)
+    if ld32(o + 20) == 0 { return }
+    vk_turn(t, image, 7, 5, 0x1000, 32, ld32(r + VKR_LEVELS))
+    vk_barrier(v, cb, 0x1000, 128, 0, 1, t)
 }
 
 /// Copies part of an image that was just drawn to `at` in the buffer for reading back.
@@ -808,7 +870,7 @@ fn vk_play(v: u64, t: u64, n: u64) needs { std.Unsafe, Pool } {
         let h = ld32(o + 16)
         match ld32(p) {
             VKC_DRAW => vk_play_draw(v, t, p, end),
-            VKC_IMAGE => {
+            VKC_IMAGE | VKC_OWN => {
                 let e = vk_image_at(v, ld32(o).to_u64())
                 vk_part_with(v, t, e)
                 blit(e, o + 40, VKE_SIZE.to_u32())

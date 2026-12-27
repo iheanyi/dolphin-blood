@@ -84,6 +84,11 @@ instead of stretching it. It has the faults it has in Dolphin: things may be mis
 from a copy of its own picture is narrowed twice, such as the sun in Twilight Princess. The apps have both in their
 graphics settings.
 
+Texture packs made for Dolphin work with every GPU renderer: PNG, and DDS with BC1, 2, 3 or 7. Put them in
+`Load/Textures/<game code>` beside the saves, or on Android in `Android/data/org.dolphinblood/files/Load/Textures`, and switch them
+on in the graphics settings. What can't be read is named in the log. Another switch writes the game's own textures to
+`Dump/Textures`, with Dolphin's names. In `gekko` it is `--textures DIR` and `--dump-textures DIR`.
+
 `FILE` is a disc image or a DOL. Saves go to `~/.dolphin-blood`. F5 saves the state, F7 loads it, F9 resets,
 F11 is fullscreen, Tab runs at full speed and Esc quits. F1, or a gamepad's back button, opens a menu
 for changing the disc and for cheats: Action Replay and Gecko codes in `~/.dolphin-blood/<game code>.ini`. On Android, "Open a game" picks a file, and Select or Back opens the menu; a gamepad is enough for everything.

@@ -145,6 +145,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         }, null);
         if (microphone() && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, 0);
+        Core.share(this);
         start("fd:" + file, Core.folder(this), name);
     }
 

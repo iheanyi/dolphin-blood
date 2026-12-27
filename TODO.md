@@ -10,3 +10,4 @@
 - Apple's OpenGL with vertices on the CPU: wrong depths at triangles' edges, in blocks of 2x2 pixels, in scenes 311, 359, 494, 523, 1008, 1263, 1439, 1832 and 2154 of `gxtest`. Metal has them right.
 - Decoding textures on the GPU isn't worth it in the two games tried: Metroid Prime decodes 181 images in 3,000 fields of its heavy scene, Twilight Princess 113 in its first 4,500. Reopen if a game decodes many more.
 - Hashing textures takes about 3% of the main thread in that scene. Looking at 128 samples of each, Dolphin's default, saved 3.5% of the instructions, but can miss changes: only for the fast renderers, and only once games can ask for more.
+- Texture packs: Dolphin's warnings about pictures of another shape or an uneven scale are missing, and so are its graphics mods and packs in its resource pack format (`.zip`). The software renderer doesn't use them.
