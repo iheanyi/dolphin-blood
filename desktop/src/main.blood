@@ -83,7 +83,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             o.shaders = args[k].clone()
             k += 1
         } else if a == "--shader-threads" && more {
+            // None at all with 0.
             o.makers = (std.num.parse_u64(args[k]) ?? 0).to_u32()
+            if o.makers == 0 { o.makers = 0xFFFF_FFFF }
             k += 1
         } else if a == "--warm" {
             o.warm = true

@@ -10,8 +10,8 @@ namespace gekko
 @overflow(wrap)
 pub fn ub_start(c: Cpu, mode: u32, threads: u32, dir: [u8]) needs { std.Unsafe, Host, Pool, PoolSym } {
     let g = get64(c, GL_AT)
-    if g == 0 || ld64(g + GL_UB) == 0 { return }
-    let u = ld64(g + GL_UB)
+    if g == 0 || ld64(g + UB_AT) == 0 { return }
+    let u = ld64(g + UB_AT)
     ub_choose(c, mode)
     let metal = mtl_on(g)
     if mode == UBM_WAIT && dir.len() == 0 { return }
@@ -19,7 +19,7 @@ pub fn ub_start(c: Cpu, mode: u32, threads: u32, dir: [u8]) needs { std.Unsafe, 
     let most = if metal { UB_CREW } else { 1 }
     let count = if threads == NONE { 0 } else if threads != 0 { std.num.min(threads, most) } else { std.num.clamp(Pool.cpus().to_i32() - 3, 1, most.to_i32()).to_u32() }
     if !metal && count != 0 && !ub_context(g, u) { count = 0 }
-    if count != 0 && Pool.start(std.ffi.CFn.raw(PoolSym.shaders()), g, 0, count) != 0 { st32(u + UB_THREADS, count) }
+    if count != 0 && Pool.start(std.ffi.CFn.raw(PoolSym.ub_shaders()), g, 0, count) != 0 { st32(u + UB_THREADS, count) }
     if ld32(u + UB_THREADS) == 0 { return }
     if mode != UBM_WAIT && mode != UBM_SKIP { ub_prepare(g, u) }
     if dir.len() != 0 && dir.len() < 1000 { ub_recall(c, g, u, std.text.from_utf8_lossy(dir)) }
@@ -27,8 +27,8 @@ pub fn ub_start(c: Cpu, mode: u32, threads: u32, dir: [u8]) needs { std.Unsafe, 
 /// Lets the threads finish what they are at and end. Call before the renderer's context or the program goes.
 pub fn ub_stop(c: Cpu) needs { std.Unsafe, Pool } {
     let g = get64(c, GL_AT)
-    if g == 0 || ld64(g + GL_UB) == 0 { return }
-    let u = ld64(g + GL_UB)
+    if g == 0 || ld64(g + UB_AT) == 0 { return }
+    let u = ld64(g + UB_AT)
     let n = ld32(u + UB_THREADS).to_u64()
     if n == 0 { return }
     st32(u + UB_THREADS, 0)
@@ -53,8 +53,8 @@ pub fn ub_warm(c: Cpu) needs { std.Unsafe, Pool } {
 @inline(always)
 fn ub_each_waiting(c: Cpu, f: (u64, u32) -> ()) needs { std.Unsafe, Pool } {
     let g = get64(c, GL_AT)
-    if g == 0 || ld64(g + GL_UB) == 0 { return }
-    let u = ld64(g + GL_UB)
+    if g == 0 || ld64(g + UB_AT) == 0 { return }
+    let u = ld64(g + UB_AT)
     if ld32(u + UB_THREADS) == 0 { return }
     for id in 1..ld32(u + UB_COUNT) + 1 {
         let j = ub_job(u, id)
@@ -105,7 +105,7 @@ fn ub_ask(u: u64, id: u32, soon: bool) needs { std.Unsafe, Pool } {
 /// Takes over what was made since the last time.
 @overflow(wrap)
 fn ub_poll(g: u64) needs { std.Unsafe, Pool } {
-    let u = ld64(g + GL_UB)
+    let u = ld64(g + UB_AT)
     if u == 0 { return }
     for i in 0..ld32(u + UB_THREADS).to_u64() {
         while true {
@@ -135,7 +135,7 @@ fn ub_take(g: u64, u: u64, id: u32) needs { std.Unsafe, Pool } {
     if ld64(made) != 0 {
         let k = u + UB_KEYED
         blit(k, ub_at(u, id), GLK_WORDS.to_u32() * 4)
-        if gl_get(k, GLK_UBER) != UB_GENERAL { gl_put(k, GLK_UBER, 0) }
+        if gl_get(k, UB_GLK) != UB_GENERAL { gl_put(k, UB_GLK, 0) }
         p = ub_adopt(g, k, made)
         if metal { if std.os.target() is .MacOs { ub_adopt_metal(g, p, made, ub_how(ub_at(u, id))) } }
     }
@@ -150,10 +150,10 @@ fn ub_how(k: u64) -> u32 needs { std.Unsafe } {
 
 // ---- Other threads --------------------------------------------------------------------------------------
 
-@c_fn("gekko_shaders") @overflow(wrap)
-fn on_shaders(g: u64, mem: u64, index: u32, count: u32) {
+@c_fn("gekko_ub_shaders") @overflow(wrap)
+fn ub_on_shaders(g: u64, mem: u64, index: u32, count: u32) {
     provide { std.Unsafe } { provide { Pool } {
-        let u = ld64(g + GL_UB)
+        let u = ld64(g + UB_AT)
         let own = ld64(u + UB_WORKER)
         let ok = own == 0 || ub_context_use(own)
         // What it has seen of its two queues, and made.
@@ -222,7 +222,7 @@ fn ub_make_gl(own: u64, u: u64, id: u32, n: u64, list: u64) needs { std.Unsafe, 
     let k = ub_at(u, id)
     let to = ub_job(u, id) + UBJ_MADE
     let h: u64 = 1
-    for i in 0..GLK_WORDS { if i != GLK_UBER || gl_get(k, i) == UB_GENERAL { h = stir(h, gl_get(k, i).to_u64()) } }
+    for i in 0..GLK_WORDS { if i != UB_GLK || gl_get(k, i) == UB_GENERAL { h = stir(h, gl_get(k, i).to_u64()) } }
     st64(to + 16, h)
     for i in 0..n {
         let o = ub_job(u, ld32(list + i * 8)) + UBJ_MADE
@@ -270,7 +270,7 @@ fn ub_make_metal(m: u64, k: u64, how: u32, to: u64) needs { std.Unsafe, Pool } {
 /// Gives what another thread made for key `k` a number, or finds the one there is for that key.
 @overflow(wrap)
 fn ub_adopt(g: u64, k: u64, made: u64) -> u32 needs { std.Unsafe, Pool } {
-    let u = ld64(g + GL_UB)
+    let u = ld64(g + UB_AT)
     let running = ld32(u + UB_RUNNING)
     st32(u + UB_RUNNING, 0)
     for i in 0..2u64 { st64(u + UB_HANDED + i * 8, ld64(made + i * 8)) }
@@ -289,7 +289,7 @@ fn ub_adopt_metal(g: u64, p: u32, made: u64, how: u32) needs { std.Unsafe, Pool 
 /// Whether there are functions for `mtl_program` to take instead of making them, which this puts at `to`.
 @inline(always)
 fn ub_handed(g: u64, to: u64) -> bool needs { std.Unsafe } {
-    let u = ld64(g + GL_UB)
+    let u = ld64(g + UB_AT)
     if u == 0 || ld64(u + UB_HANDED) == 0 { return false }
     st64(to, ld64(u + UB_HANDED))
     st64(to + 8, ld64(u + UB_HANDED + 8))
@@ -300,7 +300,7 @@ fn ub_handed(g: u64, to: u64) -> bool needs { std.Unsafe } {
 /// The same for OpenGL: numbers the program, or returns 0. The other thread already set it up.
 @overflow(wrap)
 fn ub_handed_gl(g: u64) -> u32 needs { std.Unsafe } {
-    let u = ld64(g + GL_UB)
+    let u = ld64(g + UB_AT)
     let d = ld64(g + GL_GLX)
     let n = ld32(d + GLD_PROGS)
     if u == 0 || ld64(u + UB_HANDED) == 0 || n == GLD_MOST { return 0 }
@@ -390,11 +390,11 @@ fn ub_recall(c: Cpu, g: u64, u: u64, dir: str) needs { std.Unsafe, Pool } {
         if ld64(k + UB_KEY - 8) != ub_sum(u, k) { break }
         at += UB_KEY
         // Without special programs only the general ones matter.
-        if gl_get(k, GLK_FLAGS) & 0xFF00 != flags || ld32(u + UB_MODE) == UBM_GENERAL && gl_get(k, GLK_UBER) != UB_GENERAL { continue }
+        if gl_get(k, GLK_FLAGS) & 0xFF00 != flags || ld32(u + UB_MODE) == UBM_GENERAL && gl_get(k, UB_GLK) != UB_GENERAL { continue }
         let key = u + UB_STATIC
         let n = u + UB_KEYED
         blit(key, k, GLK_WORDS.to_u32() * 4)
-        if gl_get(key, GLK_UBER) != UB_GENERAL { gl_put(key, GLK_UBER, 0) }
+        if gl_get(key, UB_GLK) != UB_GENERAL { gl_put(key, UB_GLK, 0) }
         for q in 0..UB_TAKEN.len() { gl_put(n, UB_TAKEN[q], gl_get(k, UB_OTHERS + q)) }
         let id = ub_key(g, u, key, n)
         if id == 0 { break }

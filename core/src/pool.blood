@@ -167,7 +167,7 @@ pub extern service Pool {
 }
 pub extern service PoolSym {
     @c_symbol("gekko_work") fn work() -> std.ffi.CFn<fn(u64, u64, u32, u32)>;
-    @c_symbol("gekko_shaders") fn shaders() -> std.ffi.CFn<fn(u64, u64, u32, u32)>;
+    @c_symbol("gekko_ub_shaders") fn ub_shaders() -> std.ffi.CFn<fn(u64, u64, u32, u32)>;
     @c_symbol("gekko_read") fn read() -> std.ffi.CFn<fn(u64, u64, u32, u32)>;
 }
 

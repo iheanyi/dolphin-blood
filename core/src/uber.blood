@@ -3,7 +3,7 @@
 /// is made from as numbers. Also measures how long the machine's thread waits for programs to be made.
 namespace gekko
 
-const GL_UB: u64 = 0xF8 // in the hardware renderer's block: host address of the block below
+const UB_AT: u64 = 0xF8 // in the hardware renderer's block: host address of the block below
 const UB_SIZE: u64 = 0x5C_0000
 
 const UB_FIELDS: u64 = 0 // host address of the console's count of fields
@@ -71,9 +71,9 @@ const UBS_WANTED: u64 = 2 // and for now
 const UBS_READY: u64 = 3
 const UBS_FAILED: u64 = 4
 
-const GLK_UBER: u64 = 2 // UB_GENERAL in the key of a general program; in others that are kept what is written, as GLR_MASK
+const UB_GLK: u64 = 2 // UB_GENERAL in the key of a general program; in others that are kept what is written, as GLR_MASK
 const UB_GENERAL: u32 = 8
-const GLR_UBER: u64 = 95 // number of the key a general program reads, or 0
+const UB_GLR: u64 = 95 // number of the key a general program reads, or 0
 
 // What to do while a program is made. Dolphin's names are Synchronous, Synchronous (Ubershaders), Asynchronous
 // (Ubershaders) and Asynchronous (Skip Drawing).
@@ -88,20 +88,20 @@ fn ub_open(c: Cpu, g: u64) needs { std.Unsafe, Host } {
     st64(u + UB_FIELDS, c.st + H_FRAMES)
     st32(u + UB_FIELD, NONE)
     st64(u + UB_STATE, c.st)
-    st64(g + GL_UB, u)
+    st64(g + UB_AT, u)
 }
 /// The game starts; what is made from here on holds it up.
-fn ub_run(g: u64) needs { std.Unsafe } { if ld64(g + GL_UB) != 0 { st32(ld64(g + GL_UB) + UB_RUNNING, 1) } }
+fn ub_run(g: u64) needs { std.Unsafe } { if ld64(g + UB_AT) != 0 { st32(ld64(g + UB_AT) + UB_RUNNING, 1) } }
 /// Times first draws as well, for `ub_report`.
 pub fn ub_watch(c: Cpu) needs { std.Unsafe } {
     let g = get64(c, GL_AT)
-    if g != 0 && ld64(g + GL_UB) != 0 { st32(ld64(g + GL_UB) + UB_WATCHING, 1) }
+    if g != 0 && ld64(g + UB_AT) != 0 { st32(ld64(g + UB_AT) + UB_WATCHING, 1) }
 }
 
 /// Counts a wait of kind `k` that began at `from`.
 @overflow(wrap)
 fn ub_waited(g: u64, k: u64, from: u64) needs { std.Unsafe } {
-    let u = ld64(g + GL_UB)
+    let u = ld64(g + UB_AT)
     if u == 0 || ld32(u + UB_RUNNING) == 0 { return }
     let ns = std.perf.now_ns() - from
     if k == UBK_DRAW { ns -= std.num.min(ld64(u + UB_INNER), ns) } else { st64(u + UB_INNER, ld64(u + UB_INNER) + ns) }
@@ -123,7 +123,7 @@ fn ub_waited(g: u64, k: u64, from: u64) needs { std.Unsafe } {
 /// Notes which vertex program key `k` needs.
 @overflow(wrap)
 fn ub_layout(g: u64, k: u64) needs { std.Unsafe } {
-    let u = ld64(g + GL_UB)
+    let u = ld64(g + UB_AT)
     if u == 0 { return }
     let gen = gl_get(k, GLK_GEN)
     let n = ((gen & 15) * 3 + (gen >> 4 & 3)) * 2 + (gl_get(k, GLK_FLAGS) >> 2 & 1)
@@ -132,7 +132,7 @@ fn ub_layout(g: u64, k: u64) needs { std.Unsafe } {
 /// Whether record `r` is the first with its program and state, if anyone wants to know.
 @overflow(wrap)
 fn ub_first(g: u64, r: u64) -> bool needs { std.Unsafe } {
-    let u = ld64(g + GL_UB)
+    let u = ld64(g + UB_AT)
     if u == 0 || ld32(u + UB_WATCHING) == 0 { return false }
     st64(u + UB_INNER, 0)
     // Programs, layout, blending, what is written and the logic operation; how depths are tested costs nothing.
@@ -158,8 +158,8 @@ fn ub_ms(ns: u64) -> str { "${ns / 1_000_000}.${ns / 100_000 % 10} ms" }
 @overflow(wrap)
 pub fn ub_report(c: Cpu) -> str needs { std.Unsafe } {
     let g = get64(c, GL_AT)
-    if g == 0 || ld64(g + GL_UB) == 0 { return "" }
-    let u = ld64(g + GL_UB)
+    if g == 0 || ld64(g + UB_AT) == 0 { return "" }
+    let u = ld64(g + UB_AT)
     let out = std.bytes.Bytes.with_capacity(512)
     let all: u64 = 0
     let names = ["programs", "pipelines", "first draws", "taken over"]
@@ -189,7 +189,7 @@ pub fn ub_mode(name: str) -> u32 {
 /// Decides what happens while a program is made.
 pub fn ub_choose(c: Cpu, mode: u32) needs { std.Unsafe } {
     let g = get64(c, GL_AT)
-    if g != 0 && ld64(g + GL_UB) != 0 { st32(ld64(g + GL_UB) + UB_MODE, mode) }
+    if g != 0 && ld64(g + UB_AT) != 0 { st32(ld64(g + UB_AT) + UB_MODE, mode) }
     gx_dirty(c)
 }
 
@@ -197,23 +197,36 @@ pub fn ub_choose(c: Cpu, mode: u32) needs { std.Unsafe } {
 /// suit it.
 @overflow(wrap)
 fn ub_program(g: u64, k: u64, n: u64) -> u32 needs { std.Unsafe, Pool } {
-    let u = ld64(g + GL_UB)
+    let u = ld64(g + UB_AT)
     if u == 0 { return gl_program(g, k) }
     ub_poll(g)
     let mode = ld32(u + UB_MODE)
     // The marks for the bounding box come from OpenGL without reading the framebuffer, and are rare and quick to
     // make. The state in the record isn't theirs.
-    if (gl_get(k, GLK_FLAGS) & GLF_MARK) != 0 { return if mode == UBM_GENERAL { ub_general(g, u, k, n, 0) } else { gl_program(g, k) } }
+    if (gl_get(k, GLK_FLAGS) & GLF_MARK) != 0 {
+        let p = if mode == UBM_GENERAL { ub_general(g, u, k, n, 0) } else { 0 }
+        return if p != 0 { p } else { gl_program(g, k) }
+    }
     let id = ub_key(g, u, k, n)
     if id == 0 { return gl_program(g, k) }
-    if mode == UBM_GENERAL { return ub_general(g, u, k, n, id) }
+    if mode == UBM_GENERAL { return ub_stand_in(g, u, k, n, id) }
     let j = ub_job(u, id)
     if ld64(j) == UBS_READY { return ld32(j + UBJ_PROG) }
     if ld64(j) == UBS_FAILED { return 0 }
     // What another thread couldn't make this one has to try.
     if mode == UBM_WAIT || ld32(u + UB_THREADS) == 0 || ld64(j) == 0 && ld64(j + UBJ_STEP) != 0 { return ub_now(g, u, k, id) }
     ub_ask(u, id, true)
-    if mode == UBM_SKIP { 0 } else { ub_general(g, u, k, n, id) }
+    if mode == UBM_SKIP { 0 } else { ub_stand_in(g, u, k, n, id) }
+}
+/// As `ub_general`, or the special program where the driver refuses that.
+fn ub_stand_in(g: u64, u: u64, k: u64, n: u64, id: u32) -> u32 needs { std.Unsafe, Pool } {
+    let layout = gl_get(n, GLR_LAYOUT)
+    let p = ub_general(g, u, k, n, id)
+    if p != 0 { return p }
+    gl_put(n, UB_GLR, 0)
+    gl_put(n, GLR_LAYOUT, layout)
+    for q in 0..UB_TAKEN.len() { gl_put(n, UB_TAKEN[q], gl_get(ub_at(u, id), UB_OTHERS + q)) }
+    ub_now(g, u, k, id)
 }
 
 /// The general program for record `n` of key `k`, which is number `id`.
@@ -222,7 +235,7 @@ fn ub_general(g: u64, u: u64, k: u64, n: u64, id: u32) -> u32 needs { std.Unsafe
     let caps = ld32(g + GL_CAPS)
     let mark = (gl_get(k, GLK_FLAGS) & GLF_MARK) != 0
     if !mark {
-        gl_put(n, GLR_UBER, id)
+        gl_put(n, UB_GLR, id)
         // It puts back by itself what isn't to be written.
         if (caps & GLC_FETCH) != 0 { gl_put(n, GLR_MASK, 3) }
         // And always takes both colours. One the vertices don't have, it ignores.
@@ -262,7 +275,7 @@ fn ub_fold(n: u64) needs { std.Unsafe } {
 @overflow(wrap)
 fn ub_static(s: u64, caps: u32, ntex: u32, flags: u32) needs { std.Unsafe } {
     for i in 0..GLK_WORDS / 2 { st64(s + i * 8, 0) }
-    gl_put(s, GLK_UBER, UB_GENERAL)
+    gl_put(s, UB_GLK, UB_GENERAL)
     gl_put(s, GLK_GEN, ntex | 2 << 4)
     gl_put(s, GLK_FLAGS, flags & ~(GLF_SCALED | GLF_EARLY))
     if (flags & GLF_MARK) == 0 { gl_put(s, GLK_BLEND, if (caps & GLC_FETCH) != 0 { GLB_FETCH } else if (caps & GLC_DUAL) != 0 { GLB_DUAL } else { 0 }) }
@@ -308,7 +321,7 @@ fn ub_key(g: u64, u: u64, k: u64, n: u64) -> u32 needs { std.Unsafe, Pool } {
             let to = ub_at(u, id)
             blit(to, k, GLK_WORDS.to_u32() * 4)
             for q in 88..96u64 { gl_put(to, q, 0) }
-            if gl_get(k, GLK_UBER) == 0 { gl_put(to, GLK_UBER, gl_get(n, GLR_MASK)) }
+            if gl_get(k, UB_GLK) == 0 { gl_put(to, UB_GLK, gl_get(n, GLR_MASK)) }
             for q in 0..UB_TAKEN.len() { gl_put(to, UB_OTHERS + q, gl_get(n, UB_TAKEN[q])) }
             if !ub_send(g, u, id) { return 0 }
             st32(u + UB_COUNT, id)
@@ -344,8 +357,8 @@ fn ub_send(g: u64, u: u64, id: u32) -> bool needs { std.Unsafe, Pool } {
 /// Has the general program of record `r`, if it is one, read its key.
 @overflow(wrap)
 fn ub_bind(g: u64, r: u64) needs { std.Unsafe, Pool } {
-    let id = gl_get(r, GLR_UBER)
-    let u = ld64(g + GL_UB)
+    let id = gl_get(r, UB_GLR)
+    let u = ld64(g + UB_AT)
     if id == 0 { return }
     let d = ld64(g + GL_GLX)
     // It names every unit, and one it doesn't read could still hold the framebuffer that is drawn to.
@@ -356,10 +369,10 @@ fn ub_bind(g: u64, r: u64) needs { std.Unsafe, Pool } {
 }
 @overflow(wrap)
 fn ub_bind_metal(g: u64, m: u64, e: MtlId, r: u64) needs { std.Unsafe, Pool } {
-    let id = gl_get(r, GLR_UBER)
-    if id == 0 || ld32(m + MT_UBER) == id { return }
-    let u = ld64(g + GL_UB)
-    if ld32(m + MT_UBER) == 0 {
+    let id = gl_get(r, UB_GLR)
+    if id == 0 || ld32(m + UB_MT) == id { return }
+    let u = ld64(g + UB_AT)
+    if ld32(m + UB_MT) == 0 {
         Pool.mtl_fragment_buffer(e, ld64(u + UB_BUFFER), 0, 1)
         // It names every unit, and Metal wants samplers in them even if they aren't used.
         for k in 0..8u64 { if ld64(m + MT_SAMPS + k * 8) == 0 {
@@ -367,6 +380,6 @@ fn ub_bind_metal(g: u64, m: u64, e: MtlId, r: u64) needs { std.Unsafe, Pool } {
             Pool.mtl_fragment_sampler(e, ld64(m + MT_PLAIN), k)
         } }
     }
-    st32(m + MT_UBER, id)
+    st32(m + UB_MT, id)
     Pool.mtl_fragment_offset(e, (id - 1).to_u64() * UB_KEY, 1)
 }
