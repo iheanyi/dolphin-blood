@@ -375,7 +375,7 @@ fn vk_or_grab(g: u64, n: u32, w: u32, h: u32, to: u64) needs { std.Unsafe, Pool 
 fn vk_or_window(g: u64, window: u64) needs { std.Unsafe, Pool } {
     let v = ld64(g + GL_VK)
     if v == 0 {
-        Pool.gl_window(window)
+        glx_window(g, window)
         return
     }
     if ld64(v + VKO_WINDOW) == window && Pool.load(v + VKO_STALE) == 0 { return }
@@ -547,7 +547,7 @@ fn vk_or_compare(g: u64, color: u64, depth: u64, six: u32, x: i32, y: i32, w: i3
     let mine = ld64(v + VKO_MINE)
     let deep = mine + 640 * 528 * 4
     vk_or_fetch(g, mine, deep, six, x, y, w, h)
-    Pool.gl_differ(color, depth, six, x, y, w, h, note, about, mine)
+    glx_differ(g, color, depth, six, x, y, w, h, note, about, mine)
 }
 @overflow(wrap)
 fn vk_hex(x: u32) -> str {

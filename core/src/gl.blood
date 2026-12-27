@@ -1,14 +1,14 @@
 /// The hardware renderer. Triangles still come from `vertex.blood`, clipped and divided; here they are put
 /// into batches, each with a record of everything that decides how it is drawn: a program, blending, depth,
-/// textures and a block of numbers for the program. `glsl.blood` writes the programs and `gl.c` talks to
-/// OpenGL. The rules are those of `raster.blood`, which stays the reference.
+/// textures and a block of numbers for the program. `glsl.blood` writes the programs and `gldraw.blood`
+/// talks to OpenGL. The rules are those of `raster.blood`, which stays the reference.
 namespace gekko
 
 pub const GL_AT: u64 = O_HW + 0x1D000 // host address of the block below, or 0 to draw with `raster.blood`
 const GL_SIZE: u64 = 0x50_0000
 
 const GL_OWNER: u64 = 0 // who has the framebuffer: 0 the arrays in the state block, 1 the GPU, 2 both
-const GL_CAPS: u64 = 4 // as in gl.c
+const GL_CAPS: u64 = 4 // GLC_...
 const GL_COUNT: u64 = 8 // vertices waiting
 const GL_STRIDE: u64 = 12 // bytes of each
 const GL_SCALE: u64 = 16
@@ -122,7 +122,7 @@ pub fn gl_start(c: Cpu, how: u32, scale: u32, mode: u32, dir: [u8]) -> bool need
     let caps = if (mode & 8) != 0 { vk_open(g, scale, (mode & 2) != 0, dir) } else { mtl_via_open(g, (mode & 16) != 0, how, scale, dir) }
     if caps == 0 { return false }
     st32(g + GL_CAPS, caps)
-    st32(g + GL_SCALE, if (mode & 8) != 0 { ld32(ld64(g + GL_VK) + VKO_SCALE) } else if mtl_on(g) { mtl_scale(g) } else { Pool.gl_scale() })
+    st32(g + GL_SCALE, if (mode & 8) != 0 { ld32(ld64(g + GL_VK) + VKO_SCALE) } else if mtl_on(g) { mtl_scale(g) } else { glx_scale(g) })
     st32(g + GL_CHECK, mode & 1)
     st32(g + GL_FAST, mode >> 1 & 1)
     st32(g + GL_KEEP, mode >> 2 & 1)

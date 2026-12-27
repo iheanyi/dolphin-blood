@@ -1,81 +1,81 @@
 /// Which graphics interface the hardware renderer uses. Each function here has the meaning of the one of that
-/// name in gl.c, and passes on to it or to `mtl.blood`; `g` is the hardware renderer's block. Only the outer
-/// conditions keep Metal out of programs for other systems.
+/// name in `gldraw.blood`, and passes on to it or to `mtl.blood`; `g` is the hardware renderer's block. Only
+/// the outer conditions keep Metal out of programs for other systems.
 namespace gekko
 
 @inline(always) fn mtl_via_image(g: u64, n: u32, w: u32, h: u32, levels: u32, pixels: u64) needs { std.Unsafe, Pool } {
     if std.os.target() is .MacOs { if mtl_on(g) { return mtl_image(g, n, w, h, levels, pixels) } }
-    Pool.gl_image(n, w, h, levels, pixels)
+    glx_image(g, n, w, h, levels, pixels)
 }
 @inline(always) fn mtl_via_draw(g: u64, record: u64, vertices: u64, n: u32, uniform_bytes: u32) needs { std.Unsafe, Pool } {
     if std.os.target() is .MacOs { if mtl_on(g) { return mtl_draw(g, record, vertices, n, uniform_bytes) } }
-    Pool.gl_draw(record, vertices, n, uniform_bytes)
+    glx_draw(g, record, vertices, n, uniform_bytes)
 }
 @inline(always) fn mtl_via_fetch(g: u64, color: u64, depth: u64, six: u32, x: i32, y: i32, w: i32, h: i32) needs { std.Unsafe, Pool } {
     if std.os.target() is .MacOs { if mtl_on(g) { return mtl_fetch(g, color, depth, six, x, y, w, h) } }
-    Pool.gl_fetch(color, depth, six, x, y, w, h)
+    glx_fetch(g, color, depth, six, x, y, w, h)
 }
 @inline(always) fn mtl_via_store(g: u64, color: u64, depth: u64, six: u32) needs { std.Unsafe, Pool } {
     if std.os.target() is .MacOs { if mtl_on(g) { return mtl_store(g, color, depth, six) } }
-    Pool.gl_store(color, depth, six)
+    glx_store(g, color, depth, six)
 }
 @inline(always) fn mtl_via_reformat(g: u64, six: u32) needs { std.Unsafe, Pool } {
     if std.os.target() is .MacOs { if mtl_on(g) { return mtl_reformat(g, six) } }
-    Pool.gl_reformat(six)
+    glx_reformat(g, six)
 }
 @inline(always) fn mtl_via_clear(g: u64, x: i32, y: i32, w: i32, h: i32, color: u32, z: u32, what: u32) needs { std.Unsafe, Pool } {
     if std.os.target() is .MacOs { if mtl_on(g) { return mtl_clear(g, x, y, w, h, color, z, what) } }
-    Pool.gl_clear(x, y, w, h, color, z, what)
+    glx_clear(g, x, y, w, h, color, z, what)
 }
 @inline(always) fn mtl_via_counted(g: u64, group: u32) -> u64 needs { std.Unsafe, Pool } {
     if std.os.target() is .MacOs { if mtl_on(g) { return mtl_counted(g, group) } }
-    Pool.gl_counted(group)
+    glx_counted(g, group)
 }
 @inline(always) fn mtl_via_box_start(g: u64) needs { std.Unsafe, Pool } {
     if std.os.target() is .MacOs { if mtl_on(g) { return mtl_box_start(g) } }
-    Pool.gl_box_start()
+    glx_box_start(g)
 }
 @inline(always) fn mtl_via_box(g: u64, to: u64) needs { std.Unsafe, Pool } {
     if std.os.target() is .MacOs { if mtl_on(g) { return mtl_box(g, to) } }
-    Pool.gl_box(to)
+    glx_box(g, to)
 }
 @inline(always) fn mtl_via_copy_texture(g: u64, n: u32, x: i32, y: i32, w: i32, h: i32, how: u32) needs { std.Unsafe, Pool } {
     if std.os.target() is .MacOs { if mtl_on(g) { return mtl_copy_texture(g, n, x, y, w, h, how) } }
-    Pool.gl_copy_texture(n, x, y, w, h, how)
+    glx_copy_texture(g, n, x, y, w, h, how)
 }
 @inline(always) fn mtl_via_copy_screen(g: u64, n: u32, x: i32, y: i32, w: i32, h: i32, lines: i32, weights: u32, first: i32, last: i32, ratio: f32, power: f32) needs { std.Unsafe, Pool } {
     if std.os.target() is .MacOs { if mtl_on(g) { return mtl_copy_screen(g, n, x, y, w, h, lines, weights, first, last, ratio, power) } }
-    Pool.gl_copy_screen(n, x, y, w, h, lines, weights, first, last, ratio, power)
+    glx_copy_screen(g, n, x, y, w, h, lines, weights, first, last, ratio, power)
 }
 @inline(always) fn mtl_via_grab(g: u64, n: u32, to: u64) needs { std.Unsafe, Pool } {
     if std.os.target() is .MacOs { if mtl_on(g) { return mtl_grab(g, n, to) } }
-    Pool.gl_grab(n, to)
+    glx_grab(g, n, to)
 }
 @inline(always) fn mtl_via_show_start(g: u64, w: i32, h: i32) -> i32 needs { std.Unsafe, Pool } {
     if std.os.target() is .MacOs { if mtl_on(g) { return mtl_show_start(g, w, h) } }
-    Pool.gl_show_start(w, h)
+    glx_show_start(g, w, h)
 }
 @inline(always) fn mtl_via_show(g: u64, n: u32, top: i32, bottom: i32, of: i32) needs { std.Unsafe, Pool } {
     if std.os.target() is .MacOs { if mtl_on(g) { return mtl_show(g, n, top, bottom, of) } }
-    Pool.gl_show(n, top, bottom, of)
+    glx_show(g, n, top, bottom, of)
 }
 @inline(always) fn mtl_via_show_memory(g: u64, at: u64, w: u32, h: u32, stride: u32, rgba: u32) needs { std.Unsafe, Pool } {
     if std.os.target() is .MacOs { if mtl_on(g) { return mtl_show_memory(g, at, w, h, stride, rgba) } }
-    Pool.gl_show_memory(at, w, h, stride, rgba)
+    glx_show_memory(g, at, w, h, stride, rgba)
 }
 @inline(always) fn mtl_via_show_end(g: u64) needs { std.Unsafe, Pool } {
     if std.os.target() is .MacOs { if mtl_on(g) { return mtl_show_end(g) } }
-    Pool.gl_show_end()
+    glx_show_end(g)
 }
 @inline(always) fn mtl_via_show_read(g: u64, to: u64, w: i32, h: i32) needs { std.Unsafe, Pool } {
     if std.os.target() is .MacOs { if mtl_on(g) { return mtl_show_read(g, to, w, h) } }
-    Pool.gl_show_read(to, w, h)
+    glx_show_read(g, to, w, h)
 }
 
 /// The program for key `k`.
 fn mtl_via_program(g: u64, k: u64) -> u32 needs { std.Unsafe, Pool } {
     if std.os.target() is .MacOs { if mtl_on(g) { return mtl_program(g, k) } }
-    Pool.gl_program(gl_vertex(k), gl_fragment(k))
+    glx_program(g, gl_vertex(k), gl_fragment(k))
 }
 fn mtl_via_compare(g: u64, color: u64, depth: u64, six: u32, x: i32, y: i32, w: i32, h: i32, note: u32, about: u64) needs { std.Unsafe, Pool } {
     if std.os.target() is .MacOs {
@@ -83,21 +83,19 @@ fn mtl_via_compare(g: u64, color: u64, depth: u64, six: u32, x: i32, y: i32, w: 
             // Nothing is kept on the GPU when comparing, so there is room where copies go otherwise.
             let have = g + GL_GRAB
             mtl_fetch(g, have, have + (EFB_W * EFB_H * 4).to_u64(), six, x, y, w, h)
-            Pool.gl_differ(color, depth, six, x, y, w, h, note, about, have)
+            glx_differ(g, color, depth, six, x, y, w, h, note, about, have)
             return
         }
     }
-    Pool.gl_compare(color, depth, six, x, y, w, h, note, about)
+    glx_compare(g, color, depth, six, x, y, w, h, note, about)
 }
-/// Starts Metal or OpenGL, which is given the small programs. Returns the capabilities, or 0.
+/// Starts Metal or OpenGL. Returns the capabilities, or 0.
 fn mtl_via_open(g: u64, metal: bool, how: u32, scale: u32, dir: [u8]) -> u32 needs { std.Unsafe, Host, Pool } {
     if metal {
         if std.os.target() is .MacOs { return mtl_open(g, scale, dir) }
         return 0
     }
-    let caps = Pool.gl_open(how, scale, dir)
-    if caps != 0 { for k in 0..GLS_COUNT { Pool.gl_small(k, std.bytes.of_str(gl_small(k))) } }
-    caps
+    glx_open(g, how, scale, dir)
 }
 /// Shows pictures on `layer`, a CAMetalLayer, from now on. `shots` allows `gl_shot` to read them.
 pub fn mtl_to_window(c: Cpu, layer: u64, shots: bool) needs { std.Unsafe, Pool } { if std.os.target() is .MacOs { mtl_to_layer(c, layer, shots) } }

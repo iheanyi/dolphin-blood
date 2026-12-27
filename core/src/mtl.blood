@@ -1,5 +1,5 @@
 /// The hardware renderer on Metal, for Apple GPUs. `gl.blood` decides what to draw and hands over the same
-/// records as to `gl.c`; `glsl.blood` writes the programs. Ideas are from Dolphin's Metal backend.
+/// records as to `gldraw.blood`; `glsl.blood` writes the programs. Ideas are from Dolphin's Metal backend.
 ///
 /// Programs read the pixel they are about to change, so blending, logic operations and the framebuffer's
 /// alpha are exact and cost no other passes. Clears, changes of pixel format and the marks for the bounding
@@ -118,7 +118,7 @@ const MTP_BOX: u32 = 30
 
 // ---- Starting -------------------------------------------------------------------------------------
 
-/// Starts Metal for the hardware renderer's block at `g`. Returns the capabilities, as in gl.c, or 0.
+/// Starts Metal for the hardware renderer's block at `g`. Returns the capabilities, as in `gldraw.blood`, or 0.
 @overflow(wrap)
 fn mtl_open(g: u64, scale: u32, dir: [u8]) -> u32 needs { std.Unsafe, Host, Pool } {
     let device = Pool.mtl_device()
@@ -405,7 +405,7 @@ fn mtl_count(m: u64, e: MtlId, group: u32) needs { std.Unsafe, Pool } {
 
 // ---- Drawing ----------------------------------------------------------------------------------------
 
-/// Draws `n` vertices as record `r` says. As `gl_draw` in gl.c.
+/// Draws `n` vertices as record `r` says. As `glx_draw` in `gldraw.blood`.
 @overflow(wrap)
 fn mtl_draw(g: u64, r: u64, vertices: u64, n: u32, bytes: u32) needs { std.Unsafe, Pool } {
     let m = ld64(g + GL_METAL)
@@ -471,7 +471,7 @@ fn mtl_draw(g: u64, r: u64, vertices: u64, n: u32, bytes: u32) needs { std.Unsaf
     }
 }
 
-/// Samplers by the packed word `gl.blood` makes, see `sampler` in gl.c.
+/// Samplers by the packed word `gl.blood` makes, see `sampler` in `gldraw.blood`.
 @overflow(wrap)
 fn mtl_sampler(m: u64, word: u32) -> u64 needs { std.Unsafe, Pool } {
     let k = (word * 0x9E37_79B1) >> 22
@@ -518,7 +518,7 @@ fn mtl_size_image(m: u64, n: u32, w: u32, h: u32, levels: u32, usage: u64, stora
     st32(i + 16, levels)
     ld64(i)
 }
-/// Takes a decoded image. As `gl_image` in gl.c, which also explains the sizes.
+/// Takes a decoded image. As `glx_image` in `gldraw.blood`, which also explains the sizes.
 @overflow(wrap)
 fn mtl_image(g: u64, n: u32, w: u32, h: u32, most: u32, pixels: u64) needs { std.Unsafe, Pool } {
     let m = ld64(g + GL_METAL)
@@ -714,7 +714,7 @@ fn mtl_floats(a: [u32; 8], c: [f32; 4]) -> [u32; 12] {
     [a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], c[0].to_bits(), c[1].to_bits(), c[2].to_bits(), c[3].to_bits()]
 }
 
-/// Fills a rectangle. As `gl_clear` in gl.c.
+/// Fills a rectangle. As `glx_clear` in `gldraw.blood`.
 @overflow(wrap)
 fn mtl_clear(g: u64, x: i32, y: i32, w: i32, h: i32, color: u32, z: u32, how: u32) needs { std.Unsafe, Pool } {
     let m = ld64(g + GL_METAL)
@@ -800,14 +800,14 @@ fn mtl_onto(m: u64, k: u32, n: u32, w: u32, h: u32, settings: [u32; 12]) needs {
     Pool.mtl_set_texture(color, 0)
     Pool.mtl_unpool(pool)
 }
-/// As `gl_copy_texture` in gl.c.
+/// As `glx_copy_texture` in `gldraw.blood`.
 @overflow(wrap)
 fn mtl_copy_texture(g: u64, n: u32, x: i32, y: i32, w: i32, h: i32, how: u32) needs { std.Unsafe, Pool } {
     let m = ld64(g + GL_METAL)
     let s = ld32(m + MT_SCALE)
     mtl_onto(m, MTP_COPY, n, w.to_u32(), h.to_u32(), mtl_floats([x.to_u32() * s, y.to_u32() * s, EFB_W.to_u32() * s - 1, EFB_H.to_u32() * s - 1, how & 15, how >> 4 & 15, how >> 8 & 1, how >> 9 & 1], [0.0; 4]))
 }
-/// As `gl_copy_screen` in gl.c. The end of a picture, so the GPU can start on it.
+/// As `glx_copy_screen` in `gldraw.blood`. The end of a picture, so the GPU can start on it.
 @overflow(wrap)
 fn mtl_copy_screen(g: u64, n: u32, x: i32, y: i32, w: i32, h: i32, lines: i32, weights: u32, first: i32, last: i32, ratio: f32, power: f32) needs { std.Unsafe, Pool } {
     let m = ld64(g + GL_METAL)
@@ -887,7 +887,7 @@ fn mtl_to_layer(c: Cpu, layer: u64, shots: bool) needs { std.Unsafe, Pool } {
     Pool.mtl_set_only_drawn(l, !shots)
     st64(m + MT_LAYER, layer)
 }
-/// As `gl_show_start` in gl.c, but the top row comes first.
+/// As `glx_show_start` in `gldraw.blood`, but the top row comes first.
 @overflow(wrap)
 fn mtl_show_start(g: u64, w: i32, h: i32) -> i32 needs { std.Unsafe, Pool } {
     let m = ld64(g + GL_METAL)
