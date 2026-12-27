@@ -17,8 +17,30 @@ def report(name, ok, text):
     failed |= not ok
     print(f"{'ok  ' if ok else 'FAIL'} {name}: {text}", flush=True)
 
-def run(*args, dsp='lle', **env):
-    p = subprocess.run([gekko, '--dsp', dsp, *map(str, args)], capture_output=True, env={**os.environ, **env})
+def finish(command, env, idle=300):
+    """Runs a command to its end, but stops one whose threads all sleep: no CPU time used for `idle` seconds."""
+    p = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    used, still = '', 0
+    while True:
+        try:
+            out, err = p.communicate(timeout=30)
+            return subprocess.CompletedProcess(command, p.returncode, out, err)
+        except subprocess.TimeoutExpired:
+            now = subprocess.run(['ps', '-o', 'time=', '-p', str(p.pid)], capture_output=True, text=True).stdout
+            still = still + 30 if now == used else 0
+            used = now
+            if still >= idle:
+                p.kill()
+                p.communicate()
+                sys.exit(f'HUNG {" ".join(command)}: no CPU time used for {idle} seconds')
+
+
+def run(*args, dsp='lle', vk='', **more):
+    env = {**os.environ, 'GEKKO_VK': vk, **more}
+    # Where Homebrew has Vulkan's validation layers. macOS doesn't pass DYLD_LIBRARY_PATH on to Python.
+    layers = '/opt/homebrew/opt/vulkan-validationlayers'
+    if 'validate' in vk and os.path.isdir(layers): env = {'VK_LAYER_PATH': layers + '/share/vulkan/explicit_layer.d', 'DYLD_LIBRARY_PATH': layers + '/lib', **env}
+    p = finish([gekko, '--dsp', dsp, *map(str, args)], env)
     return p.stdout.decode('latin-1') + p.stderr.decode('latin-1')
 
 def dol(name): return os.path.join(here, name)
@@ -207,6 +229,34 @@ def graphics(name, how, known, most):
     report('graphics, ' + name, len(s) >= 2500 and len(bad) <= known and len(far) <= most, f'{len(s) - len(far)} of {len(s)} scenes close; {len(bad)} others can\'t be excused ({known} known) {bad[:6]}')
 graphics('OpenGL', 'both', 27, 220)
 if sys.platform == 'darwin': graphics('Metal', 'metal-both', 14, 189)
+
+# The same with Vulkan, watched by its validation layers if they are installed: a complaint ends the emulator with 3.
+# "fetch" blends in the program by reading the framebuffer, as on a phone that does so in order; elsewhere it draws
+# one triangle at a time.
+def vulkan(renderer, name, vk):
+    for v in vk + ',validate', vk:
+        t = run('--renderer', renderer, dol(name), vk=v)
+        if 'vulkan: no instance' not in t: break
+    said = [l for l in t.splitlines() if l.startswith('vulkan: ')][2:]
+    return t, said, 'watched' if 'validate' in v else 'not watched: no validation layers'
+t, said, how = vulkan('vulkan', 'gltest.dol', 'fetch')
+if 'no usable Vulkan' in t: print('skip Vulkan: none here')
+else:
+    vk = bench(t)
+    bad = [k for k in sw if ours[k] != vk.get(k) and k not in ('d001c', 'd0092')]
+    near_dolphin = sum(vk.get(k) in (sw[k], metal[k]) for k in sw)
+    report('framebuffer access, Vulkan', len(sw) == 236 and not bad and near_dolphin == 222 and not said, f'{len(bad)} differ from the software renderer {bad[:6]}, {near_dolphin} are one of Dolphin\'s answers; {how}, {len(said)} complaints {said[:1]}')
+    t, said, how = vulkan('vulkan-fast', 'gltest.dol', '')
+    bad = [k for k in sw if not near(vk.get(k, 0), bench(t).get(k, 99))]
+    report('framebuffer access, fast Vulkan', not bad and not said, f'{len(bad)} differ by more than one step {bad[:6]}; {how}, {len(said)} complaints {said[:1]}')
+    # Without reading the framebuffer, logic operations need the driver's help. MoltenVK offers none, which spoils
+    # 32 scenes; one that does has OpenGL's 27.
+    for name, vk, known, most in ('Vulkan reading the framebuffer', 'fetch', 14, 195), ('Vulkan with two source colours', 'nofetch', 59, 275):
+        t, said, how = vulkan('vulkan-both', 'gxtest.dol', vk)
+        s = scenes(t)
+        far = [k for k, o in sorted(s.items()) if max(o[:2]) >= .01]
+        bad = [k for k in far if s[k][2] == 0]
+        report('graphics, ' + name, len(s) >= 2500 and len(bad) <= known and len(far) <= most and not said, f'{len(s) - len(far)} of {len(s)} scenes close; {len(bad)} others can\'t be excused ({known} known) {bad[:6]}; {how}, {len(said)} complaints {said[:1]}')
 
 for n in 'mp3player', 'oggplayer', 'modplay':
     wav = os.path.join(tmp, n + '.wav')
