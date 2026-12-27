@@ -2,7 +2,7 @@
 
 `check_pe.py folder DIR` makes the folder of saves that `folder.txt.gz` was recorded on, and `check_pe.py files DIR`
 lists one the way that reference does."""
-import glob, hashlib, os, random, socket, struct, sys, threading, time, zlib
+import glob, hashlib, os, random, re, socket, struct, sys, threading, time, zlib
 
 def gci(code, name, blocks, seed, size=None):
     r = random.Random(seed)
@@ -57,6 +57,70 @@ class GameBoy(threading.Thread):
                 if what == b'\x99': continue
                 line.sendall({b'\x15': b'\x32', b'\x14': bytes(v ^ 0xA5 for v in word) + b'\x38'}.get(what, b'\x00\x04\x28'))
         except OSError: self.over = True
+
+class Echo:
+    """What exitest.c talks to over the network, all on this computer."""
+    PORT = 47001
+    def __init__(self):
+        self.said = []
+        self.udp, self.other = (socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2))
+        self.udp.bind(('127.0.0.1', self.PORT))
+        self.other.bind(('127.0.0.1', self.PORT + 1))
+        self.door = socket.create_server(('127.0.0.1', self.PORT))
+        for f in self.packets, self.calls: threading.Thread(target=f, daemon=True).start()
+    def packets(self):
+        while True:
+            b, who = self.udp.recvfrom(2000)
+            self.said.append(b[:5])
+            if b == b'other': self.other.sendto(b'from another', who)
+            elif b == b'calls': self.other.sendto(b'incoming', ('127.0.0.1', 26502))
+            else: self.udp.sendto(b[::-1], who)
+    def calls(self):
+        while True: threading.Thread(target=self.call, args=(self.door.accept()[0],), daemon=True).start()
+    def call(self, s):
+        answers = {b'hello': b'HELLO', b'much!': bytes(k * k >> 3 & 255 for k in range(5000)), b'piece': bytes(range(200))}
+        try:
+            while b := s.recv(5):
+                self.said.append(b)
+                if b not in answers: break
+                s.sendall(answers[b])
+        except OSError: pass
+        s.close()
+
+def cartridge(d, size):
+    """A made up ROM and a save of `size` bytes."""
+    os.makedirs(d, exist_ok=True)
+    noise = lambda n, name: b''.join(hashlib.sha256(b'%s %d' % (name, k)).digest() for k in range(n // 32))
+    open(os.path.join(d, 'cart.gba'), 'wb').write(noise(0x40000, b'rom'))
+    open(os.path.join(d, 'cart.sav'), 'wb').write(noise(size, b'save'))
+    return os.path.join(d, 'cart.gba')
+
+def sd_image(path):
+    """An SD card of 64 MiB: a FAT16 file system with hello.txt, and noise in the blocks that sdtest.c reads."""
+    b = bytearray(1 << 26)
+    b[:62] = struct.pack('<3s8sHBHBHHBHHHIIBBBI11s8s', b'\xEB\x3C\x90', b'DBLOOD  ', 512, 4, 600, 1, 512, 0, 0xF8, 128, 63, 255, 0, 1 << 17, 0x80, 0, 0x29, 1, b'NO NAME    ', b'FAT16   ')
+    b[510:512] = b'\x55\xAA'
+    for k in 1, 100, 300: b[k * 512:k * 512 + 4608] = b''.join(hashlib.sha256(b'%d %d' % (k, i)).digest() for i in range(144))
+    b[600 * 512:600 * 512 + 6] = b'\xF8\xFF\xFF\xFF\xFF\xFF'
+    text = b'from the SD card'
+    b[728 * 512:728 * 512 + 32] = struct.pack('<11sB14xHI', b'HELLO   TXT', 0x20, 2, len(text))
+    b[760 * 512:760 * 512 + len(text)] = text
+    open(path, 'wb').write(b)
+    return bytes(b)
+def sd_file(b, name):
+    """A file of such a card, by its short name."""
+    for k in range(728 * 512, 760 * 512, 32):
+        if b[k:k + 11] != name or b[k + 11] == 15: continue
+        n, size = struct.unpack('<HI', b[k + 26:k + 32])
+        out = b''
+        while 2 <= n < 0xFFF0:
+            out += b[(760 + (n - 2) * 4) * 512:][:2048]
+            n = struct.unpack('<H', b[600 * 512 + n * 2:][:2])[0]
+        return out[:size]
+def rolled(b):
+    v = 0
+    for x in b: v = ((v << 5 | v >> 27) + x) & 0xFFFFFFFF
+    return v
 
 def check(gekko, here, tmp, run, ref, bench, compare, report):
     dol = lambda name: os.path.join(here, name)
@@ -121,10 +185,62 @@ def check(gekko, here, tmp, run, ref, bench, compare, report):
     # In the Game Boy's cycles, 2^24 a second; the first is a sixtieth of a second.
     report('what the Game Boy got', n > 160 and len(boy.told) == n and boy.told[0] == (1 << 24) // 60 and [s[0] for s in boy.said[-160:]] == [0xFF, 0, 0x15, 0x14] * 40, f'{n} commands, {len(boy.told)} times')
 
+    # What goes into the card slots and serial port 1. The packets are the same as Dolphin's to the last byte.
+    echo = Echo()
+    for size in 512, 8192, 32768:
+        name = cartridge(os.path.join(tmp, f'cart{size}'), size)
+        net = ['--device', 'serial1', 'network'] if size == 512 else []
+        want = ref(f'exi_{size}.txt.gz')
+        compare(f'cartridge with a save of {size} bytes' + (', and the network adapter' if net else ''), want, run('--fields', 6000, '--device', 'slot-a', 'cartridge ' + name, *net, dol('exitest.dol')))
+        report('its save', f'FILE {hashlib.sha256(open(name[:-4] + ".sav", "rb").read()).hexdigest()}' in want, '')
+    report('what the server got', echo.said == [b'small', b'a som', b'other', b'calls', bytes(k * 7 & 255 for k in range(5)), b'hello', b'much!', b'piece', b'leave'], f'{len(echo.said)} messages')
+
+    # Dolphin would use a real microphone, so this is held against what the numbers in its source say.
+    name = os.path.join(tmp, 'voice.raw')
+    open(name, 'wb').write(struct.pack('<32000h', *range(32000)))
+    out = run('--fields', 900, '--device', 'slot-a', 'mic', '--device', 'slot-b', 'mic', '--mic', name, dol('exitest.dol'))
+    got, times = bench(out), [int(v, 16) for v in re.findall(r'BENCH t[0-9a-f]{4} ([0-9a-f]{8})', out)]
+    good, at, last, late, held, fresh = len(times) == 66, 0x1800, -1, 0, [0] * 64, 0
+    for k in range(6):
+        size, rate = 32 << k % 3, 11025 << k // 2
+        ticks = 486000000 // rate * (size // 2) / 12
+        late = max([late] + [abs(t - ticks) for t in times[k * 11:k * 11 + 11]])
+        for i in range(12):
+            status, b = got.get(f'd{at:04x}', 0) >> 16, [got.get(f'd{at + 1 + j:04x}', 0) for j in range(size // 4)]
+            at += 1 + size // 4
+            # The numbers after the last, or without enough new sound what is still in the buffer.
+            now = [v >> s & 0xFFFF for v in b for s in (16, 0)]
+            good &= status == (0x8000 | (k % 3) << 13 | (k // 2) << 11)
+            if now != held[:size // 2]:
+                good &= now == list(range(now[0], now[0] + size // 2)) and now[0] > last
+                held[:size // 2], last, fresh = now, now[-1], fresh + 1
+    report('microphone, listened to', bool(good) and fresh > 36 and late < 200, f'{len(times)} times, up to {late:.0f} ticks off, {fresh} of 72 buffers with new sound')
+
+    name = os.path.join(tmp, 'sd.img')
+    old = sd_image(name)
+    card = ['--device', 'slot-a', 'sd ' + name]
+    others = []
+    for k, slot in enumerate(('slot-b', 'serial2')):
+        others.append(os.path.join(tmp, f'sd{k}.img'))
+        sd_image(others[k])
+        card += ['--device', slot, 'sd ' + others[k]]
+    out = run('--fields', 6000, *card, dol('sdtest.dol'))
+    said = re.findall(r'SD ([^\r\n]*)', out)
+    want = ['start']
+    for n in 'ab2': want += [f'{n} there 1', f'{n} one 1 {rolled(old[2560:3072]):08x}', f'{n} nine 1 {rolled(old[51200:51200 + 4608]):08x}', f'{n} write 1', f'{n} write one 1', f'{n} same 1 1', f'{n} same 1 1']
+    new = open(name, 'rb').read()
+    report('SD cards in three places', said == want + ['file from the SD card', 'end'], f'{len(said)} lines' + ('' if said == want + ['file from the SD card', 'end'] else str(said)))
+    report('a file written to one', sd_file(new, b'MADEHE~1TXT') == b''.join(b'%d\n' % k for k in range(5000)), '')
+
 if __name__ == '__main__':
     if sys.argv[1] == 'folder': folder(sys.argv[2])
     elif sys.argv[1] == 'gba':
         boy = GameBoy()
         while not boy.over: time.sleep(.1)
         print(len(boy.said), boy.told[:3], boy.told[-160:][:8])
+    elif sys.argv[1] == 'echo':
+        echo = Echo()
+        time.sleep(float(sys.argv[2]))
+        print(echo.said)
+    elif sys.argv[1] == 'cartridge': print(cartridge(sys.argv[2], int(sys.argv[3])))
     else: print(files(sys.argv[2]), end='')

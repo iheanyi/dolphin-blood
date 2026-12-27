@@ -200,6 +200,7 @@ pub fn next_slice(c: Cpu) needs { std.Unsafe, Pool } {
     let card = exi_poll(c, now)
     reset_poll(c, now)
     let link = pe_si_poll(c, now)
+    let plug = pe_exi_poll(c, now)
     let gpu = rt_gpu_poll(c, now)
     let event = pe_poll(c, now)
     let audio = audio_poll(c, now)
@@ -217,6 +218,7 @@ pub fn next_slice(c: Cpu) needs { std.Unsafe, Pool } {
     let grant = std.num.min(beam, card)
     if gpu != 0 && gpu < grant { grant = gpu }
     if link != 0 && link < grant { grant = link }
+    if plug != 0 && plug < grant { grant = plug }
     if event != 0 && event < grant { grant = event }
     if audio < grant { grant = audio }
     if disc < grant { grant = disc }

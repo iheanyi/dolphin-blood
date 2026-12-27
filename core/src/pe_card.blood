@@ -313,3 +313,43 @@ fn pe_free_name(path: str, name: str) -> str needs { Host } {
     }
     now
 }
+
+// ---- Saves in and out while no game runs ----------------------------------------------------------------------
+
+const PF_FILE: u64 = 0xFFFF // where an AppSave is a file and not on a card
+
+/// The folder that the apps use as the card in slot `slot`, "a" or "b"; "" if they use a card.
+fn pe_saves_folder(saves: str, slot: str) -> str needs { std.Unsafe, Host } {
+    let now = pe_chosen(saves, "slot-$slot")
+    if now == "folder" { return "$saves/card-$slot" }
+    if !now.starts_with("folder ") { return "" }
+    let path = now[7..].trim().clone()
+    if path.starts_with("/") { path } else { "$saves/$path" }
+}
+/// Lists the saves in such a folder.
+fn pe_folder_saves(dir: str, mut out: Vec<AppSave>) needs { std.Unsafe, Host } {
+    for path in [dir.clone(), "$dir.jp"] { for name in pe_gci_files(path) ?? [] {
+        let b = read_file("$path/$name")
+        if b.len() < 64 { continue }
+        out.push(AppSave { card: "$path/$name", at: PF_FILE, game: std.text.from_utf8_lossy(b[0..6]), name: pe_until_zero(b[8..40]), blocks: b[0x38].to_u32() << 8 | b[0x39].to_u32() })
+    } }
+}
+/// Adds a save to such a folder, which begins with what is on the card image `image`. Returns what went wrong, or "".
+fn pe_folder_add(dir: str, image: str, gci: [u8]) -> str needs { std.Unsafe, Host } {
+    let japan = gci[3] == 74
+    let path = if japan { "$dir.jp" } else { dir.clone() }
+    if pe_gci_files(path) is .None {
+        if Host.make_dir(std.bytes.of_str(path)) == 0 { return "The folder of saves can't be made" }
+        for q in ["", ".251", ".59"] { pe_folder_fill(path, rt_card_path(image, "${if japan { ".jp" } else { "" }}$q"), japan) }
+    }
+    for name in pe_gci_files(path) ?? [] {
+        let b = read_file("$path/$name")
+        if b.len() < 64 { continue }
+        let same = true
+        // As `app_save_add` tells saves apart.
+        for i in 0..40u64 { if i != 6 && i != 7 && b[i] != gci[i] { same = false } }
+        if same { return "This save is in the folder of saves already" }
+    }
+    if Host.file_write(std.bytes.of_str("$path/${pe_free_name(path, pe_gci_name(gci, japan))}"), gci) == 0 { return "The folder of saves can't be written to" }
+    ""
+}

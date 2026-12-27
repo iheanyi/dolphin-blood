@@ -1,0 +1,430 @@
+/// What can be plugged in where memory cards and serial devices go: a microphone, an SD card, a Game Boy Advance
+/// cartridge (pe_cart.blood) and the broadband adapter (pe_net.blood and on).
+///
+/// Each device has 64 bytes in the state block for a transfer under way, and memory of its own for the rest. That
+/// isn't in save states: like a memory card, it stays as it is when one is loaded.
+namespace gekko
+
+const PE_CARD: u32 = 0 // a memory card or nothing
+const PE_MIC: u32 = 1
+const PE_SD: u32 = 2
+const PE_CART: u32 = 3
+const PE_NET: u32 = 4
+
+/// Where the device is that `sel` selects on channel `ch`: 0 and 1 are the card slots, 2 is serial port 2 and 3 is
+/// serial port 1, where the broadband adapter goes. 4 is none of them.
+fn pe_place(ch: u32, sel: u32) -> u32 { if sel == 1 && ch < 3 { ch } else if sel == 4 && ch == 0 { 3 } else { 4 } }
+fn pe_plugged(c: Cpu, k: u32) -> u32 needs { std.Unsafe } { if k < 4 { get(c, pe_word(PE_PLUGS, k)) } else { PE_CARD } }
+@overflow(wrap) fn pe_regs(c: Cpu, k: u32) -> u64 { c.st + PE_DEVICES + (k & 3).to_u64() * 64 }
+fn pe_own(c: Cpu, k: u32) -> u64 needs { std.Unsafe } { get64(c, PE_OWN + (k & 3).to_u64() * 8) }
+
+/// Puts a device in a place, with its memory at `own`.
+fn pe_plug(c: Cpu, k: u32, kind: u32, own: u64) needs { std.Unsafe } {
+    put(c, pe_word(PE_PLUGS, k), kind)
+    put64(c, PE_OWN + (k & 3).to_u64() * 8, own)
+    mem_zero(pe_regs(c, k), 64)
+}
+
+/// The channel's device select changed from `was` to `sel`.
+fn pe_select(c: Cpu, ch: u32, was: u32, sel: u32) needs { std.Unsafe } {
+    let k = pe_place(ch, was ^ sel)
+    let p = pe_regs(c, k)
+    match pe_plugged(c, k) {
+        PE_MIC | PE_SD if sel != 0 => st32(p, 0),
+        PE_NET if sel != 0 => st32(p + PN_VALID, 0),
+        _ => (),
+    }
+}
+
+/// Whether the device in place `k` wants to interrupt.
+fn pe_wants(c: Cpu, k: u32) -> bool needs { std.Unsafe } {
+    match pe_plugged(c, k) {
+        PE_MIC => pe_mic_due(c, k),
+        PE_NET => (ld8(pe_own(c, k) + PN_CAUSE) & ld8(pe_own(c, k) + PN_MASK)) != 0,
+        _ => false,
+    }
+}
+/// Sets the interrupt bits of the devices here. Serial port 1 has channel 2's.
+fn pe_exi_wants(c: Cpu) needs { std.Unsafe } {
+    for k in 0..2u32 { if pe_wants(c, k) { w32(c, 0x6800 + k * 20, r32(c, 0x6800 + k * 20) | 2) } }
+    if pe_plugged(c, 3) == PE_CARD { return }
+    w32(c, 0x6828, r32(c, 0x6828) & ~2u32 | (if pe_wants(c, 3) { 2 } else { 0 }))
+}
+
+/// Runs the transfer that control register `v` of the channel at `base` describes with the device in place `k`.
+@overflow(wrap)
+fn pe_exi_move(c: Cpu, k: u32, base: u32, v: u32) needs { std.Unsafe, Pool } {
+    let kind = v >> 2 & 3
+    let device = pe_plugged(c, k)
+    let bytes = device == PE_MIC || device == PE_SD
+    if (v & 2) != 0 {
+        let at = r32(c, base + 4)
+        let n = r32(c, base + 8)
+        if kind > 1 { return }
+        if bytes {
+            for i in 0..n {
+                let p = host(c, at + i & 0x01FF_FFFF)
+                let r = pe_exi_byte(c, k, if kind == 0 { 0 } else { ld8(p).to_u32() })
+                if kind == 0 { st8(p, r.to_u8()) }
+            }
+        } else if device == PE_NET { pe_bba_dma(c, k, kind, at, n) }
+        return
+    }
+    let n = (v >> 4 & 3) + 1
+    let data = r32(c, base + 16)
+    if bytes {
+        let out: u32 = 0
+        for i in 0..n { out |= pe_exi_byte(c, k, if kind == 0 { 0 } else { data >> (24 - i * 8) & 0xFF }) << (24 - i * 8) }
+        if kind != 1 { w32(c, base + 16, out) }
+        return
+    }
+    match kind {
+        0 => w32(c, base + 16, if device == PE_NET { pe_bba_read(c, k, n) } else { pe_cart_read(c, k, n) }),
+        1 => if device == PE_NET { pe_bba_write(c, k, data, n) } else { pe_cart_write(c, k, data, n) },
+        _ => (),
+    }
+}
+fn pe_exi_byte(c: Cpu, k: u32, b: u32) -> u32 needs { std.Unsafe } { if pe_plugged(c, k) == PE_SD { pe_sd_byte(c, k, b) } else { pe_mic_byte(c, k, b) } }
+
+/// Does what is due; returns the cycles until more is, 0 with nothing to come.
+@overflow(wrap)
+fn pe_exi_poll(c: Cpu, now: u64) -> u64 needs { std.Unsafe, Pool } {
+    let wait: u64 = 0
+    for k in 0..4u32 {
+        let n: u64 = match pe_plugged(c, k) {
+            PE_MIC => {
+                let due = ld64(pe_regs(c, k) + PM_DUE)
+                if due != 0 && now >= due { exi_update(c) }
+                let next = ld64(pe_regs(c, k) + PM_DUE)
+                if next > now { next - now } else { 0 }
+            }
+            PE_NET => pe_bba_poll(c, k, now),
+            _ => 0,
+        }
+        if n != 0 && (wait == 0 || n < wait) { wait = n }
+    }
+    wait
+}
+
+// ---- Microphone ---------------------------------------------------------------------------------------------
+
+// In the state block, after the position and the command:
+const PM_STATUS: u64 = 8
+const PM_AT: u64 = 12 // in the buffer the game reads
+const PM_DUE: u64 = 16 // u64: the cycle at which the next buffer is full, 0 if none will be
+// In its own memory:
+const PM_WRITE: u64 = 0 // u32: samples in and out so far
+const PM_READ: u64 = 4
+const PM_OVER: u64 = 8 // some were lost
+const PM_BUTTON: u64 = 12
+const PM_GAIN: u64 = 16 // f32
+const PM_BUFFER: u64 = 0x40
+const PM_SOUND: u64 = 0x200
+const PM_ROOM: u32 = 0x8000 // samples, a power of two
+
+@overflow(wrap) fn pe_mic_hz(status: u32) -> u32 { 11025 << (status >> 11 & 3) }
+/// Bytes in a buffer: 32, 64 or 128.
+@overflow(wrap) fn pe_mic_size(status: u32) -> u32 { std.num.min(32 << (status >> 13 & 3), 128) }
+
+/// How many samples a second the game wants from the microphone in card slot `k`, 0 while it isn't listening.
+pub fn pe_mic_rate(c: Cpu, k: u32) -> u32 needs { std.Unsafe } {
+    let status = ld32(pe_regs(c, k) + PM_STATUS)
+    if pe_plugged(c, k) == PE_MIC && (status & 0x8000) != 0 { pe_mic_hz(status) } else { 0 }
+}
+/// Gives the microphone in slot `k` the `n` samples at `from`, signed 16-bit numbers as the host has them.
+@overflow(wrap)
+pub fn pe_mic_hear(c: Cpu, k: u32, from: u64, n: u32) needs { std.Unsafe } {
+    if pe_mic_rate(c, k) == 0 { return }
+    let m = pe_own(c, k)
+    let gain = std.f32.from_bits(ld32(m + PM_GAIN))
+    for i in 0..n {
+        let v = ld16(from + i.to_u64() * 2).to_i16().to_f32() * gain
+        let s = if v > 32767.0f32 { 32767 } else if v < -32768.0f32 { -32768 } else { v.to_i32() }
+        let at = ld32(m + PM_WRITE)
+        st16(m + PM_SOUND + (at & PM_ROOM - 1).to_u64() * 2, s.to_u32().to_u16().swap_bytes())
+        st32(m + PM_WRITE, at + 1)
+    }
+    // Dolphin keeps 500 buffers and starts anew when they are full.
+    if ld32(m + PM_WRITE) - ld32(m + PM_READ) > pe_mic_size(ld32(pe_regs(c, k) + PM_STATUS)) / 2 * 500 {
+        st32(m + PM_READ, ld32(m + PM_WRITE))
+        st32(m + PM_OVER, 1)
+    }
+}
+/// The button on the microphone in slot `k`.
+pub fn pe_mic_button(c: Cpu, k: u32, down: bool) needs { std.Unsafe } {
+    if pe_plugged(c, k) == PE_MIC { st32(pe_own(c, k) + PM_BUTTON, if down { 1 } else { 0 }) }
+}
+
+@overflow(wrap)
+fn pe_mic_next(c: Cpu, p: u64) needs { std.Unsafe } {
+    let status = ld32(p + PM_STATUS)
+    st64(p + PM_DUE, cycles(c) + CPU_HZ / pe_mic_hz(status).to_u64() * (pe_mic_size(status) / 2).to_u64())
+    end_slice(c)
+}
+fn pe_mic_due(c: Cpu, k: u32) -> bool needs { std.Unsafe } {
+    let p = pe_regs(c, k)
+    if ld64(p + PM_DUE) == 0 || cycles(c) < ld64(p + PM_DUE) { return false }
+    if (ld32(p + PM_STATUS) & 0x8000) != 0 { pe_mic_next(c, p) } else { st64(p + PM_DUE, 0) }
+    true
+}
+@overflow(wrap)
+fn pe_mic_byte(c: Cpu, k: u32, b: u32) -> u32 needs { std.Unsafe } {
+    let p = pe_regs(c, k)
+    let m = pe_own(c, k)
+    let pos = ld32(p)
+    st32(p, pos + 1)
+    if pos == 0 {
+        st32(p + 4, b)
+        return 0xFF
+    }
+    let high = pos == 1
+    let status = ld32(p + PM_STATUS)
+    match ld32(p + 4) {
+        0x00 => if pos == 2 { 0x0A } else if pos < 6 { 0 } else { b },
+        0x40 if pos < 3 => {
+            if high {
+                status = status & ~0x100u32 | ld32(m + PM_BUTTON) << 8
+                if ld32(m + PM_OVER) != 0 { status |= 0x200 }
+                st32(m + PM_OVER, 0)
+            }
+            st32(p + PM_STATUS, if high { status } else { status & ~0x200u32 })
+            if high { status >> 8 } else { status & 0xFF }
+        }
+        0x80 if pos < 3 => {
+            let now = if high { status & 0xFF | b << 8 } else { status & 0xFF00 | b }
+            st32(p + PM_STATUS, now)
+            if (status & 0x8000) == 0 && (now & 0x8000) != 0 {
+                st32(m + PM_READ, ld32(m + PM_WRITE))
+                st32(m + PM_OVER, 0)
+                pe_mic_next(c, p)
+            }
+            b
+        }
+        0x20 => {
+            let at = ld32(p + PM_AT)
+            let size = pe_mic_size(status)
+            let from = ld32(m + PM_READ)
+            // Without enough new sound the last buffer comes again.
+            if at == 0 && (status & 0x8000) != 0 && ld32(m + PM_WRITE) - from >= size / 2 {
+                for i in 0..size / 2 { st16(m + PM_BUFFER + i.to_u64() * 2, ld16(m + PM_SOUND + (from + i & PM_ROOM - 1).to_u64() * 2)) }
+                st32(m + PM_READ, from + size / 2)
+            }
+            st32(p + PM_AT, (at + 1) % size)
+            ld8(m + PM_BUFFER + (at & 127).to_u64()).to_u32()
+        }
+        _ => b,
+    }
+}
+
+// ---- SD card ------------------------------------------------------------------------------------------------
+
+// Dolphin has none. A high capacity card in SPI mode, as the "SD Physical Layer Simplified Specification" has it:
+// blocks of 512 bytes, counted from the start. In the state block, after the position:
+const PD_DOING: u64 = 4 // 0 waiting for a command, 1 sending an answer, 2 reading blocks on, 3 waiting for a block, 4 taking it
+const PD_CMD: u64 = 8 // the command's 6 bytes as they come
+const PD_GOT: u64 = 16 // how many of them, or of a block
+const PD_BLOCK: u64 = 20
+const PD_LEFT: u64 = 24 // bytes of the answer
+const PD_SENT: u64 = 28
+const PD_FLAGS: u64 = 32 // 1 is idle, 2 had an application command, 4 writes many blocks, 8 reads many
+// In its own memory:
+const PD_IMAGE: u64 = 0 // u64: address of the image
+const PD_BLOCKS: u64 = 8 // u64
+const PD_OUT: u64 = 0x40 // the answer
+const PD_IN: u64 = 0x400
+
+@overflow(wrap)
+fn pe_crc7(p: u64, n: u64) -> u8 needs { std.Unsafe } {
+    let crc: u32 = 0
+    for k in 0..n {
+        crc = crc ^ ld8(p + k).to_u32()
+        for i in 0..8 { crc = if (crc & 0x80) != 0 { (crc << 1 ^ 0x12) & 0xFF } else { crc << 1 } }
+    }
+    (crc | 1).to_u8()
+}
+@overflow(wrap)
+fn pe_crc16(p: u64, n: u64) -> u32 needs { std.Unsafe } {
+    let crc: u32 = 0
+    for k in 0..n {
+        crc = crc ^ ld8(p + k).to_u32() << 8
+        for i in 0..8 { crc = (if (crc & 0x8000) != 0 { crc << 1 ^ 0x1021 } else { crc << 1 }) & 0xFFFF }
+    }
+    crc
+}
+/// Adds a byte to the answer.
+fn pe_sd_say(p: u64, m: u64, b: u32) needs { std.Unsafe } {
+    let n = ld32(p + PD_LEFT)
+    st8(m + PD_OUT + n.to_u64(), (b & 0xFF).to_u8())
+    st32(p + PD_LEFT, n + 1)
+}
+/// Adds the `n` bytes at `from` as a block of data.
+fn pe_sd_say_block(p: u64, m: u64, from: u64, n: u64) needs { std.Unsafe } {
+    pe_sd_say(p, m, 0xFE)
+    for k in 0..n { pe_sd_say(p, m, ld8(from + k).to_u32()) }
+    let crc = pe_crc16(from, n)
+    pe_sd_say(p, m, crc >> 8)
+    pe_sd_say(p, m, crc)
+}
+/// Adds the next block of the image, or an error past its end.
+fn pe_sd_next(p: u64, m: u64) needs { std.Unsafe } {
+    let k = ld32(p + PD_BLOCK).to_u64()
+    if k >= ld64(m + PD_BLOCKS) {
+        pe_sd_say(p, m, 0x08)
+        return
+    }
+    st32(p + PD_BLOCK, k.to_u32() + 1)
+    pe_sd_say(p, m, 0xFF)
+    pe_sd_say_block(p, m, ld64(m + PD_IMAGE) + k * 512, 512)
+}
+@overflow(wrap)
+fn pe_sd_command(p: u64, m: u64) needs { std.Unsafe } {
+    let flags = ld32(p + PD_FLAGS)
+    let app = (flags & 2) != 0
+    let what = (ld8(p + PD_CMD) & 0x3F).to_u32()
+    let arg = ld32(p + PD_CMD + 1).swap_bytes()
+    st32(p + PD_LEFT, 0)
+    st32(p + PD_SENT, 0)
+    st32(p + PD_DOING, 1)
+    let quiet = if what == 0 { 1 } else if app && what == 41 { 0 } else { flags & 1 }
+    st32(p + PD_FLAGS, quiet | (if what == 55 { 2 } else { 0 }))
+    pe_sd_say(p, m, 0xFF)
+    let beyond = arg.to_u64() >= ld64(m + PD_BLOCKS)
+    // The card's descriptions of itself, built where a block comes in.
+    let own = m + PD_IN
+    if what == 9 || what == 10 || app && (what == 51 || what == 13) { mem_zero(own, 64) }
+    match what {
+        8 => {
+            pe_sd_say(p, m, quiet)
+            for i in 0..4u32 { pe_sd_say(p, m, (arg & 0xFFF) >> (24 - i * 8)) }
+        }
+        9 => {
+            // Version 2, 25 MHz, all the usual classes of commands, 512 KiB units.
+            let size = (ld64(m + PD_BLOCKS) / 1024 - 1).to_u32()
+            for q in [(0u64, 0x40u32), (1, 0x0E), (3, 0x32), (4, 0x5B), (5, 0x59), (7, size >> 16 & 0x3F), (8, size >> 8), (9, size), (10, 0x7F), (11, 0x80), (12, 0x0A), (13, 0x40)] { st8(own + q.0, (q.1 & 0xFF).to_u8()) }
+            st8(own + 15, pe_crc7(own, 15))
+            pe_sd_say(p, m, quiet)
+            pe_sd_say_block(p, m, own, 16)
+        }
+        10 => {
+            bytes_to(own, std.bytes.of_str("\x00DBBLOOD"))
+            for q in [(8u64, 0x10u8), (12, 1), (13, 1), (14, 0xAC)] { st8(own + q.0, q.1) }
+            st8(own + 15, pe_crc7(own, 15))
+            pe_sd_say(p, m, quiet)
+            pe_sd_say_block(p, m, own, 16)
+        }
+        13 => {
+            pe_sd_say(p, m, quiet)
+            pe_sd_say(p, m, 0)
+            if app { pe_sd_say_block(p, m, own, 64) }
+        }
+        17 | 18 if beyond => pe_sd_say(p, m, quiet | 0x40),
+        17 | 18 => {
+            pe_sd_say(p, m, quiet)
+            st32(p + PD_BLOCK, arg)
+            pe_sd_next(p, m)
+            if what == 18 { st32(p + PD_FLAGS, quiet | 8) }
+        }
+        24 | 25 => {
+            pe_sd_say(p, m, if beyond { quiet | 0x40 } else { quiet })
+            st32(p + PD_BLOCK, arg)
+            if !beyond { st32(p + PD_FLAGS, quiet | (if what == 25 { 0x14 } else { 0x10 })) }
+        }
+        51 if app => {
+            for q in [(0u64, 2u8), (1, 0x35), (2, 0x80)] { st8(own + q.0, q.1) }
+            pe_sd_say(p, m, quiet)
+            pe_sd_say_block(p, m, own, 8)
+        }
+        58 => {
+            pe_sd_say(p, m, quiet)
+            for v in [if quiet == 0 { 0xC0u32 } else { 0x40 }, 0xFF, 0x80, 0] { pe_sd_say(p, m, v) }
+        }
+        0 | 12 | 16 | 23 | 55 | 59 => pe_sd_say(p, m, quiet),
+        41 if app => pe_sd_say(p, m, quiet),
+        _ => pe_sd_say(p, m, quiet | 4),
+    }
+}
+/// Exchanges a byte: the card answers while the console sends FFs, and takes commands even then.
+@overflow(wrap)
+fn pe_sd_byte(c: Cpu, k: u32, b: u32) -> u32 needs { std.Unsafe } {
+    let p = pe_regs(c, k)
+    let m = pe_own(c, k)
+    let got = ld32(p + PD_GOT)
+    let doing = ld32(p + PD_DOING)
+    if doing == 4 {
+        st8(m + PD_IN + got.to_u64(), b.to_u8())
+        st32(p + PD_GOT, got + 1)
+        if got + 1 < 514 { return 0xFF }
+        let at = ld32(p + PD_BLOCK).to_u64()
+        let fits = at < ld64(m + PD_BLOCKS)
+        if fits { mem_copy(ld64(m + PD_IMAGE) + at * 512, m + PD_IN, 512) }
+        st32(p + PD_BLOCK, at.to_u32() + 1)
+        st32(p + PD_GOT, 0)
+        st32(p + PD_LEFT, 0)
+        st32(p + PD_SENT, 0)
+        st32(p + PD_DOING, 1)
+        // Taken or not, then busy for a moment.
+        for v in [if fits { 0xE5u32 } else { 0xED }, 0, 0, 0xFF] { pe_sd_say(p, m, v) }
+        if (ld32(p + PD_FLAGS) & 4) == 0 { st32(p + PD_FLAGS, ld32(p + PD_FLAGS) & ~0x10u32) }
+        return 0xFF
+    }
+    let out: u32 = 0xFF
+    if doing == 1 {
+        let sent = ld32(p + PD_SENT)
+        if sent < ld32(p + PD_LEFT) {
+            out = ld8(m + PD_OUT + sent.to_u64()).to_u32()
+            st32(p + PD_SENT, sent + 1)
+        }
+        if sent + 1 >= ld32(p + PD_LEFT) {
+            let flags = ld32(p + PD_FLAGS)
+            st32(p + PD_LEFT, 0)
+            st32(p + PD_SENT, 0)
+            if (flags & 8) != 0 { pe_sd_next(p, m) } else { st32(p + PD_DOING, if (flags & 0x10) != 0 { 3 } else { 0 }) }
+        }
+    }
+    if doing == 3 && (b == 0xFE || b == 0xFC) && got == 0 {
+        st32(p + PD_DOING, 4)
+        return out
+    }
+    if doing == 3 && b == 0xFD && got == 0 {
+        st32(p + PD_FLAGS, ld32(p + PD_FLAGS) & 1)
+        st32(p + PD_LEFT, 0)
+        st32(p + PD_DOING, 1)
+        for v in [0xFFu32, 0, 0xFF] { pe_sd_say(p, m, v) }
+        return out
+    }
+    if got == 0 && (b & 0xC0) != 0x40 { return out }
+    st8(p + PD_CMD + got.to_u64(), b.to_u8())
+    st32(p + PD_GOT, got + 1)
+    if got == 5 {
+        st32(p + PD_GOT, 0)
+        pe_sd_command(p, m)
+    }
+    out
+}
+/// Puts the image of an SD card in place `k`, as in SD Gecko (the card slots) or SD2SP2 (serial port 2).
+fn pe_sd_insert(c: Cpu, k: u32, path: str) -> bool needs { std.Unsafe, Host } {
+    // Without the file there is no card; mapping it would make one.
+    let there = Host.file_map(std.bytes.of_str(path))
+    if there == 0 { return false }
+    Host.unmap(there, Host.file_size())
+    let image = Host.card_map(std.bytes.of_str(path), 0)
+    let n = Host.file_size()
+    let own = Host.zeroed(0x1000)
+    if image == 0 || own == 0 || n < 0x8_0000 { return false }
+    st64(own + PD_IMAGE, image)
+    st64(own + PD_BLOCKS, n / 0x8_0000 * 1024)
+    pe_plug(c, k, PE_SD, own)
+    true
+}
+/// Puts a microphone in card slot `k`, made louder by `db` decibels.
+fn pe_mic_plug(c: Cpu, k: u32, db: i64) -> bool needs { std.Unsafe, Host } {
+    let own = Host.zeroed(0x2_0000)
+    if own == 0 { return false }
+    // A decibel is a factor of 10 to the power of 1/20.
+    let gain = 1.0f32
+    for i in 0..std.num.clamp(db, 0, 60) { gain *= 1.122_018_5f32 }
+    for i in 0..std.num.clamp(-db, 0, 60) { gain /= 1.122_018_5f32 }
+    st32(own + PM_GAIN, gain.to_bits())
+    pe_plug(c, k, PE_MIC, own)
+    true
+}

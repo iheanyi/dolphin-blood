@@ -58,3 +58,83 @@ fn pe_hear(s: i32, most: u64, ms: i32) -> Option<Vec<u8>> needs { Pool } {
     b.truncate(n.to_u64())
     .Some(b)
 }
+/// Opens a port for connections at the address `ip`.
+fn pe_listen_at(ip: u32, port: u32) -> i32 needs { Pool } {
+    let s = Pool.pe_socket(2, 1, 0)
+    if s >= 0 && Pool.pe_bind(s, pe_address(ip, port), 16) == 0 && Pool.pe_listen(s, 8) == 0 { return s }
+    pe_shut(s)
+    -1
+}
+/// Turns socket option `name` on, by its number on macOS and on Linux.
+fn pe_turn_on(s: i32, mac: i32, linux: i32) needs { Pool } {
+    let one: [u8; 4] = [1, 0, 0, 0]
+    let _ = if std.os.macos() { Pool.pe_setsockopt(s, 0xFFFF, mac, one, 4) } else { Pool.pe_setsockopt(s, 1, linux, one, 4) }
+}
+/// A UDP socket at `ip` and `port`. The one with number `shared` hears what is sent to everybody at `group`, and other
+/// programs may have it too. Negative if the port is taken.
+fn pe_udp(ip: u32, port: u32, group: u32, shared: u32) -> i32 needs { Pool } {
+    let s = Pool.pe_socket(2, 2, 0)
+    if s < 0 { return -1 }
+    pe_turn_on(s, 0x20, 6) // broadcasts
+    if port != shared {
+        if Pool.pe_bind(s, pe_address(ip, port), 16) == 0 { return s }
+        pe_shut(s)
+        return -1
+    }
+    pe_turn_on(s, 4, 2)
+    pe_turn_on(s, 0x200, 15)
+    let at = pe_address(ip, 0)
+    let own: [u8; 4] = [at[4], at[5], at[6], at[7]]
+    let to = pe_address(group, 0)
+    let both: [u8; 8] = [to[4], to[5], to[6], to[7], at[4], at[5], at[6], at[7]]
+    let mac = std.os.macos()
+    let _ = Pool.pe_setsockopt(s, 0, if mac { 11 } else { 34 }, [1], 1)
+    let ok = Pool.pe_bind(s, pe_address(0, port), 16) == 0 || Pool.pe_bind(s, pe_address(ip, port), 16) == 0
+    if ok && Pool.pe_setsockopt(s, 0, if mac { 9 } else { 32 }, own, 4) == 0 && Pool.pe_setsockopt(s, 0, if mac { 12 } else { 35 }, both, 8) == 0 { return s }
+    pe_shut(s)
+    -1
+}
+/// Begins to connect from `ip` to `to`; `pe_called` says how it went. Negative if it can't.
+fn pe_call(ip: u32, to: u32, port: u32) -> i32 needs { Pool } {
+    let s = Pool.pe_socket(2, 1, 0)
+    if s < 0 { return -1 }
+    pe_set_up(s)
+    Pool.pe_dont_wait(s)
+    let _ = Pool.pe_bind(s, pe_address(ip, 0), 16)
+    let _ = Pool.pe_connect(s, pe_address(to, port), 16)
+    s
+}
+/// 1 once connected, -1 if that failed, 0 until then. `spare` has room for two numbers.
+fn pe_called(s: i32, spare: u64) -> i32 needs { std.Unsafe, Pool } {
+    let v = s.to_u32()
+    let q: [u8; 8] = [(v & 255).to_u8(), (v >> 8 & 255).to_u8(), (v >> 16 & 255).to_u8(), (v >> 24).to_u8(), 4, 0, 0, 0]
+    if Pool.pe_poll(mut q, 1, 0) <= 0 { return 0 }
+    st32(spare, 0)
+    st32(spare + 4, 4)
+    let mac = std.os.macos()
+    let bad = Pool.pe_getsockopt(s, if mac { 0xFFFF } else { 1 }, if mac { 0x1007 } else { 4 }, spare, spare + 4) != 0
+    if bad || ld32(spare) != 0 { -1 } else { 1 }
+}
+/// This computer's address on the network it reaches others through, 0 without one. Connecting UDP sends nothing.
+fn pe_own_address(spare: u64) -> u32 needs { std.Unsafe, Pool } {
+    let s = Pool.pe_socket(2, 2, 0)
+    if s < 0 { return 0 }
+    st32(spare + 4, 0)
+    st32(spare + 16, 16)
+    // An address that is kept for examples and that nobody has.
+    if Pool.pe_connect(s, pe_address(0xC000_0201, 9), 16) == 0 { let _ = Pool.pe_getsockname(s, spare, spare + 16) }
+    pe_shut(s)
+    ld32(spare + 4).swap_bytes()
+}
+/// The address that `text` writes as four numbers, 0 if it isn't one.
+fn pe_ip(text: str) -> u32 {
+    let v: u32 = 0
+    let n: u32 = 0
+    for part in text.trim().split(".") {
+        let k = std.num.parse_u64(part) ?? 256
+        if k > 255 || n == 4 { return 0 }
+        v = v << 8 | k.to_u32()
+        n += 1
+    }
+    if n == 4 { v } else { 0 }
+}

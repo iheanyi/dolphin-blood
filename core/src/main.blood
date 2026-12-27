@@ -159,12 +159,27 @@ pub fn base16(s: str) -> u32 {
     v
 }
 
+/// Gives the microphones a field's worth of the `n` samples at `p`, from number `at` on, at whatever rate the game
+/// wants them. Returns where to go on.
+@overflow(wrap)
+fn speak(c: Cpu, p: u64, n: u64, at: u64) -> u64 needs { std.Unsafe } {
+    let next = at
+    for k in 0..2u32 {
+        let more = std.num.min((pe_mic_rate(c, k) / 50).to_u64(), n - std.num.min(at, n))
+        if p == 0 || more == 0 { continue }
+        pe_mic_hear(c, k, p + at * 2, more.to_u32())
+        next = at + more
+    }
+    next
+}
+
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let path = ""
     let wav = ""
     let cards = ["", ""]
     let folders: [str; 2] = ["", ""]
     let devices: Vec<(str, str)> = [] // see `pe_set`
+    let voice = "" // sound for a microphone
     let typed = "" // the numbers of keys held on keyboards
     let image = "" // the card that a new folder starts with
     let sram = ""
@@ -349,6 +364,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             k += 3
             continue
         }
+        if args[k] == "--mic" && k + 1 < args.len() {
+            voice = args[k + 1].clone()
+            k += 2
+            continue
+        }
         if args[k] == "--keys" && k + 1 < args.len() {
             typed = args[k + 1].clone()
             k += 2
@@ -395,7 +415,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         return 0
     }
     if path == "" {
-        std.sys.Stdio.eprintln("usage: gekko [--interp] [--mmu] [--pal] [--component] [--language 0-5] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--folder-a DIR] [--folder-b DIR] [--folder-image FILE] [--device NAME VALUE]... [--keys USB,...] [--sram FILE] [--import-save FILE.gci]... [--export-saves PREFIX] [--disc2 FILE] [--cheats FILE.ini] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--renderer software|gl|gl-fast|both|metal|metal-fast|metal-both|metal-both-fast] [--scale N] [--programs DIR] [--hash] [--dsp hle|lle] [--resets N] [--about] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
+        std.sys.Stdio.eprintln("usage: gekko [--interp] [--mmu] [--pal] [--component] [--language 0-5] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--folder-a DIR] [--folder-b DIR] [--folder-image FILE] [--device NAME VALUE]... [--keys USB,...] [--mic FILE] [--sram FILE] [--import-save FILE.gci]... [--export-saves PREFIX] [--disc2 FILE] [--cheats FILE.ini] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--renderer software|gl|gl-fast|both|metal|metal-fast|metal-both|metal-both-fast] [--scale N] [--programs DIR] [--hash] [--dsp hle|lle] [--resets N] [--about] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
         return 2
     }
     if about {
@@ -508,12 +528,15 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                     std.sys.Stdio.eprintln(if same { "lockstep ok" } else { "lockstep MISMATCH" })
                     return if same { 0 } else { 1 }
                 }
-                if wav == "" && every == 0 && presses.len() == 0 && save == "" && cheats == "" {
+                if wav == "" && every == 0 && presses.len() == 0 && save == "" && cheats == "" && voice == "" {
                     run_jit(mut j, fields)
                 } else {
                     let sound: Vec<u8> = []
                     let heard: u32 = 0
                     let music: Vec<u8> = []
+                    let voice_at = if voice == "" { 0 } else { Host.file_map(std.bytes.of_str(voice)) }
+                    let voice_len = Host.file_size() / 2
+                    let spoken: u64 = 0
                     let played: u32 = 0
                     let f = get(c, H_FRAMES)
                     while !stopped(c) && (fields == 0 || f < fields || save != "") {
@@ -522,6 +545,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                         set_pad(c, 0, now, held.1, 0)
                         f += 1
                         rt_cheats_run(c, mut codes)
+                        spoken = speak(c, voice_at, voice_len, spoken)
                         run_jit(mut j, f)
                         let _ = pe_cards_sync(c)
                         heard = take_sound(c, A_FRAMES, A_RING, heard, mut sound)

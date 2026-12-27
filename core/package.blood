@@ -7,7 +7,8 @@ Package {
         symbols: ["host_*", "gekko_*", "@indirect",
             // What the OpenGL renderer calls.
             "dlopen", "dlsym", "getenv", "write", "opendir", "readdir", "closedir", "rename", "access",
-            "socket", "bind", "listen", "accept", "send", "recv", "poll", "close", "setsockopt", "memcpy", "munmap",
+            "socket", "bind", "listen", "accept", "send", "recv", "poll", "close", "setsockopt",
+            "getsockopt", "connect", "sendto", "recvfrom", "getsockname", "memcpy", "munmap",
             // What the Metal renderer calls: functions, then methods.
             "MTLCreateSystemDefaultDevice", "objc_autoreleasePoolPush", "objc_autoreleasePoolPop", "objc_retain",
             "objc_release", "objc_getClass", "CFStringCreateWithBytes", "malloc", "free",

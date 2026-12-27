@@ -179,6 +179,8 @@ uint64_t host_card_map(const uint8_t *path, size_t n, uint64_t len) {
   return (uint64_t)p;
 }
 int32_t host_file_new(void) { return file_new; }
+// Has connecting a socket not wait. In C because fcntl takes any number of arguments, which Blood can't pass.
+void host_dont_wait(int32_t s) { fcntl(s, F_SETFL, fcntl(s, F_GETFL) | O_NONBLOCK); }
 
 // Seconds since 1970 on the local clock.
 uint64_t host_local_seconds(void) {

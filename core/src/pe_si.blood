@@ -17,8 +17,10 @@ fn pe_kind(c: Cpu, k: u32) -> u32 needs { std.Unsafe } { get(c, pe_word(PE_KINDS
 
 /// Holds down up to three keys of the keyboards that are plugged in. `usb` is the address of 256 bytes, one for each
 /// key by its number in the USB standard, which SDL uses too; those that aren't zero are down.
+/// M is the button on microphones.
 @overflow(wrap)
 pub fn pe_keys(c: Cpu, usb: u64) needs { std.Unsafe } {
+    for k in 0..2u32 { pe_mic_button(c, k, ld8(usb + 16) != 0) }
     let any = false
     for k in 0..4u32 { if pe_kind(c, k) == PE_KEYBOARD { any = true } }
     if !any { return }

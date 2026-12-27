@@ -1,7 +1,7 @@
 /// Expansion interface: the boot ROM chip (fonts, clock, settings memory, debug UART) and memory
 /// cards in slots A and B.
 ///
-/// Not implemented: network adapters, microphone, USB Gecko, Triforce baseboard.
+/// Other devices are in pe_exi.blood. Not implemented: modem, USB Gecko, Triforce baseboard.
 namespace gekko
 
 pub const X_ROM: u64 = 0xE0_0000 // 2 MiB boot ROM contents
@@ -330,6 +330,7 @@ fn log_byte(c: Cpu, b: u32) needs { std.Unsafe } {
 @overflow(wrap)
 fn exi_update(c: Cpu) needs { std.Unsafe } {
     let on = false
+    pe_exi_wants(c)
     for k in 0..3u32 {
         let o = 0x6800 + k * 20
         if k < 2 && ld32(card(c, k) + M_INTON) != 0 && ld32(card(c, k) + M_INT) != 0 { w32(c, o, r32(c, o) | 2) }
@@ -347,10 +348,10 @@ fn exi_byte(c: Cpu, ch: u32, sel: u32, b: u32) -> u32 needs { std.Unsafe } {
 }
 
 /// The status register also shows whether a card is in the slot.
-fn exi_status(c: Cpu, o: u32) -> u32 needs { std.Unsafe } { r32(c, o) & ~0x1000u32 | (if has_card(c, (o - 0x6800) / 20) { 0x1000 } else { 0 }) }
+fn exi_status(c: Cpu, o: u32) -> u32 needs { std.Unsafe } { r32(c, o) & ~0x1000u32 | (if has_card(c, (o - 0x6800) / 20) || pe_plugged(c, (o - 0x6800) / 20) != PE_CARD { 0x1000 } else { 0 }) }
 
 @overflow(wrap)
-fn exi_write(c: Cpu, word: u32, old: u32) needs { std.Unsafe } {
+fn exi_write(c: Cpu, word: u32, old: u32) needs { std.Unsafe, Pool } {
     let ch = (word - 0x6800) / 20
     let base = 0x6800 + ch * 20
     let v = r32(c, word)
@@ -366,15 +367,20 @@ fn exi_write(c: Cpu, word: u32, old: u32) needs { std.Unsafe } {
                 put(c, X_GOT, 0)
                 put(c, X_POS, 0)
             }
+            pe_select(c, ch, was, sel)
             exi_update(c)
         }
         12 => {
             if (v & 1) == 0 { return }
             let sel = r32(c, base) >> 7 & 7
-            if sel != 1 && sel != 2 && sel != 4 { return }
+            // Without a device a transfer never ends, as in Dolphin, but SD cards are started with clocks while not selected.
+            let sd = sel == 0 && ch < 3 && pe_plugged(c, ch) == PE_SD
+            if sel != 1 && sel != 2 && sel != 4 && !sd { return }
             let kind = v >> 2 & 3
             let on_card = sel == 1 && has_card(c, ch)
-            if (v & 2) != 0 && on_card {
+            if pe_plugged(c, pe_place(ch, sel)) != PE_CARD {
+                pe_exi_move(c, pe_place(ch, sel), base, v)
+            } else if (v & 2) != 0 && on_card {
                 card_dma(c, ch, kind, r32(c, base + 4), r32(c, base + 8))
             } else if (v & 2) != 0 && kind < 2 {
                 let at = r32(c, base + 4)
