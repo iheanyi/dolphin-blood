@@ -1,0 +1,214 @@
+/// Changing the controls: what the apps' screens for them show and write. Files are as in `input_pad.blood`.
+namespace gekko
+
+/// The hotkeys' number where a port is asked for.
+pub const IN_KEYS_PORT: u32 = 4
+
+/// Where the controls of a port are, for the game of `cf`: the file, and the section in it.
+fn in_place(cf: InConfig, port: u32) -> (str, str) {
+    if port >= IN_KEYS_PORT { return ("${cf.dir}/pads.ini", "Hotkeys") }
+    let own = in_profile_of(cf, port)
+    if own != "" { ("${cf.dir}/profiles/$own.ini", "Profile") } else { ("${cf.dir}/pads.ini", "GCPad${port + 1}") }
+}
+
+/// `text` with a control of a section set. A port's section that isn't there yet starts as what the port was on.
+pub fn in_bound(text: str, section: str, port: u32, name: str, value: str) -> str {
+    let out = text.clone()
+    if port < IN_KEYS_PORT && in_section(out, section) is .None { out = "${if out.trim() == "" { "" } else { "${out.trim_end()}\n\n" }}[$section]\n${in_port_start(port)}" }
+    in_ini_set(out, section, name, .Some(value.clone()))
+}
+/// Sets a control or a number of a port, or a hotkey, and writes the file. False if that failed.
+pub fn in_bind(cf: InConfig, port: u32, name: str, value: str) -> bool needs { std.Unsafe, Host } {
+    let (file, section) = in_place(cf, port)
+    in_put_file(cf, file, in_bound(in_file(file), section, port, name, value))
+}
+fn in_put_file(cf: InConfig, file: str, text: str) -> bool needs { std.Unsafe, Host } {
+    let _ = Host.make_dir(std.bytes.of_str(cf.dir))
+    let _ = Host.make_dir(std.bytes.of_str("${cf.dir}/profiles"))
+    Host.file_write(std.bytes.of_str(file), std.bytes.of_str(text)) != 0
+}
+/// Everything of a port, or all hotkeys, back to how they are without a file.
+pub fn in_unbind(cf: InConfig, port: u32) -> bool needs { std.Unsafe, Host } {
+    let (file, section) = in_place(cf, port)
+    if section == "Profile" { return in_put_file(cf, file, "[Profile]\n${in_port_start(port)}") }
+    let out = ""
+    let here = false
+    for raw in in_file(file).trim_end().split("\n") {
+        if raw.trim().starts_with("[") { here = in_same(raw.trim(), "[$section]") }
+        if !here { out.push("$raw\n") }
+    }
+    in_put_file(cf, file, out)
+}
+
+/// The controls of a port, or the hotkeys, as a table: kind (0 a control, 1 a number, 2 a hotkey), name, title, value, and for
+/// numbers the least and the most; separated by tabs.
+pub fn in_controls(cf: InConfig, port: u32) -> str needs { std.Unsafe, Host } {
+    let (file, section) = in_place(cf, port)
+    let text = in_section(in_file(file), section)
+    let own = "[P]\n${text ?? (if port < IN_KEYS_PORT { in_port_start(port) } else { "" })}"
+    let out = ""
+    if port >= IN_KEYS_PORT {
+        for h in in_hotkeys() {
+            let title = h.0.split("/")
+            out.push("2\t${h.0}\t${title[title.len() - 1]}\t${in_plain(in_ini(own, "P", h.0) ?? h.1)}\t\t\n")
+        }
+        return out
+    }
+    for n in IN_CONTROLS { if n != "Rumble/Motor" { out.push("0\t$n\t${std.text.replace(std.text.replace(n, "Buttons/", ""), "/", " ")}\t${in_plain(in_ini(own, "P", n) ?? "")}\t\t\n") } }
+    for t in in_tunes() { out.push("1\t${t.name}\t${t.title}\t${in_ini(own, "P", t.name) ?? t.start}\t${t.low}\t${t.high}\n") }
+    out
+}
+fn in_plain(v: str) -> str { std.text.replace(v, "`", "") }
+
+// ---- Pressing the button to use --------------------------------------------------------------------------
+
+/// What was pressed, from everything held at each moment since the question; none while that isn't over. What was held
+/// already at the first moment, and axes that rest away from 0, don't count. `many` is for hotkeys, which can be several
+/// inputs at once, in the order they were pressed; else the first one ends it.
+pub fn in_catch(moments: [Vec<InHeld>], many: bool) -> Vec<u32> {
+    let got: Vec<u32> = []
+    if moments.len() == 0 { return got }
+    for m in moments {
+        let some = false
+        for h in m {
+            let rest = 0.0f64
+            for b in moments[0] { if b.port == h.port && b.code == h.code { rest = b.value } }
+            if h.value - rest < 0.5 { continue }
+            some = true
+            let new = true
+            for g in got { if g == h.code { new = false } }
+            if new { got.push(h.code) }
+        }
+        if got.len() != 0 && (!many || !some) { return if many { got } else { [got[0]] } }
+    }
+    []
+}
+
+// ---- Measuring a stick ----------------------------------------------------------------------------------
+
+/// How far along a calibration is, and what to write in the files once it is over.
+pub struct InMeasure { sensible: bool, done: bool, centre: str, sizes: str }
+
+/// Dolphin's `CalibrationBuilder`: from the places a stick was at, first at rest, then turned along its edge until it
+/// comes back.
+pub fn in_measure(points: [(f64, f64)]) -> InMeasure {
+    let sizes = [0.0f64; 32]
+    let last = (0.0f64, 0.0f64)
+    if points.len() == 0 { return InMeasure { sensible: false, done: false, centre: "", sizes: "" } }
+    for p in points {
+        let q = (p.0 - points[0].0, p.1 - points[0].1)
+        for k in 0..32u64 {
+            let a = k.to_f64() * IN_TAU / 32.0
+            if in_meet(std.f64.cos(a), std.f64.sin(a), last.0, last.1, q.0, q.1) is .Some(v) { if v > sizes[k] { sizes[k] = v } }
+        }
+        last = q
+        if in_sensible(sizes) {
+            let half = 0.5 * in_reach(sizes, std.f64.atan2(q.1, q.0) + IN_TAU)
+            if q.0 * q.0 + q.1 * q.1 < half * half { return in_measured(points[0], sizes, true) }
+        }
+    }
+    in_measured(points[0], sizes, false)
+}
+fn in_sensible(sizes: [f64]) -> bool {
+    let n = sizes.len().to_f64()
+    let mean = 0.0f64
+    for v in sizes { mean += v / n }
+    let square = 0.0f64
+    for v in sizes { square += (v - mean) * (v - mean) }
+    // As Dolphin's `RunningVariance`, of a sample.
+    mean >= 0.6 && std.f64.sqrt(square / (n - 1.0)) < 0.14
+}
+fn in_measured(centre: (f64, f64), sizes: [f64], done: bool) -> InMeasure {
+    let list = ""
+    for v in sizes { list.push("${if list == "" { "" } else { " " }}${in_two(v * 100.0)}") }
+    InMeasure { sensible: in_sensible(sizes), done, centre: "${in_two(centre.0 * 100.0)} ${in_two(centre.1 * 100.0)}", sizes: list }
+}
+/// With two digits after the point.
+fn in_two(v: f64) -> str {
+    let n = in_round(std.f64.abs(v) * 100.0).to_u64()
+    "${if v < 0.0 && n != 0 { "-" } else { "" }}${n / 100}.${n / 10 % 10}${n % 10}"
+}
+
+// ---- Which gamepad is on which port ----------------------------------------------------------------------
+
+/// The gamepads for the ports, as places in `names`, or -1. `names` has "" for those that went away, and `was` is the
+/// last answer. `Device` in a port's section of `pads` names one as Dolphin does (`SDL/0/Name`, counting those of the same
+/// name), or is `None`; other ports take the first gamepad that is free, and keep it.
+pub fn in_assign(pads: str, names: [str], was: [i32; 4]) -> [i32; 4] {
+    let out: [i32; 4] = [-1; 4]
+    let used: Vec<bool> = []
+    for _ in names { used.push(false) }
+    let open: [bool; 4] = [true; 4]
+    for p in 0..4u64 {
+        let want = in_ini(pads, "GCPad${p + 1}", "Device") ?? ""
+        let parts = want.split("/")
+        if in_same(want, "None") { open[p] = false }
+        if parts.len() < 3 || std.text.contains(want, "Keyboard") { continue }
+        open[p] = false
+        let name = want[parts[0].len() + parts[1].len() + 2..].clone()
+        let left = std.num.parse_u64(parts[1]) ?? 0
+        for k in 0..names.len() { if names[k] == name && out[p] < 0 {
+            if left == 0 && !used[k] {
+                out[p] = k.to_i32()
+                used[k] = true
+            }
+            if left != 0 { left -= 1 }
+        } }
+    }
+    for p in 0..4u64 { if open[p] && was[p] >= 0 && was[p].to_u64() < names.len() {
+        let k = was[p].to_u64()
+        if names[k] != "" && !used[k] {
+            out[p] = was[p]
+            used[k] = true
+        }
+    } }
+    for p in 0..4u64 { for k in 0..names.len() { if open[p] && out[p] < 0 && names[k] != "" && !used[k] {
+        out[p] = k.to_i32()
+        used[k] = true
+    } } }
+    out
+}
+/// What `Device` has to be for gamepad `k` of `names`.
+pub fn in_device(names: [str], k: u64) -> str {
+    let n: u32 = 0
+    for i in 0..k { if names[i] == names[k] { n += 1 } }
+    "SDL/$n/${names[k]}"
+}
+/// `Device` of a port: "" if it takes whichever is free.
+pub fn in_wanted(cf: InConfig, port: u32) -> str needs { std.Unsafe, Host } { in_ini(in_file("${cf.dir}/pads.ini"), "GCPad${port + 1}", "Device") ?? "" }
+/// Always in `pads.ini`: a profile says what buttons do, not whose they are.
+pub fn in_want(cf: InConfig, port: u32, device: str) -> bool needs { std.Unsafe, Host } {
+    let file = "${cf.dir}/pads.ini"
+    in_put_file(cf, file, in_bound(in_file(file), "GCPad${port + 1}", port, "Device", device))
+}
+
+// ---- Profiles ---------------------------------------------------------------------------------------------
+
+/// Writes the controls of a port to a profile. False if its name can't be a file's or that failed.
+pub fn in_profile_save(cf: InConfig, port: u32, name: str) -> bool needs { std.Unsafe, Host } {
+    if !in_file_name(name) { return false }
+    let (file, section) = in_place(cf, port)
+    let text = in_ini_set("[Profile]\n${in_section(in_file(file), section) ?? in_port_start(port)}", "Profile", "Device", .None)
+    in_put_file(cf, "${cf.dir}/profiles/$name.ini", text)
+}
+/// Puts a profile's controls on a port, for all games, as a copy.
+pub fn in_profile_load(cf: InConfig, port: u32, name: str) -> bool needs { std.Unsafe, Host } {
+    if !in_file_name(name) { return false }
+    let Some(text) = in_section(in_file("${cf.dir}/profiles/$name.ini"), "Profile") else { return false }
+    let file = "${cf.dir}/pads.ini"
+    let section = "GCPad${port + 1}"
+    let device = in_wanted(cf, port)
+    let plain = InConfig { dir: cf.dir.clone(), id: "", run: "", game: "", known: "", all: "" }
+    if !in_unbind(plain, port) { return false }
+    let out = in_file(file).trim_end()
+    out = "$out${if out == "" { "" } else { "\n\n" }}[$section]\n${text.trim_end()}\n"
+    if device != "" { out = in_ini_set(out, section, "Device", .Some(device)) }
+    in_put_file(cf, file, out)
+}
+/// Has the game of `cf` use a profile on a port, or, with no name, what every game uses.
+pub fn in_profile_use(mut cf: InConfig, port: u32, name: str) -> bool needs { std.Unsafe, Host } {
+    if cf.id == "" || name != "" && !in_file_name(name) { return false }
+    let file = "${cf.dir}/${cf.id}.ini"
+    cf.game = in_ini_set(in_file(file), "Controls", "PadProfile${port + 1}", if name == "" { .None } else { .Some(name.clone()) })
+    in_put_file(cf, file, cf.game)
+}

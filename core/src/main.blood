@@ -188,6 +188,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let lock: u64 = 0
     let rounds: u64 = 0
     let seed: u64 = 1
+    let told = "" // settings, from --set
     let k: u64 = 0
     while k < args.len() {
         if args[k] == "--interp" {
@@ -338,6 +339,23 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             k += 2
             continue
         }
+        if args[k] == "--try-pads" && k + 1 < args.len() {
+            std.sys.Stdio.write_out(in_try(std.sys.Fs.read_text(args[k + 1]) catch { _ => "" })) catch { _ => return 1 }
+            return 0
+        }
+        if args[k] == "--list-settings" {
+            std.sys.Stdio.write_out(in_table(in_run(told))) catch { _ => return 1 }
+            return 0
+        }
+        if args[k] == "--set" && k + 1 < args.len() {
+            let wrong = in_told(mut told, args[k + 1])
+            if wrong != "" {
+                std.sys.Stdio.eprintln(wrong)
+                return 2
+            }
+            k += 2
+            continue
+        }
         path = args[k].clone()
         k += 1
     }
@@ -358,8 +376,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         }
         return 0
     }
+    if in_number(in_run(told), "Core.FallbackRegion") == 2 { pal = true }
     if path == "" {
-        std.sys.Stdio.eprintln("usage: gekko [--interp] [--mmu] [--pal] [--component] [--language 0-5] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--sram FILE] [--import-save FILE.gci]... [--export-saves PREFIX] [--disc2 FILE] [--cheats FILE.ini] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--renderer software|gl|gl-fast|both|metal|metal-fast|metal-both|metal-both-fast] [--scale N] [--programs DIR] [--hash] [--dsp hle|lle] [--about] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
+        std.sys.Stdio.eprintln("usage: gekko [--interp] [--mmu] [--pal] [--component] [--language 0-5] [--set NAME=VALUE]... [--list-settings] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--sram FILE] [--import-save FILE.gci]... [--export-saves PREFIX] [--disc2 FILE] [--cheats FILE.ini] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--renderer software|gl|gl-fast|both|metal|metal-fast|metal-both|metal-both-fast] [--scale N] [--programs DIR] [--hash] [--dsp hle|lle] [--about] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
         return 2
     }
     if about {
@@ -409,6 +428,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             if clock != 0 { rt_set_clock(c, clock) }
             rt_set_language(c, language)
             rt_set_component(c, component)
+            in_apply(c, in_run(told))
             set_pad(c, 0, held.0, held.1, 0)
             for n in 0..2u64 {
                 if cards[n] != "" && !use_card(c, n.to_u32(), cards[n]) { std.sys.Stdio.eprintln("could not use the memory card ${cards[n]}") }

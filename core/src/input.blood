@@ -137,6 +137,9 @@ pub fn in_open(dir: str, id: str, run: str) -> InConfig needs { std.Unsafe, Host
 }
 fn in_file(path: str) -> str needs { std.Unsafe, Host } { std.text.from_utf8_lossy(read_file(path)) }
 
+/// Settings from a command line alone.
+pub fn in_run(run: str) -> InConfig { InConfig { dir: "", id: "", run: run.clone(), game: "", known: "", all: "" } }
+
 pub fn in_find(name: str) -> Option<InSetting> {
     for s in in_settings() { if in_same(s.name, name) { return .Some(s.clone()) } }
     .None
@@ -256,7 +259,7 @@ pub fn in_table(cf: InConfig) -> str {
     for s in in_settings() {
         let (section, key) = in_split(s.name)
         let own = in_ini(cf.game, section, key) is .Some(_)
-        out.push("${s.page}\t${s.name}\t${s.when}\t${s.app}\t${s.title}\t${s.help}\t${in_text(cf, s.name)}\t${in_label(cf, s)}\t${if own { 1 } else { 0 }}")
+        out.push("${s.page}\t${s.name}\t${s.when}\t${s.app}\t${s.title}\t${s.help}\t${in_text(cf, s.name)}\t${in_label(cf, s)}\t${if own { "1" } else { "0" }}")
         for q in in_choices(s) { out.push("\t${q.0}\t${q.1}") }
         out.push("\n")
     }
