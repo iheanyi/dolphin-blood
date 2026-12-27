@@ -324,11 +324,15 @@ fn glx_takes(d: u64, extension: str, rest: str) -> bool needs { std.Unsafe, Pool
 /// What this OpenGL can do.
 fn glx_caps(d: u64) -> u32 needs { std.Unsafe, Pool } {
     let caps: u32 = 0
-    if glx_text(Pool.glx_1s(ld64(d + GLX_GET_STRING), GLE_VERSION)).contains("OpenGL ES") {
+    let version = glx_text(Pool.glx_1s(ld64(d + GLX_GET_STRING), GLE_VERSION))
+    if version.contains("OpenGL ES") {
         caps = GLC_ES
         if glx_takes(d, "GL_EXT_shader_framebuffer_fetch", "layout(location=0) inout vec4 o;void main(){o=o*0.5;}") { caps |= GLC_FETCH }
         if glx_takes(d, "GL_EXT_blend_func_extended", "layout(location=0,index=0) out vec4 o;layout(location=0,index=1) out vec4 p;void main(){o=vec4(0.0);p=vec4(1.0);}") { caps |= GLC_DUAL }
         if glx_has(d, "GL_EXT_depth_clamp") { caps |= GLC_CLAMP }
+        if version.contains("ES 3.0") || version.contains("ES 3.1") { st64(d + GLX_ELEMENTS, 0) }
+        // Before OpenGL ES 3.2 only an extension's own function works, though the other is there, too.
+        for name in ["EXT", "OES"] { if glx_has(d, "GL_${name}_draw_elements_base_vertex") { st64(d + GLX_ELEMENTS, glx_find(d, "glDrawElementsBaseVertex$name")) } }
         if glx_has(d, "GL_NV_occlusion_query_samples") { caps |= GLC_COUNT }
         if glx_env(c"GEKKO_PLAIN") is .Some(_) { caps = caps & ~(GLC_FETCH | GLC_DUAL | GLC_CLAMP) }
     } else {

@@ -252,7 +252,6 @@ fn glx_find_all(d: u64) -> bool needs { std.Unsafe, Pool } {
         st64(d + n.0, p)
     }
     // Part of OpenGL ES only since 3.2.
-    for name in ["EXT", "OES"] { if ld64(d + GLX_ELEMENTS) == 0 { st64(d + GLX_ELEMENTS, glx_find(d, "glDrawElementsBaseVertex$name")) } }
     true
 }
 @overflow(wrap)
