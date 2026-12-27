@@ -2181,6 +2181,104 @@ fn callback_stub(mut j: Jit, slot: u64, args: [u32]) -> u64 needs { std.Unsafe }
     at
 }
 
+/// The rest of `gather` when these `n` bytes of w0 fill a burst, with the count of bytes in w30: the burst goes
+/// to a FIFO that the GPU reads and is on its way to, and no interrupt comes or goes. Changes nothing before it
+/// knows that. Returns the exits for all other cases, which find w0 in s3.
+@overflow(wrap)
+fn sp_burst(mut j: Jit, n: u32) -> Vec<u64> needs { std.Unsafe } {
+    let slow: Vec<u64> = []
+    e(mut j, 0x1E27_0000 | 3) // fmov s3, w0
+    e(mut j, 0x1E27_0000 | 30 << 5 | 2) // fmov s2, w30
+    // Reading and linked to the processor, and no interrupt for the low watermark.
+    e(mut j, a64.ldr(0, ST, O_HW))
+    e(mut j, a64.r2(a64.REV, 0, 0))
+    e(mut j, a64.movz(1, 0x19))
+    e(mut j, a64.r3(a64.AND, 0, 0, 1))
+    e(mut j, a64.movz(1, 0x11))
+    e(mut j, a64.r3(a64.EOR, 0, 0, 1))
+    slow.push(hole(mut j, a64.cbnz(0)))
+    // w1 = distance, w30 = the marks: not above the high one, maybe below the low one.
+    e(mut j, a64.ldr(1, ST, O_HW + 0x30))
+    e(mut j, a64.r2(a64.REV16, 1, 1))
+    e(mut j, a64.ldr(0, ST, O_HW + 0x28))
+    e(mut j, a64.r2(a64.REV16, 0, 0))
+    e(mut j, a64.r3(a64.SUB | a64.X, 0, 0, 1))
+    slow.push(hole(mut j, a64.tbnz(0, 63)))
+    e(mut j, a64.ldr(30, ST, O_HW + 0x2C))
+    e(mut j, a64.r2(a64.REV16, 30, 30))
+    e(mut j, a64.r3(a64.SUB | a64.X, 30, 1, 30))
+    e(mut j, a64.lsr_x(30, 30, 63))
+    e(mut j, a64.r3(a64.ADD, 30, 30, 30))
+    e(mut j, a64.sh12(a64.ADDI, 2, ST, (H >> 12).to_u32()) | a64.X)
+    e(mut j, a64.ldr(0, 2, H_CAUSE - H))
+    slow.push(hole(mut j, a64.tbnz(0, 11))) // INT_CP
+    e(mut j, a64.ldr(0, 2, RT_MARKS - H))
+    slow.push(hole(mut j, a64.tbnz(0, 4)))
+    e(mut j, a64.ldr_x(0, 2, RT_AT - H))
+    slow.push(hole(mut j, a64.cbz(0) | a64.X))
+    // From here on it is certain.
+    e(mut j, a64.str(30, 2, RT_MARKS - H))
+    e(mut j, a64.imm12(a64.ADDI, 1, 1, 32))
+    e(mut j, a64.r2(a64.REV16, 1, 1))
+    e(mut j, a64.str(1, ST, O_HW + 0x30))
+    // The pointers. w30 = where this burst goes. The CP keeps the low half first, the PI the high one.
+    e(mut j, a64.sh12(a64.ADDI, 2, ST, ((O_HW + 0x3000) >> 12).to_u32()) | a64.X)
+    e(mut j, a64.ldr(30, 2, 0x14))
+    e(mut j, a64.r2(a64.REV, 30, 30))
+    logic_imm(mut j, a64.ANDI, a64.AND, 30, 30, 0x01FF_FFE0)
+    e(mut j, a64.ldr(1, ST, O_HW + 0x34))
+    e(mut j, a64.ldr(0, ST, O_HW + 0x24))
+    e(mut j, a64.ror(0, 0, 16))
+    e(mut j, a64.str(0, 2, 0x10))
+    e(mut j, a64.ror(0, 0, 16))
+    e(mut j, a64.r3(a64.EOR, 0, 0, 1))
+    let last = hole(mut j, a64.cbz(0))
+    e(mut j, a64.r2(a64.REV16, 1, 1))
+    e(mut j, a64.imm12(a64.ADDI, 1, 1, 32))
+    e(mut j, a64.r2(a64.REV16, 1, 1))
+    let on = hole(mut j, a64.B)
+    patch(last, j.p)
+    e(mut j, a64.ldr(1, ST, O_HW + 0x20))
+    patch(on, j.p)
+    e(mut j, a64.str(1, ST, O_HW + 0x34))
+    e(mut j, a64.ror(1, 1, 16))
+    e(mut j, a64.str(1, 2, 0x14))
+    e(mut j, a64.ldr(0, ST, O_HW + 0x20))
+    e(mut j, a64.ror(0, 0, 16))
+    e(mut j, a64.str(0, 2, 0x0C))
+    // The bytes.
+    e(mut j, a64.ldr_x(2, ST, O_MEM))
+    e(mut j, a64.r3(a64.ADD | a64.X, 2, 2, 30))
+    e(mut j, a64.sh12(a64.ADDI, 1, ST, (G_GATHER >> 12).to_u32()) | a64.X)
+    let pipe = G_PIPE - (G_GATHER & ~0xFFFu64)
+    e(mut j, 0x1E26_0000 | 2 << 5 | 30) // fmov w30, s2
+    e(mut j, a64.r3(a64.ADD | a64.X, 1, 1, 30))
+    e(mut j, 0x1E26_0000 | 3 << 5)
+    let to = pipe.to_u32() - n
+    match n {
+        1 => e(mut j, 0x3900_0000 | to << 10 | 1 << 5),
+        2 => {
+            e(mut j, a64.r2(a64.REV16, 0, 0))
+            e(mut j, 0x7900_0000 | to / 2 << 10 | 1 << 5)
+        }
+        _ => {
+            e(mut j, a64.r2(a64.REV, 0, 0))
+            e(mut j, a64.str(0, 1, to.to_u64()))
+        }
+    }
+    e(mut j, a64.r3(a64.SUB | a64.X, 1, 1, 30))
+    for k in 0..2u32 { e(mut j, a64.ldr_q(k, 1, pipe + (k * 16).to_u64())) }
+    for k in 0..2u32 { e(mut j, a64.str_q(k, 2, (k * 16).to_u64())) }
+    e(mut j, a64.ldr_x(0, 1, pipe + 32))
+    e(mut j, a64.str_x(0, 1, pipe))
+    e(mut j, a64.imm12(a64.SUBI, 30, 30, 32))
+    e(mut j, a64.str(30, 1, G_GATHER & 0xFFF))
+    e(mut j, a64.ldr(1, ST, O_X30 + 12))
+    e(mut j, a64.ldr_x(30, ST, O_X30))
+    e(mut j, a64.RET)
+    slow
+}
+
 /// Stores the low `n` bytes of w0 at the device address in w1, which stays. Bytes for the gather pipe that
 /// don't fill a burst are just put there, like `gather` does; `s_store` sees to the rest.
 @overflow(wrap)
@@ -2223,7 +2321,11 @@ fn sp_gather_stub(mut j: Jit, n: u32) -> u64 needs { std.Unsafe } {
     e(mut j, a64.ldr(1, ST, O_X30 + 12))
     e(mut j, a64.ldr_x(30, ST, O_X30))
     e(mut j, a64.RET)
-    for h in [other, moved, full] { patch(h, j.p) }
+    patch(full, j.p)
+    let slow = sp_burst(mut j, n)
+    for h in slow { patch(h, j.p) }
+    e(mut j, 0x1E26_0000 | 3 << 5) // fmov w0, s3
+    for h in [other, moved] { patch(h, j.p) }
     e(mut j, a64.movz(2, n))
     e(mut j, a64.ldr(1, ST, O_X30 + 12))
     e(mut j, a64.ldr_x(30, ST, O_X30))
