@@ -358,7 +358,14 @@ fn ub_bind_metal(g: u64, m: u64, e: MtlId, r: u64) needs { std.Unsafe, Pool } {
     let id = gl_get(r, GLR_UBER)
     if id == 0 || ld32(m + MT_UBER) == id { return }
     let u = ld64(g + GL_UB)
-    if ld32(m + MT_UBER) == 0 { Pool.mtl_fragment_buffer(e, ld64(u + UB_BUFFER), 0, 1) }
+    if ld32(m + MT_UBER) == 0 {
+        Pool.mtl_fragment_buffer(e, ld64(u + UB_BUFFER), 0, 1)
+        // It names every unit, and Metal wants samplers in them even if they aren't used.
+        for k in 0..8u64 { if ld64(m + MT_SAMPS + k * 8) == 0 {
+            st64(m + MT_SAMPS + k * 8, ld64(m + MT_PLAIN))
+            Pool.mtl_fragment_sampler(e, ld64(m + MT_PLAIN), k)
+        } }
+    }
     st32(m + MT_UBER, id)
     Pool.mtl_fragment_offset(e, (id - 1).to_u64() * UB_KEY, 1)
 }
