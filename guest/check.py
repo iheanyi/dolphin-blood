@@ -200,13 +200,19 @@ def scenes(text):
         o = out.setdefault((n - 1) // 5, [0, 0, 0])
         o[0], o[1], o[2] = max(o[0], color / (w * h)), max(o[1], depth / (w * h)), o[2] | note
     return out
-def graphics(name, how, known, most):
-    s = scenes(run('--renderer', how, dol('gxtest.dol')))
+def graphics(name, how, known, most, **env):
+    s = scenes(run('--renderer', how, dol('gxtest.dol'), **env))
     far = [k for k, o in sorted(s.items()) if max(o[:2]) >= .01]
     bad = [k for k in far if s[k][2] == 0]
     report('graphics, ' + name, len(s) >= 2500 and len(bad) <= known and len(far) <= most, f'{len(s) - len(far)} of {len(s)} scenes close; {len(bad)} others can\'t be excused ({known} known) {bad[:6]}')
-graphics('OpenGL', 'both', 27, 220)
-if sys.platform == 'darwin': graphics('Metal', 'metal-both', 14, 189)
+# With the processor moving the vertices only the pixels are the GPU's. With the GPU moving them, triangles that
+# leave the screen are cut by the GPU as well: colours vary over the whole triangle and not over each piece, and
+# everything beyond the far plane goes, both as in Dolphin's hardware renderers and not its software one.
+graphics('OpenGL', 'both', 27, 220, GEKKO_VERTICES='cpu')
+graphics('OpenGL, vertices too', 'both', 96, 328)
+if sys.platform == 'darwin':
+    graphics('Metal', 'metal-both', 14, 189, GEKKO_VERTICES='cpu')
+    graphics('Metal, vertices too', 'metal-both', 78, 295)
 
 for n in 'mp3player', 'oggplayer', 'modplay':
     wav = os.path.join(tmp, n + '.wav')
