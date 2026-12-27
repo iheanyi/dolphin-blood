@@ -39,6 +39,8 @@ fn vk_retire(v: u64, n: u64) needs { std.Unsafe, Pool } {
                 let _ = vk_dev(v, VKF_RESET_FENCES, 1, s + VKS_FENCE, 0)
                 let asked = ld32(s + VKS_ASKED).to_u64()
                 let t = v + VKO_SCRATCH + 0x1000
+                // The GPU is done with the slot, so this never waits.
+                if ld64(s + VKS_CLOCK) != 0 && vk_run(v, VKF_ANSWERS, ld64(v + VKO_DEVICE), ld64(s + VKS_CLOCK), 0, 2, 16, t, 8, 1) == 0 { vk_worked(v, ld64(t), ld64(t + 8)) }
                 if asked != 0 && vk_run(v, VKF_ANSWERS, ld64(v + VKO_DEVICE), ld64(s + VKS_QUERIES), 0, asked, asked * 4, t, 4, 2) == 0 {
                     let area = ld32(v + VKO_SCALE) * ld32(v + VKO_SCALE)
                     for q in 0..asked {
@@ -52,6 +54,17 @@ fn vk_retire(v: u64, n: u64) needs { std.Unsafe, Pool } {
         }
         st64(v + VKO_RETIRED, k)
     }
+}
+/// Adds the time from tick `a` to `b`, but for what the slot before took of it: the GPU works on several at once.
+@overflow(wrap)
+fn vk_worked(v: u64, a: u64, b: u64) needs { std.Unsafe } {
+    let mask = 0xFFFF_FFFF_FFFF_FFFFu64 >> (64 - std.num.min(ld32(v + VKO_TICKS), 64).to_u64())
+    let last = ld64(v + VKO_LATEST)
+    let from = if last != 0 && (last - a & mask) < mask / 2 { last } else { a }
+    let ticks = b - from & mask
+    if ticks > mask / 2 { return }
+    st64(v + VKO_BUSY, ld64(v + VKO_BUSY) + ticks)
+    st64(v + VKO_LATEST, b)
 }
 /// The slot being filled, with room for `list` bytes of operations and `stream` bytes of data.
 @overflow(wrap)
@@ -536,7 +549,7 @@ fn vk_shut(v: u64) needs { std.Unsafe, Host, Pool } {
             vk_drop(v, VKF_DESTROY_FENCE, ld64(s + VKS_FENCE))
             vk_drop(v, VKF_DESTROY_SEMAPHORE, ld64(s + VKS_ACQUIRE))
             vk_drop(v, VKF_DESTROY_COMMAND_POOL, ld64(s + VKS_POOL))
-            vk_drop(v, VKF_DESTROY_QUERY_POOL, ld64(s + VKS_QUERIES))
+            for q in [VKS_QUERIES, VKS_CLOCK] { vk_drop(v, VKF_DESTROY_QUERY_POOL, ld64(s + q)) }
             vk_drop(v, VKF_DESTROY_BUFFER, ld64(s + VKS_STREAM))
             vk_drop(v, VKF_FREE, ld64(s + VKS_STREAM + 8))
             for q in 0..32u64 { vk_drop(v, VKF_DESTROY_SET_POOL, ld64(s + VKS_POOLS + q * 8)) }

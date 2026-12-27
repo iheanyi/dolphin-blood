@@ -25,6 +25,7 @@ const GL_KEEP: u64 = 52 // keep copies of the framebuffer on the GPU, see glcopy
 const GL_STAMP: u64 = 56 // copies made
 const GL_TILES: u64 = 0x3C0 // u32 x 2 x 5: squares of colours and depths the arrays have too although the GPU owns them, a bit each
 const GL_PEEKED: u64 = 0x3E8 // any of those is set
+const GL_LOGGED: u64 = 0x3A0 // u32 batches, then u64 passes and ticks when the log last told
 const GL_REC: u64 = 0x400 // the batch being filled
 const GL_NEXT: u64 = 0xC00 // the same for the current registers
 const GL_KEY: u64 = 0x1400 // u32 x GLK_WORDS: what the program depends on
@@ -121,7 +122,7 @@ const GLB_CLIP: u32 = 1 << 20 // only for `gl_head`
 /// context and 1 to use the calling thread's; `mode` adds 1 to compare with `raster.blood` and 2 to trade
 /// the last bit of accuracy in textures and depths for speed, and 4 to keep copies of the
 /// framebuffer from the console's memory until something there needs them, and 8 to use Vulkan or
-/// 16 Metal instead of OpenGL. Compiled programs are kept in `dir`, if it isn't empty.
+/// 16 Metal instead of OpenGL, and 32 to have the processor transform and light vertices. Compiled programs are kept in `dir`, if it isn't empty.
 pub fn gl_start(c: Cpu, how: u32, scale: u32, mode: u32, dir: [u8]) -> bool needs { std.Unsafe, Host, Pool, PoolSym } {
     let g = Host.zeroed(GL_SIZE)
     if g == 0 { return false }
@@ -137,13 +138,37 @@ pub fn gl_start(c: Cpu, how: u32, scale: u32, mode: u32, dir: [u8]) -> bool need
     // GEKKO_VERTICES=cpu or gpu decides for all.
     let ours = match glx_env(c"GEKKO_VERTICES") {
         .Some(w) => w == "gpu",
-        .None => (mode & 2) != 0,
+        .None => (mode & 34) == 2,
     }
-    st32(g + GL_HARD, if (caps & GLC_HARD) != 0 && ours { 1 } else { 0 })
+    let hard = (caps & GLC_HARD) != 0 && ours
+    st32(g + GL_HARD, if hard { 1 } else { 0 })
+    log_line("drawing with ${if (mode & 8) != 0 { "Vulkan" } else if mtl_on(g) { "Metal" } else { "OpenGL" }} at ${ld32(g + GL_SCALE)}x, vertices on the ${if hard { "GPU" } else if ours { "processor, since the GPU can't" } else { "processor" }}")
     put64(c, GL_AT, g)
     gx_dirty(c)
     true
 }
+
+/// What the log says about the last `fields` fields: batches, and with Vulkan render passes and the GPU's time.
+@overflow(wrap)
+pub fn gl_log(c: Cpu, fields: u32) -> str needs { std.Unsafe } {
+    if !gl_on(c) { return "" }
+    let g = get64(c, GL_AT)
+    let v = ld64(g + GL_VK)
+    let batches = ld32(g + GL_BATCHES)
+    let s = ", ${gl_tenths((batches - ld32(g + GL_LOGGED)).to_u64() * 10 / fields.to_u64())} batches"
+    st32(g + GL_LOGGED, batches)
+    if v != 0 {
+        let passes = ld64(v + VKO_PASSED)
+        let busy = ld64(v + VKO_BUSY)
+        s = "$s and ${gl_tenths((passes - ld64(g + GL_LOGGED + 8)) * 10 / fields.to_u64())} render passes a field"
+        let us = ((busy - ld64(g + GL_LOGGED + 16)).to_f64() * ldf(v + VKO_TICK).to_f64() / fields.to_f64() / 1000.0).to_u64()
+        if busy != 0 { s = "$s, GPU ${us / 1000}.${us % 1000 / 100}${us % 100 / 10}${us % 10} ms a field" }
+        st64(g + GL_LOGGED + 8, passes)
+        st64(g + GL_LOGGED + 16, busy)
+    } else { s = "$s a field" }
+    s
+}
+@inline(always) fn gl_tenths(n: u64) -> str { "${n / 10}.${n % 10}" }
 
 // ---- Records --------------------------------------------------------------------------------------
 

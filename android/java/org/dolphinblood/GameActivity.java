@@ -35,7 +35,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     static { System.loadLibrary("gekko"); }
 
     /** Settings for `start`, which comes after. `language` is 0 to 5. */
-    native void options(int language, boolean component, boolean interpretedSound);
+    native void options(int language, boolean component, boolean interpretedSound, boolean cpuVertices);
     native void start(String path, String saves, String name, boolean pal, int renderer, int scale);
     native void stop();
     native void surface(Surface s);
@@ -101,7 +101,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         }
         if ((Core.device(this, "slot-a") + " " + Core.device(this, "slot-b")).contains("mic") && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, 0);
-        options(language(), option("component"), option("interpretedSound"));
+        options(language(), option("component"), option("interpretedSound"), option("cpuVertices"));
         start("fd:" + file, getFilesDir() + "/saves", name.replace('/', '_'), false,
               GRAPHICS[graphics()][0], GRAPHICS[graphics()][1]);
     }
@@ -201,7 +201,8 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         boolean shown = touch.getVisibility() == View.VISIBLE;
         String[] items = {"Touch controls: " + (shown ? "shown" : "hidden"), "Graphics*: " + GRAPHICS_NAMES[graphics()],
             "Sound*: " + (option("interpretedSound") ? "interpreted, exact but slow" : "high level, fast"),
-            "Language of European games*: " + LANGUAGES[language()], "Component cable, for progressive scan*: " + (option("component") ? "in" : "out"), "Share the log"};
+            "Language of European games*: " + LANGUAGES[language()], "Component cable, for progressive scan*: " + (option("component") ? "in" : "out"),
+            "Vertices*: " + (option("cpuVertices") ? "processor" : "GPU, but when more exact"), "Share the log"};
         choose("Settings (* from the next start of a game)", items, i -> {
             if (i == 0) {
                 showTouch(!shown);
@@ -215,9 +216,10 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
                 d.dismiss();
             }));
             if (i == 4) flip("component");
+            if (i == 5) flip("cpuVertices");
             // With what changed.
-            if (i == 2 || i == 4) settings();
-            if (i == 5) Log.share(this);
+            if (i == 2 || i == 4 || i == 5) settings();
+            if (i == 6) Log.share(this);
         });
     }
 
