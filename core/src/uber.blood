@@ -201,15 +201,17 @@ fn ub_program(g: u64, k: u64, n: u64) -> u32 needs { std.Unsafe, Pool } {
     if u == 0 { return gl_program(g, k) }
     ub_poll(g)
     let mode = ld32(u + UB_MODE)
+    // The marks for the bounding box come from OpenGL without reading the framebuffer, and are rare and quick to
+    // make. The state in the record isn't theirs.
+    if (gl_get(k, GLK_FLAGS) & GLF_MARK) != 0 { return if mode == UBM_GENERAL { ub_general(g, u, k, n, 0) } else { gl_program(g, k) } }
     let id = ub_key(g, u, k, n)
     if id == 0 { return gl_program(g, k) }
     if mode == UBM_GENERAL { return ub_general(g, u, k, n, id) }
     let j = ub_job(u, id)
     if ld64(j) == UBS_READY { return ld32(j + UBJ_PROG) }
     if ld64(j) == UBS_FAILED { return 0 }
-    // The marks for the bounding box come from OpenGL without reading the framebuffer, and are rare.
-    // And what another thread couldn't make this one has to try.
-    if mode == UBM_WAIT || ld32(u + UB_THREADS) == 0 || (gl_get(k, GLK_FLAGS) & GLF_MARK) != 0 || ld64(j) == 0 && ld64(j + UBJ_STEP) != 0 { return ub_now(g, u, k, id) }
+    // What another thread couldn't make this one has to try.
+    if mode == UBM_WAIT || ld32(u + UB_THREADS) == 0 || ld64(j) == 0 && ld64(j + UBJ_STEP) != 0 { return ub_now(g, u, k, id) }
     ub_ask(u, id, true)
     if mode == UBM_SKIP { 0 } else { ub_general(g, u, k, n, id) }
 }
