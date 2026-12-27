@@ -19,14 +19,14 @@ pub fn load_file(c: Cpu, path: str) needs { std.Unsafe, Host, Pool } fails { Boo
 /// whatever a game writes is in it at once. Call after `load_file`: Japanese games format cards differently
 /// and a few games can't use large ones, so theirs are kept apart, as in `card-a.jp.raw`.
 pub fn use_card(c: Cpu, k: u32, path: str) -> bool needs { std.Unsafe, Host } {
-    let (p, n) = app_card_open(c, k, path, rt_game_flags(c), (r16(c, 0x206E) & 2) != 0)
+    let (p, n) = app_card_open(c, k, path, pg_get(c, PG_CARD_SIZE), (r16(c, 0x206E) & 2) != 0)
     if p == 0 { return false }
     insert_card(c, k, p, n.to_u32())
     true
 }
-/// Maps the card at `path` that a game with these RT_ flags uses, and gives its size; (0, 0) if it can't be used.
-fn app_card_open(c: Cpu, k: u32, path: str, flags: u32, japan: bool) -> (u64, u64) needs { std.Unsafe, Host } {
-    let size: u64 = if (flags & RT_CARD_59) != 0 { 0x8_0000 } else if (flags & RT_CARD_251) != 0 { 0x20_0000 } else { 0x100_0000 }
+/// Maps the card at `path` that a game with this PG_CARD_SIZE uses, and gives its size; (0, 0) if it can't be used.
+fn app_card_open(c: Cpu, k: u32, path: str, kind_size: u32, japan: bool) -> (u64, u64) needs { std.Unsafe, Host } {
+    let size: u64 = if kind_size <= 5 { 0x8_0000u64 << kind_size } else { 0x100_0000 }
     let kind = "${if japan { ".jp" } else { "" }}${if size == 0x100_0000 { "" } else { ".${size / 0x2000 - 5}" }}"
     let p = Host.card_map(std.bytes.of_str(rt_card_path(path, kind)), size)
     let n = Host.file_size()
@@ -88,7 +88,7 @@ fn boot_disc(c: Cpu) needs { std.Unsafe, Host, Pool } fails { BootError } {
     put(c, G_XF + (0x500 + 0x3F * 4 + 2) * 4, one)
     if !blob_read(c, 0, 0x20, c.mem) { fail .BadDisc }
     di_booted(c, ld8(c.mem + 8) != 0)
-    mmu_pick(c)
+    pg_open(c)
     if !blob_read(c, 0x458, 4, c.mem + 0x20) { fail .BadDisc }
     let zone = rd32(c, 0x8000_0020)
     wr32(c, 0x8000_0020, 0x0D15_EA5E)

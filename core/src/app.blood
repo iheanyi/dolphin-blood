@@ -98,28 +98,37 @@ pub fn app_cheats_run(c: Cpu, mut ch: RtCheats) -> str needs { std.Unsafe, Host,
     ""
 }
 
-/// The file of cheats `text` with code `n` on or off. Codes are switched by name, so any others of the same name
-/// follow it.
-pub fn app_cheats_switch(text: str, n: u64, on: bool) -> str {
-    let ch = rt_cheats_read(text)
+/// The player's file `text` with code `n` of `pg_codes(game, text)` on or off, where `game` has the codes that come
+/// with the emulator. Codes are switched by name, so any others of the same name follow it. As in Dolphin the file
+/// lists only what isn't as it is by default.
+pub fn app_cheats_switch(game: str, text: str, n: u64, on: bool) -> str {
+    let ch = pg_codes(game, text)
+    let usual = pg_codes(game, "")
     if n >= ch.list.len() { return text.clone() }
     let name = ch.list[n].name.clone()
-    let gecko = ch.list[n].gecko
-    for k in 0..ch.list.len() { if ch.list[k].name == name && ch.list[k].gecko == gecko { ch.list[k].on = on } }
+    let kind = pg_kind(ch.list[n])
+    for k in 0..ch.list.len() { if ch.list[k].name == name && pg_kind(ch.list[k]) == kind { ch.list[k].on = on } }
     let out: Vec<u8> = []
     let section = ""
     for raw in text.trim().split("\n") {
         let l = raw.trim()
         if l.starts_with("[") { section = l.clone() }
         // Which are on is written anew below; a plus sign is the other way to say it.
-        if section == "[Gecko_Enabled]" || section == "[ActionReplay_Enabled]" { continue }
+        if section.ends_with("_Enabled]") || section.ends_with("_Disabled]") { continue }
         let codes = section == "[Gecko]" || section == "[ActionReplay]"
         app_line(mut out, if codes && l.starts_with("+$") { l[1..] } else { raw })
     }
-    for g in [true, false] {
-        app_line(mut out, if g { "[Gecko_Enabled]" } else { "[ActionReplay_Enabled]" })
-        for x in ch.list { if x.on && x.gecko == g { app_line(mut out, "$$${x.name}") } }
-    }
+    for g in PG_KINDS { for want in [true, false] {
+        let first = true
+        for k in 0..ch.list.len() {
+            let x = ch.list[k]
+            let was = k < usual.list.len() && usual.list[k].on
+            if x.on != want || x.on == was || pg_kind(x) != g { continue }
+            if first { app_line(mut out, "[$g${if want { "_Enabled]" } else { "_Disabled]" }}") }
+            first = false
+            app_line(mut out, "$$${x.name}")
+        }
+    } }
     std.text.from_utf8_lossy(out)
 }
 fn app_line(mut out: Vec<u8>, l: str) {
@@ -184,7 +193,7 @@ pub fn app_save_add(dir: str, gci: [u8]) -> str needs { std.Unsafe, Host } {
     if c.st == 0 { return "Out of memory" }
     load_sram(c, read_file("$dir/sram.raw"))
     put(c, X_CLOCK, (Host.local_seconds() - 0x386D_4380).to_u32())
-    let (p, n) = app_card_open(c, 0, "$dir/card-a.raw", rt_game_flags_of(std.text.from_utf8_lossy(gci[0..6])), gci[3] == 74)
+    let (p, n) = app_card_open(c, 0, "$dir/card-a.raw", pg_value_of(std.text.from_utf8_lossy(gci[0..6]), 0, PG_CARD_SIZE), gci[3] == 74)
     Host.unmap(c.st, STATE_SIZE)
     if p == 0 { return "The memory card can't be used" }
     let ok = rt_save_import(p, n, gci)

@@ -54,9 +54,9 @@ fn app_answer(what: i32, path: str, data: [u8], n: u64) needs { std.Unsafe, gekk
     let out: Vec<u8> = []
     match what {
         1 => out = gekko.app_disc(path),
-        2 => for x in read_cheats(path).list { app_row(mut out, "${if x.lines.len() == 0 { "?" } else if x.on { "+" } else { "-" }}${x.name}") },
+        2 => for x in read_cheats(path).list { app_row(mut out, "${if x.lines.len() == 0 { "?" } else if x.on { "+" } else { "-" }}${if x.patch { "Patch: " } else { "" }}${x.name}") },
         3 => {
-            let text = gekko.app_cheats_switch(std.text.from_utf8_lossy(gekko.read_file(path)), n / 2, n % 2 != 0)
+            let text = gekko.app_cheats_switch(game_text(path), std.text.from_utf8_lossy(gekko.read_file(path)), n / 2, n % 2 != 0)
             if gekko.Host.file_write(std.bytes.of_str(path), std.bytes.of_str(text)) != 0 { out.push(1) }
         }
         4 => for s in gekko.app_saves(path) { app_row(mut out, "${s.game}\t${s.blocks}\t${s.name}") },
@@ -73,7 +73,15 @@ fn app_row(mut out: Vec<u8>, l: str) {
     for b in std.bytes.of_str(l) { out.push(if b == 10 { 32 } else { b }) }
     out.push(10)
 }
-fn read_cheats(path: str) -> gekko.RtCheats needs { std.Unsafe, gekko.Host } { gekko.rt_cheats_read(std.text.from_utf8_lossy(gekko.read_file(path))) }
+fn read_cheats(path: str) -> gekko.RtCheats needs { std.Unsafe, gekko.Host } { gekko.pg_codes(game_text(path), std.text.from_utf8_lossy(gekko.read_file(path))) }
+/// What Dolphin has for the game whose file of codes is `path`, FOLDER/GALE01.ini; nothing for any other file.
+fn game_text(path: str) -> str needs { std.Unsafe, gekko.Host } {
+    if !path.ends_with(".ini") || path.len() < 11 { return "" }
+    let at = path.len() - 10
+    let id = path[at..at + 6].clone()
+    let playing = std.text.from_utf8_lossy(gekko.read_file("${path[..at]}playing"))
+    gekko.pg_text(id, if playing.starts_with(id) { (std.num.parse_u64(playing[6..]) ?? 0).to_u32() } else { 0 })
+}
 
 struct Heard { count: u32 }
 
@@ -93,6 +101,10 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
     let j = try {
         let c = gekko.power_on(pal)?
         gekko.load_file(c, path)?
+        let _ = gekko.Host.make_dir(std.bytes.of_str(saves))
+        // The menus ask about the game by its file of codes, so they are told the rest here.
+        let _ = gekko.Host.file_write(std.bytes.of_str("$saves/playing"), std.bytes.of_str("${gekko.rt_game_id(c)}${gekko.ld8(gekko.host(c, 0x8000_0007))}"))
+        if gekko.has_disc(c) { gekko.pg_user(c, std.text.from_utf8_lossy(gekko.read_file("$saves/${gekko.rt_game_id(c)}.ini"))) }
         gekko.Jit.new(c)?
     } catch {
         e => {
@@ -101,7 +113,6 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
         }
     }
     let c = j.machine()
-    let _ = gekko.Host.make_dir(std.bytes.of_str(saves))
     gekko.load_sram(c, gekko.read_file("$saves/sram.raw"))
     gekko.rt_set_language(c, Front.option(0).to_u32())
     gekko.rt_set_component(c, Front.option(1) != 0)

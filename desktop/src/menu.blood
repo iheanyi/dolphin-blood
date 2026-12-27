@@ -160,11 +160,12 @@ fn menu_cheats(c: gekko.Cpu, s: Screen, m: Menu, o: Options, event: u64, mut che
         return
     }
     let at: u64 = 0
+    let game = gekko.pg_game_text(c)
     while true {
         let text = read_cheats(c, o)
-        let list = gekko.rt_cheats_read(text)
+        let list = gekko.pg_codes(game, text)
         let items: Vec<str> = ["Open a file of cheats"]
-        for x in list.list { items.push("${if x.on { "[x]" } else { "[ ]" }} ${x.name}${if x.lines.len() == 0 { " (encrypted or empty)" } else { "" }}") }
+        for x in list.list { items.push("${if x.on { "[x]" } else { "[ ]" }} ${if x.patch { "Patch: " } else { "" }}${x.name}${if x.lines.len() == 0 { " (encrypted or empty)" } else { "" }}") }
         let title = if list.list.len() == 0 { "No cheats for ${gekko.rt_game_id(c)} yet" } else { "Cheats for ${gekko.rt_game_id(c)}" }
         let Some(k) = menu_pick(c, s, m, o, event, title, items, at) else { return }
         if k == 0 {
@@ -176,11 +177,11 @@ fn menu_cheats(c: gekko.Cpu, s: Screen, m: Menu, o: Options, event: u64, mut che
                 continue
             }
         } else {
-            text = gekko.app_cheats_switch(text, k - 1, !list.list[k - 1].on)
+            text = gekko.app_cheats_switch(game, text, k - 1, !list.list[k - 1].on)
         }
         at = k
         std.sys.Fs.write(file, std.bytes.of_str(text)) catch { _ => std.sys.Stdio.eprintln("could not write $file") }
-        cheats = gekko.rt_cheats_read(text)
+        cheats = gekko.pg_codes(game, text)
     }
 }
 
