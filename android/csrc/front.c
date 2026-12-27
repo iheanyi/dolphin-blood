@@ -28,7 +28,7 @@ static uint32_t tapped[4];
 static uint32_t asked;
 static int paused, resting, fast;  // resting: the machine was told that it is paused
 static uint8_t keys[256];
-static int options[4];  // language, component cable, interpreted sound, what to do while shaders are made
+static int options[5];  // language, component cable, interpreted sound, vertices on the processor, what to do while shaders are made
 static int next_disc = -1;  // the file of the disc to change to
 static pthread_t runner;
 static int running;
@@ -282,8 +282,8 @@ static void j_pause(JNIEnv *e, jobject self, jboolean on) {
 }
 static void j_key(JNIEnv *e, jobject self, jint scan, jboolean down) { keys[scan & 255] = down; }
 static void j_fast(JNIEnv *e, jobject self, jboolean on) { fast = on; }
-static void j_options(JNIEnv *e, jobject self, jint language, jboolean component, jboolean lle) {
-  options[0] = language, options[1] = component, options[2] = lle;
+static void j_options(JNIEnv *e, jobject self, jint language, jboolean component, jboolean lle, jboolean vertices) {
+  options[0] = language, options[1] = component, options[2] = lle, options[3] = vertices;
 }
 static void j_disc(JNIEnv *e, jobject self, jint fd) {
   pthread_mutex_lock(&lock);
@@ -314,7 +314,7 @@ int32_t front_on_load(uint64_t v) {
       {"start", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZII)V", j_start}, {"stop", "()V", j_stop},
       {"surface", "(Landroid/view/Surface;)V", j_surface}, {"pad", "(IZII)V", j_pad},
       {"ask", "(I)V", j_ask}, {"pause", "(Z)V", j_pause}, {"fast", "(Z)V", j_fast},
-      {"options", "(IZZ)V", j_options}, {"disc", "(I)V", j_disc}, {"key", "(IZ)V", j_key}};
+      {"options", "(IZZZ)V", j_options}, {"disc", "(I)V", j_disc}, {"key", "(IZ)V", j_key}};
   jclass k = (*e)->FindClass(e, "org/dolphinblood/GameActivity");
   if (!k || (*e)->RegisterNatives(e, k, m, sizeof m / sizeof *m) != 0) return -1;
   static const JNINativeMethod call = {"call", "(ILjava/lang/String;[BI)[B", j_call};

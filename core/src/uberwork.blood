@@ -183,7 +183,7 @@ fn ub_on_shaders(g: u64, mem: u64, index: u32, count: u32) {
             if ld64(j + UBJ_STEP) != 0 || Pool.load(j) >= UBS_READY { continue }
             Pool.store(j + UBJ_STEP, 1)
             let k = ub_at(u, id)
-            if !ok { } else if own != 0 { ub_make_gl(own, u, id, made, u + UB_RESULTS + index.to_u64() * UB_QUEUE * 8) } else if std.os.target() is .MacOs { ub_make_metal(ld64(g + GL_METAL), k, ub_how(k), j + UBJ_MADE) }
+            if !ok { } else if own != 0 { ub_make_gl(own, u, id, made, u + UB_RESULTS + index.to_u64() * UB_QUEUE * 8) } else if std.os.target() is .MacOs { ub_make_metal(g, k, ub_how(k), j + UBJ_MADE) }
             Pool.store(u + UB_RESULTS + (index.to_u64() * UB_QUEUE + made) * 8, id.to_u64())
             made += 1
             // Here, as a disk can take its time.
@@ -268,10 +268,11 @@ fn ub_make_gl(own: u64, u: u64, id: u32, n: u64, list: u64) needs { std.Unsafe, 
 // What the two interfaces have to do for that.
 
 /// Functions and pipeline for kept key `k`, or zeros.
-fn ub_make_metal(m: u64, k: u64, how: u32, to: u64) needs { std.Unsafe, Pool } {
+fn ub_make_metal(g: u64, k: u64, how: u32, to: u64) needs { std.Unsafe, Pool } {
+    let m = ld64(g + GL_METAL)
     let text = mtl_vertex(k)
     text.push_bytes(gl_fragment(k).view_of())
-    if !mtl_compile(m, text.view_of(), to) { return }
+    if !mtl_compile(m, text.view_of(), to, ld32(g + GL_FAST) != 0) { return }
     st64(to + 16, mtl_make(m, to, MTL_RGBA8, true, how))
     if ld64(to + 16) != 0 { return }
     for i in 0..2u64 {

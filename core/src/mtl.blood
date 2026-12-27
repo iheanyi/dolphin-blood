@@ -433,7 +433,7 @@ fn mtl_draw(g: u64, r: u64, vertices: u64, n: u32, bytes: u32) needs { std.Unsaf
     let at = mtl_room(m, size + corners * 2 + 1024 + numbers + bytes.to_u64(), stride)
     let to = (at + size + 255) / 256 * 256
     let ring = ld64(m + MT_RINGP)
-    blit(ring + at, vertices, size.to_u32())
+    gl_send(ring + at, vertices, size)
     let boxed = ld32(g + GL_BOXING) != 0
     let e = mtl_pass(m, boxed)
     let pipe = mtl_pipeline(g, prog, gl_get(r, GLR_MASK) & 3 | ld32(m + MT_BOXED) << 2)
@@ -450,8 +450,8 @@ fn mtl_draw(g: u64, r: u64, vertices: u64, n: u32, bytes: u32) needs { std.Unsaf
     }
     if !same {
         st32(m + MT_SENT, 1)
-        blit(m + MT_UNIFORMS, u, bytes)
-        blit(ring + to, u, bytes)
+        gl_send(m + MT_UNIFORMS, u, bytes.to_u64())
+        gl_send(ring + to, u, bytes.to_u64())
         Pool.mtl_fragment_offset(e, to, 0)
     }
     let index = (to + bytes.to_u64() + 255) / 256 * 256
@@ -460,10 +460,10 @@ fn mtl_draw(g: u64, r: u64, vertices: u64, n: u32, bytes: u32) needs { std.Unsaf
             st32(g + GL_SEND, 0)
             st32(m + MT_NUMBERED, 1)
             let there = (index + corners * 2 + 255) / 256 * 256
-            blit(ring + there, g + GL_VREC, numbers.to_u32())
+            gl_send(ring + there, g + GL_VREC, numbers)
             Pool.mtl_vertex_offset(e, there, 2)
         }
-        blit(ring + index, g + GL_INDEX, (corners * 2).to_u32())
+        gl_send(ring + index, g + GL_INDEX, corners * 2)
     }
     mtl_cull(m, e, gl_get(r, GLR_CULL))
     for k in 0..8u64 {
@@ -569,12 +569,12 @@ fn mtl_image(g: u64, n: u32, w: u32, h: u32, most: u32, pixels: u64) needs { std
 // ---- Programs ---------------------------------------------------------------------------------------
 
 /// Compiles `text`, which has a vertex function `v` and another called `f`, into the two words at `to`.
-fn mtl_compile(m: u64, text: [u8], to: u64) -> bool needs { std.Unsafe, Pool } {
+/// `loose` lets the compiler rearrange arithmetic and assume no infinities, which takes the GPU much less time.
+fn mtl_compile(m: u64, text: [u8], to: u64, loose: bool) -> bool needs { std.Unsafe, Pool } {
     let pool = Pool.mtl_pool()
     defer Pool.mtl_unpool(pool)
     let o = mtl_id(Pool.mtl_new(Pool.mtl_class(c"MTLCompileOptions")))
-    // The programs count on numbers being rounded as written.
-    Pool.mtl_set_fast(o, false)
+    Pool.mtl_set_fast(o, loose)
     Pool.mtl_set_same(o, true)
     let source = mtl_string(text)
     let error = [0u64]
@@ -621,7 +621,7 @@ fn mtl_program(g: u64, k: u64) -> u32 needs { std.Unsafe, Pool } {
     if ub_handed(g, m + MT_FUNCS + (n - 1).to_u64() * 16) { return n }
     let text = mtl_vertex(k)
     text.push_bytes(gl_fragment(k).view_of())
-    if mtl_compile(m, text.view_of(), m + MT_FUNCS + (n - 1).to_u64() * 16) { n } else { 0 }
+    if mtl_compile(m, text.view_of(), m + MT_FUNCS + (n - 1).to_u64() * 16, ld32(g + GL_FAST) != 0) { n } else { 0 }
 }
 
 /// Program `prog` as a pipeline. `how`: 1 writes colour, 2 alpha, 4 there are marks for the bounding box.
@@ -713,7 +713,7 @@ fn mtl_small(m: u64, k: u32) -> u64 needs { std.Unsafe, Pool } {
     let f = Pool.mtl_malloc(16)
     let made: u64 = 0
     if k >= MTP_FETCH {
-        if mtl_compile(m, mtl_kernel(k).view_of(), f) {
+        if mtl_compile(m, mtl_kernel(k).view_of(), f, false) {
             let error = [0u64]
             made = Pool.mtl_new_kernel(mtl_at(m, MT_DEVICE), ld64(f + 8), mut error)
             if made == 0 { mtl_wrong("a pipeline failed", error[0]) }
@@ -721,7 +721,7 @@ fn mtl_small(m: u64, k: u32) -> u64 needs { std.Unsafe, Pool } {
     } else {
         let efb = k < MTP_COPY
         let kind = if efb { k / 8 * 8 } else { k }
-        if mtl_compile(m, mtl_small_text(kind).view_of(), f) { made = mtl_make(m, f, if k >= MTP_SHOW { MTL_BGRA8 } else { MTL_RGBA8 }, efb, if efb { k & 7 } else { 3 }) }
+        if mtl_compile(m, mtl_small_text(kind).view_of(), f, false) { made = mtl_make(m, f, if k >= MTP_SHOW { MTL_BGRA8 } else { MTL_RGBA8 }, efb, if efb { k & 7 } else { 3 }) }
     }
     Pool.mtl_free(f)
     st64(at, made)
