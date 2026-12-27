@@ -142,7 +142,7 @@ pub fn gl_start(c: Cpu, how: u32, scale: u32, mode: u32, dir: [u8]) -> bool need
     }
     let hard = (caps & GLC_HARD) != 0 && ours
     st32(g + GL_HARD, if hard { 1 } else { 0 })
-    log_line("drawing with ${if (mode & 8) != 0 { "Vulkan" } else if mtl_on(g) { "Metal" } else { "OpenGL" }} at ${ld32(g + GL_SCALE)}x, vertices on the ${if hard { "GPU" } else if ours { "processor, since the GPU can't" } else { "processor" }}")
+    log_line("drawing with ${if (mode & 8) != 0 { "Vulkan" } else if mtl_on(g) { "Metal" } else { "OpenGL" }} at ${ld32(g + GL_SCALE)}x, vertices on the ${if hard { "GPU" } else if ours { "processor, since the GPU can't" } else { "processor" }}${if (mode & 8) != 0 && ld64(ld64(g + GL_VK) + VKO_SLOTS + VKS_CLOCK) == 0 { "; this GPU has no clock to time it by" } else { "" }}")
     put64(c, GL_AT, g)
     gx_dirty(c)
     true

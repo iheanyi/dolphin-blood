@@ -202,7 +202,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         String[] items = {"Touch controls: " + (shown ? "shown" : "hidden"), "Graphics*: " + GRAPHICS_NAMES[graphics()],
             "Sound*: " + (option("interpretedSound") ? "interpreted, exact but slow" : "high level, fast"),
             "Language of European games*: " + LANGUAGES[language()], "Component cable, for progressive scan*: " + (option("component") ? "in" : "out"),
-            "Vertices*: " + (option("cpuVertices") ? "processor" : "GPU, but when more exact"), "Share the log"};
+            "Vertices*: " + (option("cpuVertices") ? "processor" : "GPU, if not drawing more exactly"), "Share the log"};
         choose("Settings (* from the next start of a game)", items, i -> {
             if (i == 0) {
                 showTouch(!shown);
