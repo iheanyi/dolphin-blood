@@ -1,0 +1,355 @@
+/// Memory cards beyond plain image files: a folder of saves used as a card, as Dolphin's GCI folders are, and saves
+/// that are tied to the card they are on.
+namespace gekko
+
+// ---- Saves tied to a card --------------------------------------------------------------------------------
+
+/// The save `gci` as it has to be on the card at `card`: F-Zero GX and Phantasy Star Online refuse theirs unless it
+/// has the card's serial number in it, under a checksum.
+@overflow(wrap)
+fn pe_save_for(card: u64, gci: [u8]) -> Vec<u8> needs { std.Unsafe } {
+    let out: Vec<u8> = []
+    for v in gci { out.push(v) }
+    let name = pe_until_zero(gci[8..40])
+    let fzero = name == "f_zero.dat" && gci.len() == 64 + 0x8000
+    let pso = name == "PSO_SYSTEM" || name == "PSO3_SYSTEM"
+    if !fzero && (!pso || gci.len() < 64 + 0x4000) { return out }
+    // Two halves of the serial number, as bytes.
+    let serial: [u8; 8] = [0; 8]
+    for k in 0..32u64 { serial[k % 8] ^= ld8(card + k) }
+    if pso {
+        let at: u64 = 64 + 0x2000
+        for k in 0..8u64 { out[at + 0x158 + k] = serial[k] }
+        let sum: u32 = 0xDEBB_20E3
+        for k in 0x4C..(if name == "PSO3_SYSTEM" { 0x174u64 } else { 0x164 }) {
+            sum ^= out[at + k].to_u32()
+            for _ in 0..8u32 { sum = if (sum & 1) != 0 { sum >> 1 ^ 0xEDB8_8320 } else { sum >> 1 } }
+        }
+        for k in 0..4u64 { out[at + 0x48 + k] = (~sum >> (24 - k * 8).to_u32()).to_u8() }
+        return out
+    }
+    for q in [(0x2066u64, 0u64), (0x7580, 4), (0x2060, 2), (0x2200, 6)] {
+        out[64 + q.0] = serial[q.1]
+        out[65 + q.0] = serial[q.1 + 1]
+    }
+    let sum: u32 = 0xFFFF
+    for k in 66..out.len() {
+        sum ^= out[k].to_u32()
+        for _ in 0..8u32 { sum = if (sum & 1) != 0 { sum >> 1 ^ 0x8408 } else { sum >> 1 } }
+    }
+    out[64] = (~sum >> 8).to_u8()
+    out[65] = (~sum).to_u8()
+    out
+}
+fn pe_until_zero(b: [u8]) -> str {
+    let out: Vec<u8> = []
+    for v in b {
+        if v == 0 { break }
+        out.push(v)
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+// ---- Folders --------------------------------------------------------------------------------------------
+
+// What is kept for a folder, in memory of its own: the game sees a whole card at PE_F_CARD.
+const PE_F_CARD: u64 = 0
+const PE_F_SIZE: u64 = 8
+const PE_F_WAIT: u64 = 16 // u32 fields until changes are written, 0 with none
+const PE_F_PATH: u64 = 24 // u32 length of the folder's path
+const PE_F_DIR: u64 = 0x40 // the path
+const PE_F_WROTE: u64 = 0x1000 // a byte for each block: written to since it was last filed
+const PE_F_SEEN: u64 = 0x2000 // the directory as last filed
+const PE_F_NAMES: u64 = 0x4000 // the file of each save, 256 bytes each
+const PE_F_LEN: u64 = 0xC000
+
+@overflow(wrap) fn pe_folder(c: Cpu, k: u32) -> u64 needs { std.Unsafe } { get64(c, PE_FOLDERS + (k & 1).to_u64() * 8) }
+
+/// Notes that `n` bytes at `at` of the card in slot `k` were written.
+@overflow(wrap)
+fn pe_card_wrote(c: Cpu, k: u32, at: u32, n: u32) needs { std.Unsafe } {
+    let f = pe_folder(c, k)
+    if f == 0 || n == 0 || at.to_u64() + n.to_u64() > ld64(f + PE_F_SIZE) { return }
+    for b in at / CARD_BLOCK..(at + n - 1) / CARD_BLOCK + 1 { st8(f + PE_F_WROTE + b.to_u64(), 1) }
+    // Dolphin writes the files when nothing has been written for a second.
+    st32(f + PE_F_WAIT, 60)
+}
+
+/// `path` for functions of C, which want a zero at its end.
+fn pe_c_path(path: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(path) { out.push(b) }
+    out.push(0)
+    out
+}
+/// The names of the .gci files in a folder, in order. Nothing if there is no such folder.
+fn pe_gci_files(dir: str) -> Option<Vec<str>> needs { std.Unsafe, Host } {
+    let d = Host.pe_opendir(pe_c_path(dir))
+    if d == 0 { return .None }
+    // Where a directory entry has its name.
+    let at: u64 = if std.os.macos() { 21 } else { 19 }
+    let out: Vec<str> = []
+    loop {
+        let e = Host.pe_readdir(d)
+        if e == 0 { break }
+        let name: Vec<u8> = []
+        while ld8(e + at + name.len()) != 0 { name.push(ld8(e + at + name.len())) }
+        let n = name.len()
+        if n < 4 || n > 255 { continue }
+        let end = std.bytes.of_str(".gci")
+        if name[n - 4] == 46 && name[n - 3] | 32 == end[1] && name[n - 2] | 32 == end[2] && name[n - 1] | 32 == end[3] { out.push(std.text.from_utf8_lossy(name)) }
+    }
+    let _ = Host.pe_closedir(d)
+    out.sort()
+    .Some(out)
+}
+
+/// The name Dolphin gives the file of a save, by its directory entry. Characters beyond ASCII of Japanese games are
+/// written as their codes here.
+fn pe_gci_name(e: [u8], japan: bool) -> str {
+    let out: Vec<u8> = []
+    for part in [(4u64, 6u64), (0, 4), (8, 40)] {
+        if part.0 != 4 { out.push(45) }
+        for v in e[part.0..part.1] {
+            if v == 0 { break }
+            let odd = v < 32 || v == 127
+            for q in std.bytes.of_str("\"*/:<>?\\|") { if v == q { odd = true } }
+            if odd || v >= 128 && (japan || v < 160) {
+                let hex = std.bytes.of_str("0123456789abcdef")
+                for q in [95u8, 95, hex[(v >> 4).to_u64()], hex[(v & 15).to_u64()], 95, 95] { out.push(q) }
+            } else if v >= 128 {
+                out.push(0xC0 | v >> 6)
+                out.push(0x80 | v & 63)
+            } else { out.push(v) }
+        }
+    }
+    "${std.text.from_utf8_lossy(out)}.gci"
+}
+
+/// Whether two directory entries are of the same save: game, maker and file name.
+@overflow(wrap)
+fn pe_same_save(a: u64, b: [u8]) -> bool needs { std.Unsafe } {
+    for i in 0..6u64 { if ld8(a + i) != b[i] { return false } }
+    for i in 8..40u64 {
+        if ld8(a + i) != b[i] { return false }
+        if b[i] == 0 { break }
+    }
+    true
+}
+
+/// Puts the save `b`, from the file `name`, on the card of the folder `f` as number `n`.
+@overflow(wrap)
+fn pe_folder_load(f: u64, n: u64, name: str, b: [u8]) -> bool needs { std.Unsafe } {
+    let p = ld64(f + PE_F_CARD)
+    let dir = p + 0x2000
+    let bat = p + 0x6000
+    if n >= RT_CARD_FILES || b.len() < 64 { return false }
+    for k in 0..n { if pe_same_save(dir + k * 64, b) { return false } }
+    let blocks = b[0x38].to_u32() << 8 | b[0x39].to_u32()
+    if blocks == 0 || blocks > rt_be16_at(bat + 6) || b.len() != 64 + blocks.to_u64() * 0x2000 { return false }
+    let first = rt_be16_at(bat + 8) + 1
+    let good = pe_save_for(p, b)
+    be16_to(bat + 6, rt_be16_at(bat + 6) - blocks)
+    be16_to(bat + 8, first + blocks - 1)
+    for k in first..first + blocks { be16_to(bat + k.to_u64() * 2, if k + 1 < first + blocks { k + 1 } else { RT_NO_BLOCK }) }
+    bytes_to(dir + n * 64, good[0..64])
+    be16_to(dir + n * 64 + 0x36, first)
+    bytes_to(p + first.to_u64() * 0x2000, good[64..])
+    bytes_to(f + PE_F_NAMES + n * 256, std.bytes.of_str(name))
+    true
+}
+
+/// Uses the folder `dir` as the memory card in slot `k`: every .gci file in it is a save on the card, and what a
+/// game saves is written there a second later. Those of the running game come first, the others as far as they fit.
+/// The folder is made if need be, with the saves of the card image `image`, if there is one. Call after `load_file`,
+/// as `use_card`; games in Japanese have a folder of their own, as `card-a.jp`. Then `pe_cards_sync` after every
+/// field and `pe_cards_close` at the end.
+@overflow(wrap)
+pub fn pe_use_folder(c: Cpu, k: u32, dir: str, image: str) -> bool needs { std.Unsafe, Host } {
+    let flags = rt_game_flags(c)
+    let japan = (r16(c, 0x206E) & 2) != 0
+    let size: u64 = if (flags & RT_CARD_59) != 0 { 0x8_0000 } else if (flags & RT_CARD_251) != 0 { 0x20_0000 } else { 0x100_0000 }
+    let path = if japan { "$dir.jp" } else { dir.clone() }
+    if std.bytes.of_str(path).len() > 3000 { return false }
+    let files = pe_gci_files(path) ?? []
+    if pe_gci_files(path) is .None {
+        if Host.make_dir(std.bytes.of_str(path)) == 0 { return false }
+        for q in ["", ".251", ".59"] { pe_folder_fill(path, rt_card_path(image, "${if japan { ".jp" } else { "" }}$q"), japan) }
+        files = pe_gci_files(path) ?? []
+    }
+    let p = Host.zeroed(size)
+    let f = Host.zeroed(PE_F_LEN)
+    if p == 0 || f == 0 { return false }
+    format_card(c, p, size.to_u32(), get(c, X_CLOCK).to_u64() + k.to_u64(), japan)
+    // The card's own first block can be in the folder too, so that the card stays the same one.
+    let own = read_file("$path/MC_SYSTEM_AREA")
+    if own.len() >= 0x2000 && own[34] == ld8(p + 34) && own[35] == ld8(p + 35) { bytes_to(p, own[0..0x2000]) }
+    st64(f + PE_F_CARD, p)
+    st64(f + PE_F_SIZE, size)
+    st32(f + PE_F_PATH, std.bytes.of_str(path).len().to_u32())
+    bytes_to(f + PE_F_DIR, std.bytes.of_str(path))
+    let game = std.bytes.of_str(rt_game_id(c))
+    let n: u64 = 0
+    for mine in [true, false] {
+        for name in files {
+            let b = read_file("$path/$name")
+            if b.len() < 64 { continue }
+            let same = game.len() >= 4
+            for i in 0..4u64 { if same && b[i] != game[i] { same = false } }
+            if same != mine { continue }
+            if !mine {
+                // Room for new saves: 14 of them, and a tenth of the blocks.
+                if n > 112 { break }
+                let blocks = b[0x38].to_u32() << 8 | b[0x39].to_u32()
+                if rt_be16_at(p + 0x6006) < blocks + ((size / 0x2000).to_u32() - 5) / 10 { continue }
+            }
+            if pe_folder_load(f, n, name, b) { n += 1 }
+        }
+    }
+    card_sums(p + 0x2000, 0x1FFC, p + 0x3FFC)
+    card_sums(p + 0x6004, 0x1FFC, p + 0x6000)
+    mem_copy(p + 0x4000, p + 0x2000, 0x2000)
+    mem_copy(p + 0x8000, p + 0x6000, 0x2000)
+    mem_copy(f + PE_F_SEEN, p + 0x2000, 0x2000)
+    insert_card(c, k, p, size.to_u32())
+    put64(c, PE_FOLDERS + (k & 1).to_u64() * 8, f)
+    true
+}
+/// Writes the saves on the card image `image` to a folder.
+fn pe_folder_fill(path: str, image: str, japan: bool) needs { std.Unsafe, Host } {
+    let (p, n) = app_card_copy(image, 0x100_0000)
+    if p == 0 { return }
+    for k in 0..RT_CARD_FILES {
+        let b = rt_save_export(p, n, k)
+        if b.len() != 0 { let _ = Host.file_write(std.bytes.of_str("$path/${pe_gci_name(b, japan)}"), b) }
+    }
+    Host.unmap(p, 0x100_0000)
+}
+
+/// Call after each field. Writes saves that changed to their folders, a second after the game is done with them.
+/// Returns what went wrong, or "".
+pub fn pe_cards_sync(c: Cpu) -> str needs { std.Unsafe, Host } {
+    let wrong = ""
+    for k in 0..2u32 {
+        let f = pe_folder(c, k)
+        if f == 0 || ld32(f + PE_F_WAIT) == 0 { continue }
+        st32(f + PE_F_WAIT, ld32(f + PE_F_WAIT) - 1)
+        if ld32(f + PE_F_WAIT) == 0 { wrong = pe_folder_write(f) }
+    }
+    wrong
+}
+/// Writes what `pe_cards_sync` hasn't yet. Call before the machine goes away, and whenever the app may be stopped.
+pub fn pe_cards_close(c: Cpu) -> str needs { std.Unsafe, Host } {
+    let wrong = ""
+    for k in 0..2u32 {
+        let f = pe_folder(c, k)
+        if f == 0 || ld32(f + PE_F_WAIT) == 0 { continue }
+        st32(f + PE_F_WAIT, 0)
+        wrong = pe_folder_write(f)
+    }
+    wrong
+}
+
+/// Brings the files of the folder `f` up to date with its card.
+@overflow(wrap)
+fn pe_folder_write(f: u64) -> str needs { std.Unsafe, Host } {
+    let p = ld64(f + PE_F_CARD)
+    let path = std.text.from_utf8_lossy(bytes_at(f + PE_F_DIR, ld32(f + PE_F_PATH).to_u64()))
+    let d = rt_card_table(p, 1)
+    let b = rt_card_table(p, 3)
+    if d == 0 || b == 0 { return "The memory card is damaged, so it wasn't written to its folder" }
+    let wrong = ""
+    for k in 0..RT_CARD_FILES {
+        let e = d + k * 64
+        let seen = f + PE_F_SEEN + k * 64
+        let slot = f + PE_F_NAMES + k * 256
+        let name = pe_until_zero(bytes_at(slot, 256))
+        if ld32(e) == 0xFFFF_FFFF {
+            if ld32(seen) == 0xFFFF_FFFF { continue }
+            if name != "" { let _ = Host.pe_rename(pe_c_path("$path/$name"), pe_c_path("$path/$name.deleted")) }
+            mem_zero(slot, 256)
+            mem_copy(seen, e, 64)
+            continue
+        }
+        let same = true
+        for i in 0..8u64 { if ld64(e + i * 8) != ld64(seen + i * 8) { same = false } }
+        // Its blocks, and whether any was written.
+        let blocks: Vec<u64> = []
+        let wrote = false
+        let at = rt_be16_at(e + 0x36).to_u64()
+        for _ in 0..rt_be16_at(e + 0x38) {
+            if at < 5 || (at + 1) * 0x2000 > ld64(f + PE_F_SIZE) { break }
+            blocks.push(at)
+            if ld8(f + PE_F_WROTE + at) != 0 { wrote = true }
+            at = rt_be16_at(b + at * 2).to_u64()
+        }
+        if same && !wrote { continue }
+        if blocks.len() != rt_be16_at(e + 0x38).to_u64() || at != RT_NO_BLOCK.to_u64() {
+            wrong = "A save is damaged, so it wasn't written to its folder"
+            continue
+        }
+        // A new save is filed once there is something in it.
+        if name == "" && !wrote { continue }
+        let out = bytes_at(e, 64)
+        for q in blocks { for v in bytes_at(p + q * 0x2000, 0x2000) { out.push(v) } }
+        if name == "" { name = pe_free_name(path, pe_gci_name(out, ld8(p + 37) == 1)) }
+        if Host.file_write(std.bytes.of_str("$path/$name"), out) == 0 {
+            wrong = "$path/$name could not be written"
+            // Tried again with the next change, and at the end.
+            continue
+        }
+        bytes_to(slot, std.bytes.of_str(name))
+        mem_copy(seen, e, 64)
+        for q in blocks { st8(f + PE_F_WROTE + q, 0) }
+    }
+    wrong
+}
+/// `name`, with zeros before its extension while there is a file of that name, ten at most.
+fn pe_free_name(path: str, name: str) -> str needs { Host } {
+    let now = name.clone()
+    for _ in 0..10u32 {
+        if Host.pe_access(pe_c_path("$path/$now"), 0) != 0 { break }
+        now = "${now[..now.len() - 4]}0.gci"
+    }
+    now
+}
+
+// ---- Saves in and out while no game runs ----------------------------------------------------------------------
+
+const PE_F_FILE: u64 = 0xFFFF // where an AppSave is a file and not on a card
+
+/// The folder that the apps use as the card in slot `slot`, "a" or "b"; "" if they use a card.
+fn pe_saves_folder(saves: str, slot: str) -> str needs { std.Unsafe, Host } {
+    let now = pe_chosen(saves, "slot-$slot")
+    if now == "folder" { return "$saves/card-$slot" }
+    if !now.starts_with("folder ") { return "" }
+    let path = now[7..].trim().clone()
+    if path.starts_with("/") { path } else { "$saves/$path" }
+}
+/// Lists the saves in such a folder.
+fn pe_folder_saves(dir: str, mut out: Vec<AppSave>) needs { std.Unsafe, Host } {
+    for path in [dir.clone(), "$dir.jp"] { for name in pe_gci_files(path) ?? [] {
+        let b = read_file("$path/$name")
+        if b.len() < 64 { continue }
+        out.push(AppSave { card: "$path/$name", at: PE_F_FILE, game: std.text.from_utf8_lossy(b[0..6]), name: pe_until_zero(b[8..40]), blocks: b[0x38].to_u32() << 8 | b[0x39].to_u32() })
+    } }
+}
+/// Adds a save to such a folder, which begins with what is on the card image `image`. Returns what went wrong, or "".
+fn pe_folder_add(dir: str, image: str, gci: [u8]) -> str needs { std.Unsafe, Host } {
+    let japan = gci[3] == 74
+    let path = if japan { "$dir.jp" } else { dir.clone() }
+    if pe_gci_files(path) is .None {
+        if Host.make_dir(std.bytes.of_str(path)) == 0 { return "The folder of saves can't be made" }
+        for q in ["", ".251", ".59"] { pe_folder_fill(path, rt_card_path(image, "${if japan { ".jp" } else { "" }}$q"), japan) }
+    }
+    for name in pe_gci_files(path) ?? [] {
+        let b = read_file("$path/$name")
+        if b.len() < 64 { continue }
+        let same = true
+        // As `app_save_add` tells saves apart.
+        for i in 0..40u64 { if i != 6 && i != 7 && b[i] != gci[i] { same = false } }
+        if same { return "This save is in the folder of saves already" }
+    }
+    if Host.file_write(std.bytes.of_str("$path/${pe_free_name(path, pe_gci_name(gci, japan))}"), gci) == 0 { return "The folder of saves can't be written to" }
+    ""
+}

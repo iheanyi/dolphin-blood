@@ -1,8 +1,10 @@
 package org.dolphinblood;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
@@ -41,6 +43,8 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     native void ask(int what);
     native void pause(boolean on);
     native void fast(boolean on);
+    /** A key of a keyboard, by its number in Linux. */
+    native void key(int scan, boolean down);
     /** Changes to the disc image open as `fd`. */
     native void disc(int fd);
 
@@ -95,6 +99,8 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             String uri = getPreferences(MODE_PRIVATE).getString("disc" + n + game, null);
             if (uri != null && !game.isEmpty() && !discs.contains(n + uri)) discs.add(n + uri);
         }
+        if ((Core.device(this, "slot-a") + " " + Core.device(this, "slot-b")).contains("mic") && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+            requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, 0);
         options(language(), option("component"), option("interpretedSound"));
         start("fd:" + file, getFilesDir() + "/saves", name.replace('/', '_'), false,
               GRAPHICS[graphics()][0], GRAPHICS[graphics()][1]);
@@ -374,6 +380,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             if (e.getAction() == KeyEvent.ACTION_UP) menu();
             return true;
         }
+        if (!e.isFromSource(InputDevice.SOURCE_GAMEPAD)) key(e.getScanCode(), e.getAction() == KeyEvent.ACTION_DOWN);
         int b = button(e.getKeyCode());
         if (b == 0 || !e.isFromSource(InputDevice.SOURCE_GAMEPAD) && !e.isFromSource(InputDevice.SOURCE_DPAD)) return super.dispatchKeyEvent(e);
         int k = port(e.getDeviceId());
