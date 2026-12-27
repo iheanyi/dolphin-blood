@@ -117,7 +117,12 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
     if renderer != 0 {
         let programs = "$saves/programs"
         let _ = gekko.Host.make_dir(std.bytes.of_str(programs))
-        if !gekko.gl_start(c, 0, scale, if renderer == 1 { 0 } else { 6 }, std.bytes.of_str(programs)) { Front.say(std.bytes.of_str("This device's OpenGL can't be used, so drawing without it")) }
+        // 1 and 2 are OpenGL and its faster way, 3 and 4 the same with Vulkan.
+        let mode: u32 = (if renderer % 2 == 1 { 0u32 } else { 6 }) | (if renderer > 2 { 8 } else { 0 })
+        let ready = gekko.gl_start(c, 0, scale, mode, std.bytes.of_str(programs))
+        if !ready && renderer > 2 && gekko.gl_start(c, 0, scale, mode & 7, std.bytes.of_str(programs)) {
+            Front.say(std.bytes.of_str("This device's Vulkan can't be used, so drawing with OpenGL"))
+        } else if !ready { Front.say(std.bytes.of_str("This device's GPU can't be used, so drawing without it")) }
         // The setting is one of UBM_...; 0 waits for each program, but those of earlier runs are made at the start.
         gekko.ub_start(c, Front.option(3).to_u32(), 0, std.bytes.of_str(programs))
     }
@@ -194,5 +199,6 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
     }
     gekko.ub_stop(c)
     let _ = gekko.Host.file_write(std.bytes.of_str("$saves/sram.raw"), gekko.save_sram(c))
+    let _ = gekko.vk_close(c)
     0
 }
