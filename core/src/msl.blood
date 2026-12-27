@@ -32,6 +32,12 @@ vertex V v(uint n [[vertex_id]]){V o;o.P=vec4(n==1?3.0:-1.0,n==2?3.0:-1.0,0.0,1.
 struct Set{ivec4 a,b;vec4 c;};
 "#;
 
+/// Where in a pixel varyings are worked out, as `gl_where`.
+fn mtl_where(k: u64, how: str) -> str needs { std.Unsafe } {
+    let f = gl_get(k, GLK_FLAGS)
+    "[[${if (f & GLF_EACH) != 0 { "sample" } else if (f & GLF_MANY) != 0 { "centroid" } else { "center" }}_$how]]"
+}
+
 /// The names, and the vertex function of key `k`: positions are in pixels of the console with the top row first.
 @overflow(wrap)
 fn mtl_vertex(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
@@ -40,10 +46,11 @@ fn mtl_vertex(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
     let gen = gl_get(k, GLK_GEN)
     let nt = gen & 15
     let nc = gen >> 4 & 15
+    let flat = mtl_where(k, "no_perspective")
     b.push_str(MSL_NAMES)
-    b.push_str("struct V{vec4 P [[position]];float vz [[center_no_perspective]];")
-    for i in 0..nc { b.push_str("vec4 C$i [[center_no_perspective]];") }
-    for i in 0..nt { b.push_str("vec3 V$i [[center_no_perspective]];") }
+    b.push_str("struct V{vec4 P [[position]];float vz $flat;")
+    for i in 0..nc { b.push_str("vec4 C$i $flat;") }
+    for i in 0..nt { b.push_str("vec3 V$i $flat;") }
     b.push_str("};\nvertex V v(uint n [[vertex_id]],device const packed_float3* d [[buffer(0)]],constant vec2& at [[buffer(1)]]){\n")
     b.push_str("device const float* f=(device const float*)d+n*${3 + nc * 4 + nt * 3};V o;o.vz=f[2];")
     let depth = if (gl_get(k, GLK_FLAGS) & GLF_DEPTH) != 0 { "0.5" } else { "f[2]/16777216.0" }
@@ -69,13 +76,13 @@ fn mtl_vertex_hard(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
     b.push_str(MSL_NAMES)
     b.push_str("static inline $GL_WHOLE")
     let across = gl_text()
-    for v in gl_varyings(k) { across.push_str("${v.kind} ${v.name};") }
+    for v in gl_varyings(k) { across.push_str("${v.kind} ${v.name} ${mtl_where(k, "perspective")};") }
     b.push_str("struct V{vec4 P [[position,invariant]];")
     b.push_bytes(across.view_of())
     b.push_str("};\nstruct Clipped{vec4 P [[position,invariant]];")
     b.push_bytes(across.view_of())
     b.push_str("float clip [[clip_distance]] [2];};\nvertex Clipped v(uint id [[vertex_id]],device const uint* words [[buffer(0)]],constant vec2& at [[buffer(1)]],constant vec4* X [[buffer(2)]]){\n")
-    b.push_str("device const uint* W=words+id*${gl_stride(w) / 4};device const float* F=(device const float*)W;const float part=1.0/${std.num.max(gl_get(k, GLK_FLAGS) >> 8, 1)}.0;vec3 p=vec3(F[0],F[1],F[2]);\n")
+    b.push_str("device const uint* W=words+id*${gl_stride(w) / 4};device const float* F=(device const float*)W;const float part=1.0/${std.num.max(gl_get(k, GLK_FLAGS) >> 8 & 15, 1)}.0;vec3 p=vec3(F[0],F[1],F[2]);\n")
     gl_vertex_names(mut b, k)
     let at: u32 = 3
     if (w & GLV_IDX) != 0 {
@@ -121,8 +128,10 @@ fn mtl_finish_text(mut b: std.bytes.Bytes, k: u64) needs { std.Unsafe } {
     let flags = gl_get(k, GLK_FLAGS)
     let depth = (flags & GLF_DEPTH) != 0
     let boxed = (flags & GLF_BOX) != 0
+    // A program that reads the framebuffer runs for each sample, so with samples only those do that have to.
+    let reads = (flags & GLF_MANY) == 0 || (gl_get(k, GLK_BLEND) & (GLB_ON | GLB_LOGIC | GLB_KEEP)) != 0
     b.push_str("};\nstruct Out{vec4 o [[color(0)]];${if boxed { "float mark [[color(1)]];" } else { "" }}${if depth { "float z [[depth(any)]];" } else { "" }}};\n")
-    b.push_str("fragment Out f(V i [[stage_in]],vec4 o [[color(0)]],${if boxed { "float mark [[color(1)]]," } else { "" }}constant U& u [[buffer(0)]]")
+    b.push_str("fragment Out f(V i [[stage_in]],${if reads { "vec4 o [[color(0)]]," } else { "" }}${if boxed { "float mark [[color(1)]]," } else { "" }}constant U& u [[buffer(0)]]")
     if gl_get(k, UB_GLK) == UB_GENERAL { b.push_str(",constant ivec4* y [[buffer(1)]]") }
     let set = gl_text()
     for n in 0..8u32 {
@@ -134,7 +143,7 @@ fn mtl_finish_text(mut b: std.bytes.Bytes, k: u64) needs { std.Unsafe } {
         set.push_str("p.s$n.t=t$n;p.s$n.s=${if fast { "z$n" } else { "plain" }};")
     }
     b.push_str("){\nPixel p;p.I=u.I;p.K=u.K;p.L=u.L;p.N=u.N;p.G=u.G;p.F=u.F;p.Q=u.Q;p.M=u.M;p.T=u.T;\n")
-    b.push_str("p.at=vec4(0.0,0.0,1.0/${std.num.max(flags >> 8, 1)}.0,0.0);p.gl_FragCoord=i.P;p.o=o;p.gl_FragDepth=0.0;p.mark=${if boxed { "mark" } else { "0.0" }};\n")
+    b.push_str("p.at=vec4(0.0,0.0,1.0/${std.num.max(flags >> 8 & 15, 1)}.0,0.0);p.gl_FragCoord=i.P;p.o=${if reads { "o" } else { "vec4(0.0)" }};p.gl_FragDepth=0.0;p.mark=${if boxed { "mark" } else { "0.0" }};\n")
     if gl_hard_key(k) { b.push_bytes(gl_pixel_start(k, "i.", "p.", "i.P", "dfdx", "dfdy").view_of()) } else {
         b.push_str("p.vz=i.vz;")
         for n in 0..gen >> 4 & 15 { b.push_str("p.C$n=i.C$n;") }

@@ -51,8 +51,11 @@ on a busier Mac. Vulkan on a phone hasn't been measured.
 | Part of the game | Dolphin | This port |
 |---|---|---|
 | Metroid Prime, logos and title, first 20 s (median of 5) | 3.3 s | 2.5 s |
-| Metroid Prime, space cutscene, 50 s of 3D (median of 4) | 21.8 s | 20.7 s |
-| Twilight Princess, opening ride, 50 s of 3D (median of 4) | 6.6 s | 9.2 s |
+| Metroid Prime, space cutscene, 50 s of 3D (median of 5) | 22.3 s | 17.6 s |
+| Twilight Princess, opening ride, 50 s of 3D (median of 5) | 6.6 s | 6.7 s |
+
+The first start of a game is slower than this: Metal has to compile programs the Mac hasn't seen, or has
+forgotten. In Twilight Princess that is 4 to 7 s in all, which these numbers leave out as another process does it. It shows as stutter.
 
 Idle loops are skipped when one lap provably changes nothing. In 3D most of the time goes to the game's own translated code.
 
@@ -72,8 +75,9 @@ Android app needs a JDK and the Android SDK with its build tools, platform 36 an
     out/gekko --game GZ2E01                   # the settings, patches and codes a game gets
     out/desktop --import-save FILE.gci --export-saves DIR   # moves saves, with or without a game
 
-`--filter nearest|linear` forces how textures are filtered and `--anisotropy 2` to `16` keeps slanted ones sharp, both
-in the fast renderers only; `--vertices cpu` keeps vertices off the GPU.
+`--filter nearest|linear` forces how textures are filtered and `--anisotropy 2` to `16` keeps slanted ones sharp;
+`--msaa 2`, `4` or `8` smooths edges with that many samples a pixel, or as many as the GPU has, and `--ssaa on` smooths
+within textures too. All of these are for the fast renderers only. `--vertices cpu` keeps vertices off the GPU.
 
 `--aspect 4:3|auto|16:9|stretch` sets the picture's shape. `--widescreen-hack on` shows more of the world in a wider one
 instead of stretching it. It has the faults it has in Dolphin: things may be missing at the sides, and what a game draws

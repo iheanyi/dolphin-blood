@@ -13,6 +13,7 @@ const VKT_FLOAT: u32 = 0x31
 const VKT_VEC2: u32 = 0x32
 const VKT_VEC4: u32 = 0x34
 const VKT_SAMPLER: u32 = 0x40
+const VKT_SAMPLES: u32 = 0x50 // of a picture with several for each pixel
 
 // What a name stands for.
 const VKN_VAR: u32 = 1 // a pointer
@@ -63,6 +64,7 @@ struct VkSpv {
     position: u32,
     passed: u32, // varyings so far whose names start with `i_`
     clip: bool, // has clip distances
+    each: bool, // runs for each sample
 }
 
 /// A name of up to eight characters as a number; longer ones are mixed.
@@ -187,10 +189,10 @@ fn vk_type(mut p: VkSpv, t: u32) -> u32 {
     let old = vk_made(p.types, t, 0, 0)
     if old != 0 { return old }
     let n = t & 15
-    if t == VKT_SAMPLER {
+    if t == VKT_SAMPLER || t == VKT_SAMPLES {
         let f = vk_type(mut p, VKT_FLOAT)
         let image = vk_id(mut p)
-        vk_op(mut p.decls, 25, [image, f, 1, 0, 0, 0, 1, 0])
+        vk_op(mut p.decls, 25, [image, f, 1, 0, 0, if t == VKT_SAMPLES { 1 } else { 0 }, 1, 0])
         p.types.push(VkMade { a: t, b: 1, c: 0, id: image })
         let id = vk_id(mut p)
         vk_op(mut p.decls, 27, [id, image])
@@ -547,7 +549,7 @@ fn vk_builtin(mut p: VkSpv, v: u64) -> Option<VkValue> {
         if s.kind != VKN_SAMPLER { vk_fail(mut p) }
         vk_want(mut p, ",")
         let at = vk_expr(mut p)
-        let image = vk_load(mut p, VKT_SAMPLER, s.id)
+        let image = vk_load(mut p, s.t, s.id)
         if v == vk_name("texture") {
             vk_want(mut p, ")")
             return .Some(vk_do(mut p, 87, VKT_VEC4, [image.id, at.id]))
@@ -563,10 +565,10 @@ fn vk_builtin(mut p: VkSpv, v: u64) -> Option<VkValue> {
         vk_want(mut p, ")")
         if v == vk_name("textureLod") { return .Some(vk_do(mut p, 88, VKT_VEC4, [image.id, at.id, 2, lod.id])) }
         // texelFetch looks at the image without its sampler.
-        let ty = vk_made(p.types, VKT_SAMPLER, 1, 0)
+        let ty = vk_made(p.types, s.t, 1, 0)
         let bare = vk_id(mut p)
         vk_op(mut p.body, 100, [ty, bare, image.id])
-        return .Some(vk_do(mut p, 95, VKT_VEC4, [bare, at.id, 2, lod.id]))
+        return .Some(vk_do(mut p, 95, VKT_VEC4, [bare, at.id, if s.t == VKT_SAMPLES { 0x40 } else { 2 }, lod.id]))
     }
     .None
 }
@@ -922,6 +924,7 @@ fn vk_declare(mut p: VkSpv) {
             let _ = vk_skip(mut p, ",")
         }
     }
+    let where = if vk_skip(mut p, "centroid") { 16u32 } else if vk_skip(mut p, "sample") { 17 } else { 0 }
     let how = vk_take(mut p).v
     if how == vk_name("uniform") {
         if vk_is(p, "U") || vk_is(p, "W") {
@@ -929,8 +932,9 @@ fn vk_declare(mut p: VkSpv) {
             vk_block(mut p, place)
             return
         }
-        let sampler = vk_skip(mut p, "sampler2D")
-        let t = if sampler { VKT_SAMPLER } else { vk_type_named(vk_take(mut p)) ?? 0 }
+        let many = vk_skip(mut p, "sampler2DMS")
+        let sampler = many || vk_skip(mut p, "sampler2D")
+        let t = if many { VKT_SAMPLES } else if sampler { VKT_SAMPLER } else { vk_type_named(vk_take(mut p)) ?? 0 }
         while !p.failed {
             let v = vk_take(mut p).v
             if sampler {
@@ -958,6 +962,10 @@ fn vk_declare(mut p: VkSpv) {
         .None => vk_place(mut p, v),
     }
     vk_decoration(mut p, id, 30, there)
+    if where != 0 && p.fragment {
+        vk_op(mut p.marks, 71, [id, where])
+        if where == 17 { p.each = true }
+    }
     if index is .Some(n) { vk_decoration(mut p, id, 32, n) }
     p.names.push(VkName { v, kind: VKN_VAR, t, id, extra: 0 })
     if both {
@@ -1063,7 +1071,7 @@ fn vk_special(mut p: VkSpv, name: str, class: u32, t: u32, what: u32) -> u32 {
 pub fn vk_compile(text: [u8], fragment: bool) -> Vec<u32> {
     let p = VkSpv {
         toks: vk_lex(text), at: 0, fragment, failed: false, next: 1, marks: [], decls: [], code: [], vars: [], body: [], done: false, in_main: false,
-        names: [], sigs: [], types: [], consts: [], faces: [], push: [], push_id: 0, glsl: 0, main: 0, depth: false, fetch: 0, out: 0, position: 0, passed: 0, clip: false,
+        names: [], sigs: [], types: [], consts: [], faces: [], push: [], push_id: 0, glsl: 0, main: 0, depth: false, fetch: 0, out: 0, position: 0, passed: 0, clip: false, each: false,
     }
     p.glsl = vk_id(mut p)
     p.push_id = vk_id(mut p)
@@ -1117,6 +1125,7 @@ pub fn vk_compile(text: [u8], fragment: bool) -> Vec<u32> {
     vk_op(mut out, 17, [1])
     if p.fetch != 0 { vk_op(mut out, 17, [40]) }
     if p.clip { vk_op(mut out, 17, [32]) }
+    if p.each { vk_op(mut out, 17, [35]) }
     // "GLSL.std.450" and "main".
     vk_op(mut out, 11, [p.glsl, 0x4C53_4C47, 0x6474_732E, 0x3035_342E, 0])
     vk_op(mut out, 14, [0, 1])

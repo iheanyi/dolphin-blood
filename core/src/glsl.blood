@@ -4,12 +4,17 @@ namespace gekko
 
 fn gl_text() -> std.bytes.Bytes { std.bytes.Bytes.with_capacity(8192) }
 
+/// Where in a pixel with samples varyings are worked out; its middle may be outside of the triangle.
+fn gl_where(k: u64) -> str needs { std.Unsafe } {
+    let f = gl_get(k, GLK_FLAGS)
+    if (f & GLF_EACH) != 0 { "sample " } else if (f & GLF_MANY) != 0 { "centroid " } else { "" }
+}
 fn gl_head(mut b: std.bytes.Bytes, k: u64, blend: u32) needs { std.Unsafe } {
     if (gl_get(k, GLK_FLAGS) & GLF_ES) == 0 {
         b.push_str("#version 410 core\n")
         return
     }
-    b.push_str("#version 300 es\n")
+    b.push_str(if (gl_get(k, GLK_FLAGS) & GLF_EACH) != 0 { "#version 320 es\n" } else { "#version 300 es\n" })
     if (blend & GLB_FETCH) != 0 { b.push_str("#extension GL_EXT_shader_framebuffer_fetch : require\n") }
     if (blend & GLB_CLIP) != 0 { b.push_str("#extension GL_EXT_clip_cull_distance : enable\n#extension GL_ANGLE_clip_cull_distance : enable\n") }
     if (blend & GLB_DUAL) != 0 { b.push_str("#extension GL_EXT_blend_func_extended : require\n") }
@@ -21,15 +26,16 @@ fn gl_vertex(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
     if gl_hard_key(k) { return gl_vertex_hard(k) }
     let b = gl_text()
     let gen = gl_get(k, GLK_GEN)
+    let place = gl_where(k)
     gl_head(mut b, k, 0)
-    b.push_str("layout(location=0) in vec3 p;\nuniform vec4 at;\nout float vz;\n")
+    b.push_str("layout(location=0) in vec3 p;\nuniform vec4 at;\n${place}out float vz;\n")
     let main = gl_text()
     for i in 0..gen >> 4 & 15 {
-        b.push_str("layout(location=${1 + i}) in vec4 c$i;out vec4 C$i;\n")
+        b.push_str("layout(location=${1 + i}) in vec4 c$i;${place}out vec4 C$i;\n")
         main.push_str("C$i=c$i;")
     }
     for i in 0..gen & 15 {
-        b.push_str("layout(location=${3 + i}) in vec3 t$i;out vec3 V$i;\n")
+        b.push_str("layout(location=${3 + i}) in vec3 t$i;${place}out vec3 V$i;\n")
         main.push_str("V$i=t$i;")
     }
     b.push_str("void main(){gl_Position=vec4((p.xy+at.xy)*vec2(2.0/640.0,2.0/528.0)-1.0,p.z*(2.0/16777216.0)-1.0,1.0);vz=p.z;")
@@ -75,7 +81,7 @@ fn gl_vertex_hard(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
         at += 1
     }
     b.push_str("layout(std140) uniform W{vec4 X[${gl_slots(k).n}];};\nuniform vec4 at;\n${if es { "" } else { "out float gl_ClipDistance[2];\n" }}invariant gl_Position;\n")
-    for v in gl_varyings(k) { b.push_str("out ${v.kind} i_${v.name};") }
+    for v in gl_varyings(k) { b.push_str("${gl_where(k)}out ${v.kind} i_${v.name};") }
     b.push_str("\n$GL_WHOLE")
     b.push_str("void main(){float part=at.z;\n")
     b.push_bytes(main.view_of())
@@ -424,15 +430,16 @@ fn gl_inputs(mut b: std.bytes.Bytes, k: u64) needs { std.Unsafe } {
     let w = gl_get(k, GLK_BLEND)
     gl_head(mut b, k, w)
     b.push_str("layout(std140) uniform U{ivec4 I[4];ivec4 K[4];ivec4 L;ivec4 N;ivec4 G;vec4 F;vec4 Q[3];ivec4 M[6];ivec4 T[8];};\nuniform vec4 at;\n")
+    let place = gl_where(k)
     if gl_hard_key(k) {
-        for v in gl_varyings(k) { b.push_str("in ${v.kind} i_${v.name};") }
+        for v in gl_varyings(k) { b.push_str("${place}in ${v.kind} i_${v.name};") }
         b.push_str("float vz;")
         for i in 0..gen >> 4 & 15 { b.push_str("vec4 C$i;") }
         for i in 0..gen & 15 { b.push_str("vec3 V$i;") }
     } else {
-        b.push_str("in float vz;")
-        for i in 0..gen >> 4 & 15 { b.push_str("in vec4 C$i;") }
-        for i in 0..gen & 15 { b.push_str("in vec3 V$i;") }
+        b.push_str("${place}in float vz;")
+        for i in 0..gen >> 4 & 15 { b.push_str("${place}in vec4 C$i;") }
+        for i in 0..gen & 15 { b.push_str("${place}in vec3 V$i;") }
     }
     b.push_str(if (w & GLB_DUAL) != 0 { "\nlayout(location=0,index=0) out vec4 o;layout(location=0,index=1) out vec4 o1;\n" } else if (w & GLB_FETCH) == 0 { "\nlayout(location=0) out vec4 o;\n" } else if (flags & GLF_ES) != 0 { "\nlayout(location=0) inout vec4 o;\n" } else { "\nuniform sampler2D s8;layout(location=0) out vec4 oo;vec4 o;\n" })
 }
@@ -501,7 +508,10 @@ fn gl_fragment(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
             _ => "==",
         }
         b.push_str("pass=(${gl_compare_text(at & 7, "v.a", "L.x")})$j(${gl_compare_text(at >> 3 & 7, "v.a", "L.y")});\n")
-        b.push_str(if (w & GLB_KEEP) == 0 || mark { "if(!pass)discard;\n" } else if (w & GLB_FETCH) != 0 { "if(!pass)return;\n" } else { "" })
+        // With samples, Metal on Apple's GPUs lets the mark of a discarded one through if the program reads the framebuffer.
+        // It does so too where a depth from the program fails the test, which nothing here can help.
+        let leaky = metal && (flags & GLF_BOX) != 0 && (flags & (GLF_MANY | GLF_EACH)) != 0
+        b.push_str(if (w & GLB_KEEP) == 0 || mark { if leaky { "if(!pass){discard;return;}\n" } else { "if(!pass)discard;\n" } } else if (w & GLB_FETCH) != 0 { "if(!pass)return;\n" } else { "" })
     }
     if zt != 0 {
         b.push_str(match zt & 3 {

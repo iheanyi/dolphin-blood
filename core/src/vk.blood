@@ -59,6 +59,8 @@ const VKO_POSTED: u64 = 0x200 // u64 slots handed over
 const VKO_DONE: u64 = 0x280 // u64 slots recorded
 const VKO_RETIRED: u64 = 0x300 // u64 slots the GPU has finished
 const VKO_ACROSS: u64 = 0x318 // f32: width of the window over its height, once known
+const VKO_MANY: u64 = 0x31C // u32: samples of each pixel of the framebuffer
+const VKO_EACH: u64 = 0x320 // u32: work out the colour for each of them
 const VKO_SHARPEST: u64 = 0x314 // u32: power of two of samples an anisotropic sampler may take
 const VKO_DIR: u64 = 0x400
 const VKO_REC: u64 = 0x800 // what vkplay.blood remembers
@@ -130,6 +132,7 @@ const VKD_EFB: u32 = 0
 const VKD_MARKS: u32 = 1
 const VKD_PLAIN: u32 = 2
 const VKD_WINDOW: u32 = 3
+const VKD_DEEP: u32 = 4 // or the depths as one
 
 const VKF_GET_DEVICE: u64 = 0
 const VKF_ENUM_DEVICES: u64 = 1
@@ -382,6 +385,8 @@ fn vk_open(g: u64, scale: u32, fast: bool, dir: [u8]) -> u32 needs { std.Unsafe,
     if v == 0 || dir.len() > 900 { return 0 }
     st64(v + VKO_MINE, Host.zeroed(640 * 528 * 8))
     let t = v + VKO_SCRATCH + 16
+    st32(v + VKO_MANY, ld32(g + GL_SAMPLES))
+    st32(v + VKO_EACH, ld32(g + GL_EACH))
     let _ = vk_text(v + VKO_MAIN, "main")
     for k in 0..dir.len() { st8(v + VKO_DIR + k, dir[k]) }
     for name in ["libvulkan.so", "libvulkan.so.1", "libvulkan.1.dylib", "/opt/homebrew/lib/libvulkan.1.dylib", "/usr/local/lib/libvulkan.1.dylib"] { if ld64(v) == 0 { st64(v, Pool.vk_open_library(vk_text(t, name), 2)) } }
@@ -397,6 +402,8 @@ fn vk_open(g: u64, scale: u32, fast: bool, dir: [u8]) -> u32 needs { std.Unsafe,
     let _ = Pool.vk_threads(std.ffi.CFn.raw(PoolSym.vk_work()), v, 0, count)
     st64(g + GL_VK, v)
     st32(g + GL_SHARPEST, ld32(v + VKO_SHARPEST))
+    st32(g + GL_SAMPLES, ld32(v + VKO_MANY))
+    st32(g + GL_EACH, ld32(v + VKO_EACH))
     ld32(v + VKO_CAPS)
 }
 
@@ -517,7 +524,13 @@ fn vk_device(v: u64, t: u64, scale: u32, fast: bool) -> bool needs { std.Unsafe,
     if sharp { st32(v + VKO_SHARPEST, gl_power(ldf(limits + 272).to_u32())) }
     st32(v + VKO_USES, (if reads && ordered { VKU_ORDERED } else { 0 }) | (if dynamic { VKU_DYNAMIC } else { 0 }) | (if zero { VKU_ZERO } else { 0 }) | (if exact { VKU_EXACT } else { 0 }) | (if vk_wish(v, "surface") { VKU_HEADLESS } else { 0 }) | (if aside { VKU_ASIDE } else { 0 }))
 
+    // Colours and depths have to allow as many samples, and the depths be read. Programs that read the
+    // framebuffer would need all of its samples, so there are none then.
+    let most = ld32(limits + 376) & ld32(limits + 380) & ld32(limits + 404)
+    while ld32(v + VKO_MANY) > 1 && (reads || (most & ld32(v + VKO_MANY)) == 0) { st32(v + VKO_MANY, ld32(v + VKO_MANY) / 2) }
+    if ld32(v + VKO_MANY) == 1 || ld32(feature + 6 * 4) == 0 { st32(v + VKO_EACH, 0) }
     for k in 0..55u64 { st32(feature + k * 4, 0) }
+    st32(feature + 6 * 4, ld32(v + VKO_EACH))
     st32(feature + 7 * 4, if dual { 1 } else { 0 })
     st32(feature + 8 * 4, if logic { 1 } else { 0 })
     st32(feature + 11 * 4, if clamp { 1 } else { 0 })
@@ -600,7 +613,7 @@ fn vk_objects(v: u64, t: u64) -> bool needs { std.Unsafe, Host, Pool } {
     st64(v + VKO_LAYOUT, vk_make(v, VKF_LAYOUT, vk_put(t, [30, 0, vk_two(0, 2), v + VKO_SET0, 1, push])))
     st64(v + VKO_PLAIN, vk_sampler(v, t, 1 << 31))
     st64(v + VKO_SMOOTH, vk_sampler(v, t, 0x30))
-    for k in 0..VKP_ALL { if k != VKP_WINDOW && (k < VKP_ASIDE || vk_has(v, VKU_ASIDE)) { st64(v + VKO_PASSES + k * 8, vk_pass_kind(v, t, k.to_u32(), 37)) } }
+    for k in 0..(if ld32(v + VKO_MANY) > 1 { VKP_ALL } else { VKP_DEEP }) { if k != VKP_WINDOW && k % VKP_LOSING != VKP_WINDOW && (k % VKP_LOSING < VKP_ASIDE || k == VKP_DEEP || vk_has(v, VKU_ASIDE)) { st64(v + VKO_PASSES + k * 8, vk_pass_kind(v, t, k.to_u32(), 37)) } }
     for k in 0..VK_SLOTS {
         let s = v + VKO_SLOTS + k * VKS_SIZE
         st64(s + VKS_FENCE, vk_make(v, VKF_FENCE, vk_put(t, [8, 0, 0])))
@@ -657,32 +670,41 @@ const VKP_COPY: u64 = 21 // or by shaders
 const VKP_SHOW: u64 = 22 // the window's stand-in
 const VKP_WINDOW: u64 = 23
 const VKP_ASIDE: u64 = 24 // the framebuffer, whose depths aren't used, + colour; and + 3 if they are only read
-const VKP_ALL: u64 = 30
+const VKP_DEEP: u64 = 30 // the depths as a picture, of several samples for each pixel
+const VKP_LOSING: u64 = 31 // and those on the framebuffer again, whose samples of colours nobody needs afterwards
+const VKP_ALL: u64 = 61
 
 /// Makes render pass `k`. Between passes everything is ready to be read by shaders.
 @overflow(wrap)
 fn vk_pass_kind(v: u64, t: u64, k: u32, format: u32) -> u64 needs { std.Unsafe, Pool } {
-    let n = k.to_u64()
-    let aside = n >= VKP_ASIDE
+    let lose = k.to_u64() >= VKP_LOSING
+    let n = if lose { k.to_u64() - VKP_LOSING } else { k.to_u64() }
+    let aside = n >= VKP_ASIDE && n < VKP_DEEP
     let reads = (ld32(v + VKO_CAPS) & GLC_FETCH) != 0 && (n < VKP_MARKS || aside)
     let depth = n < VKP_READ || aside
-    let load = if n < VKP_MARKS || aside { k % 3 } else if n == VKP_MARKS { 0 } else if n == VKP_NO_MARKS || n >= VKP_SHOW { 1 } else { 2 }
+    let many = if depth { ld32(v + VKO_MANY) } else { 1 }
+    let load = if n < VKP_MARKS || aside { n.to_u32() % 3 } else if n == VKP_MARKS { 0 } else if n == VKP_NO_MARKS || n >= VKP_SHOW { 1 } else { 2 }
     let marks = (n == VKP_MARKS || n == VKP_NO_MARKS) && vk_has(v, VKU_ASIDE)
-    let zload = if n < VKP_MARKS { k / 3 % 3 } else if aside && n < VKP_ASIDE + 3 || marks && n == VKP_NO_MARKS { 1000400000 } else { 0 }
-    let zstore: u32 = if aside || marks { 1000301000 } else if n < VKP_MARKS && k / 9 != 0 { 1 } else { 0 }
+    let zload = if n < VKP_MARKS { n.to_u32() / 3 % 3 } else if aside && n < VKP_ASIDE + 3 || marks && n == VKP_NO_MARKS { 1000400000 } else { 0 }
+    let zstore: u32 = if aside || marks { 1000301000 } else if n < VKP_MARKS && n / 9 != 0 { 1 } else { 0 }
     let end: u32 = if n == VKP_READ || n == VKP_SHOW { 6 } else if n == VKP_WINDOW { 1000001002 } else { 5 }
-    let _ = vk_put32(t + 0x100, [0, format, 1, load, 0, 2, 1, if load == 0 || load == 1 && (n < VKP_MARKS || aside) { 5 } else { 0 }, end])
-    let _ = vk_put32(t + 0x124, [0, 126, 1, zload, zstore, 2, 1, if zload != 2 { 4 } else { 0 }, 4])
+    let rest: u32 = if many > 1 { 2 } else { 5 }
+    let from = load == 0 || load == 1 && (n < VKP_MARKS || aside)
+    let _ = vk_put32(t + 0x100, [0, if n == VKP_DEEP { 100 } else { format }, many, load, if lose { 1 } else { 0 }, 2, 1, if from { rest } else { 0 }, if many > 1 { 2 } else { end }])
+    // What everyone else sees of several samples.
+    let _ = vk_put32(t + 0x148, [0, format, 1, 2, 0, 2, 1, if n == VKP_NO_MARKS { 0 } else { 5 }, 5])
+    let into = vk_put32(t + 0x190, [2, 2])
+    let _ = vk_put32(t + 0x124, [0, 126, many, zload, zstore, 2, 1, if zload != 2 { 4 } else { 0 }, 4])
     let here: u32 = if reads { 1 } else { 2 }
     let color = vk_put32(t + 0x180, [0, here])
     let deep = vk_put32(t + 0x188, [1, if n < VKP_MARKS { 3 } else { 4 }])
-    let sub = vk_put(t + 0x200, [vk_two(if reads && vk_has(v, VKU_ORDERED) { 16 } else { 0 }, 0), if reads { 1 } else { 0 }, color, 1, color, 0, if depth { deep } else { 0 }, 0, 0])
+    let sub = vk_put(t + 0x200, [vk_two(if reads && vk_has(v, VKU_ORDERED) { 16 } else { 0 }, 0), if reads { 1 } else { 0 }, color, 1, color, if many > 1 { into } else { 0 }, if depth { deep } else { 0 }, 0, 0])
     let deps = t + 0x280
     // Whatever was drawn, read or uploaded before, and whoever reads this afterwards.
     let draw: u32 = 0x780
     let _ = vk_put32(deps, [0xFFFF_FFFF, 0, draw | 0x1000, draw, 0x500 | 0x1000, 0x7B0, 0])
     let _ = vk_put32(deps + 28, [0, 0xFFFF_FFFF, draw, draw | 0x1000, 0x500, 0x7B0 | 0x800, 0])
-    vk_make(v, VKF_PASS, vk_put(t, [38, 0, vk_two(0, if depth { 2 } else { 1 }), t + 0x100, 1, sub, 2, deps]))
+    vk_make(v, VKF_PASS, vk_put(t, [38, 0, vk_two(0, if many > 1 { 3 } else if depth { 2 } else { 1 }), t + 0x100, 1, sub, 2, deps]))
 }
 
 // ---- Programs and pipelines -----------------------------------------------------------------------
@@ -698,6 +720,11 @@ const VKP_FLAT_SCREEN: u32 = 0x8005
 const VKP_FLAT_SHOW: u32 = 0x8006
 const VKP_FLAT_YUYV: u32 = 0x8007
 const VKP_FLAT_FILL: u32 = 0x8008
+const VKP_FLAT_DEEP: u32 = 0x8009
+
+/// What the saved ones are for.
+@overflow(wrap)
+fn vk_kind(v: u64) -> u32 needs { std.Unsafe } { ld32(v + VKO_CAPS) | ld32(v + VKO_USES) << 8 | ld32(v + VKO_SCALE) << 16 | (ld32(v + VKO_MANY) - 1) << 24 | ld32(v + VKO_EACH) << 28 }
 
 /// The pipelines of the passes, and those that earlier runs needed.
 @overflow(wrap)
@@ -708,10 +735,11 @@ fn vk_first(v: u64, t: u64) needs { std.Unsafe, Host, Pool } {
         let n = vk_pipe(v, 0x8000 + k | (if efb { VKD_EFB } else { VKD_PLAIN }) << 16, 0xF00, 0, if k == 2 { 0x171 } else { 0 })
         if k == 8 { for m in 1..15u32 { let _ = vk_pipe(v, 0x8008, m << 8, 0, 0) } }
     }
+    if ld32(v + VKO_MANY) > 1 { st32(v + VKO_REC + VKR_DEEP, vk_pipe(v, VKP_FLAT_DEEP | VKD_DEEP << 16, 0xF00, 0, 0)) }
     st32(v + VKO_EARLY, ld32(v + VKO_PIPES))
     if ld8(v + VKO_DIR) == 0 { return }
     let b = read_file("${vk_read(v + VKO_DIR)}/vulkan.keys")
-    if b.len() < 16 || vk_word(b, 0) != VK_KEYS || vk_word(b, 4) != (ld32(v + VKO_CAPS) | ld32(v + VKO_USES) << 8 | ld32(v + VKO_SCALE) << 16) { return }
+    if b.len() < 16 || vk_word(b, 0) != VK_KEYS || vk_word(b, 4) != vk_kind(v) { return }
     let np = vk_word(b, 8)
     let nq = vk_word(b, 12)
     if np > VK_MOST_PROGS || nq > VK_MOST_PIPES || b.len() != 16 + np.to_u64() * VK_PROG_SIZE + nq.to_u64() * 16 { return }
@@ -865,7 +893,7 @@ fn vk_forge(v: u64, t: u64, n: u32) needs { std.Unsafe, Host, Pool } {
     let fs = gl_text()
     if program >= 0x8000 {
         vs.push_str("void main(){gl_Position=vec4(gl_VertexIndex==1?3.0:-1.0,gl_VertexIndex==2?3.0:-1.0,0.0,1.0);}\n")
-        fs.push_str(vk_flat(program, ld32(v + VKO_SCALE)))
+        fs.push_str(vk_flat(program, if program == VKP_FLAT_DEEP { ld32(v + VKO_MANY) } else { ld32(v + VKO_SCALE) }))
     } else {
         let k = v + VKO_PROG + program.to_u64() * VK_PROG_SIZE + 8
         vs.push_bytes(gl_vertex(k).view_of())
@@ -906,7 +934,7 @@ fn vk_forge(v: u64, t: u64, n: u32) needs { std.Unsafe, Host, Pool } {
     let clamp: u32 = if (ld32(v + VKO_CAPS) & GLC_CLAMP) != 0 { 1 } else { 0 }
     // What turns from right to down is clockwise for Vulkan, and in front.
     let raster = vk_put(t + 0x4C0, [23, 0, vk_two(0, clamp), 0, vk_two(how >> 18 & 3, 1), 0, 0, vk_two(0x3F80_0000, 0)])
-    let samples = vk_put(t + 0x500, [24, 0, vk_two(0, 1), 0, 0, 0])
+    let samples = vk_put(t + 0x500, [24, 0, vk_two(0, if target <= VKD_MARKS { ld32(v + VKO_MANY) } else { 1 }), 0, 0, 0])
     let depth = t + 0x540
     for k in 0..13u64 { st64(depth + k * 8, 0) }
     let _ = vk_put(depth, [25, 0, vk_two(0, z & 1), vk_two(z >> 8 & 1, z >> 4 & 7)])
@@ -917,7 +945,7 @@ fn vk_forge(v: u64, t: u64, n: u32) needs { std.Unsafe, Host, Pool } {
     let blend = vk_put(t + 0x600, [26, 0, vk_two(ordered, if logic != 0 { 1 } else { 0 }), vk_two(if logic != 0 { logic - 1 } else { 0 }, 1), part, 0, 0])
     let moving = vk_put32(t + 0x640, [0, 1, 1000267006, 1000267007, 1000267008])
     let change = vk_put(t + 0x660, [27, 0, vk_two(0, if target <= VKD_MARKS && vk_has(v, VKU_DYNAMIC) { 5 } else { 2 }), moving])
-    let pass = [0u64, VKP_MARKS, VKP_READ, VKP_WINDOW][target.to_u64()]
+    let pass = [0u64, VKP_MARKS, VKP_READ, VKP_WINDOW, VKP_DEEP][target.to_u64()]
     let info = vk_put(t + 0x700, [28, 0, vk_two(0, 2), stages, inputs, shape, 0, view, raster, samples, depth, blend, change, ld64(v + VKO_LAYOUT), ld64(v + VKO_PASSES + pass * 8), 0, 0, 0])
     let r = vk_run(v, VKF_PIPELINES, ld64(v + VKO_DEVICE), ld64(v + VKO_CACHE), 1, info, 0, e + VKJ_HANDLE, 0, 0)
     vk_drop(v, VKF_DESTROY_MODULE, vm)
@@ -943,7 +971,7 @@ fn vk_save(v: u64, t: u64) needs { std.Unsafe, Host, Pool } {
     let out: Vec<u8> = []
     let mine: u32 = 0
     for k in 0..nq { if (ld32(v + VKO_PIPE + k.to_u64() * VK_PIPE_SIZE + VKJ_WHAT) & 0xFFFF) < np { mine += 1 } }
-    for w in [VK_KEYS, ld32(v + VKO_CAPS) | ld32(v + VKO_USES) << 8 | ld32(v + VKO_SCALE) << 16, np, mine] { le32(mut out, w) }
+    for w in [VK_KEYS, vk_kind(v), np, mine] { le32(mut out, w) }
     for b in bytes_at(v + VKO_PROG, np.to_u64() * VK_PROG_SIZE) { out.push(b) }
     for k in 0..nq {
         let e = v + VKO_PIPE + k.to_u64() * VK_PIPE_SIZE + VKJ_WHAT
@@ -952,7 +980,7 @@ fn vk_save(v: u64, t: u64) needs { std.Unsafe, Host, Pool } {
     let _ = Host.file_write(std.bytes.of_str("$dir/vulkan.keys"), out)
 }
 
-/// Shaders of the passes; each computes `o` for the pixel `p`.
+/// Shaders of the passes; each computes `o` for the pixel `p`. For VKP_FLAT_DEEP `scale` is the number of samples.
 @overflow(wrap)
 fn vk_flat(program: u32, scale: u32) -> str {
     let head = "uniform ivec4 a;uniform ivec4 b;uniform vec4 c;layout(location=0) out vec4 o;\n"
@@ -961,6 +989,7 @@ fn vk_flat(program: u32, scale: u32) -> str {
     b.push_str(match program & 15 {
         0 | 1 | 3 => "uniform sampler2D s0;",
         8 => "",
+        9 => "uniform sampler2DMS s0;",
         _ => "uniform sampler2D s0;uniform sampler2D s1;",
     })
     if program == VKP_FLAT_COPY {
@@ -979,6 +1008,12 @@ fn vk_flat(program: u32, scale: u32) -> str {
             b.push_str("o=t/${scale * scale}.0;")
         }
         VKP_FLAT_DEPTH => b.push_str("int z=min(int(texelFetch(s0,p*$scale+${scale / 2},0).r*16777216.0),16777215);o=vec4(ivec4(z>>16,z>>8,z,0)&255)/255.0;"),
+        VKP_FLAT_DEEP => {
+            // The nearest, as in Dolphin.
+            b.push_str("float z=texelFetch(s0,p,0).r;")
+            for k in 1..scale { b.push_str("z=min(z,texelFetch(s0,p,$k).r);") }
+            b.push_str("o=vec4(z);")
+        }
         VKP_FLAT_LOAD => b.push_str("p=p/$scale;ivec4 z=ivec4(texelFetch(s1,p,0)*255.0+0.5);o=texelFetch(s0,p,0);gl_FragDepth=float(z.r<<16|z.g<<8|z.b)/16777216.0;"),
         // The same 24 bits read as the other pixel format: a.x is 1 when going to 6 bits per channel.
         VKP_FLAT_FORMAT => {

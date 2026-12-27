@@ -192,7 +192,6 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let scale: u32 = 1
     let slow: u32 = 0 // 32 to have the processor transform vertices
     let window = (0i32, 0i32) // size of the hardware renderers' pictures, if not 640 x 480 times the scale
-    let nicer: Vec<(u32, u32)> = []
     let programs = ""
     let stalls = false
     let shaders: u32 = 0
@@ -303,7 +302,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         }
         if k + 1 < args.len() {
             if gl_option(args[k], args[k + 1]) is .Some(s) {
-                nicer.push(s)
+                let _ = in_told(mut told, gl_told(s))
                 k += 2
                 continue
             }
@@ -531,13 +530,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                     "both" | "gl-both" => 1,
                     "both-fast" | "gl-both-fast" => 3,
                     _ => 0,
-                } | (if metal { 16 } else if vulkan { 8 } else { 0 }) | slow
+                } | (if metal { 16 } else if vulkan { 8 } else { 0 }) | slow | gl_first(in_run(told))
                 if !gl_start(c, 0, scale, mode, std.bytes.of_str(programs)) {
                     std.sys.Stdio.eprintln("no usable ${if metal { "Metal" } else if vulkan { "Vulkan" } else { "OpenGL" }}")
                     return 1
                 }
                 gl_apply(c, in_run(told))
-                for s in nicer { gl_set(c, s.0, s.1) }
             }
             let asked = in_run(told)
             if in_given(asked, "Video_Settings.ShaderCompilationMode") is .Some(_) { shaders = in_number(asked, "Video_Settings.ShaderCompilationMode").to_u32() }

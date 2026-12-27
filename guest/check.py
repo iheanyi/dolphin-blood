@@ -4,7 +4,7 @@ The DSP is interpreted (--dsp lle) except where noted.
 
 guest/ref holds Dolphin's own output, except for sound.txt and state.txt: those are hashes of our output, the
 first of runs whose samples were compared with Dolphin's, the second only to notice a change."""
-import gzip, hashlib, os, random, re, struct, subprocess, sys, tempfile, zlib
+import collections, gzip, hashlib, os, random, re, struct, subprocess, sys, tempfile, zlib
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, here)
 import check_pe, mkwia
@@ -258,11 +258,12 @@ if sys.platform == 'darwin':
 # Reads between draws, copies, clears and writes in random order. Metal and Vulkan ask for squares before the game reads
 # them, which must not show. Fast OpenGL leaves depths to the hardware, whose range from -1 to 1 rounds a fraction of a
 # step to the nearest where the console cuts it off: those (from d8000) may be one higher.
-def reads(how): return bench(run('--fields', 3000, '--renderer', how, dol('peektest.dol')))
+# Nothing here covers part of a pixel, so antialiasing must not show either.
+def reads(how): return bench(run('--fields', 3000, '--renderer', *how.split(), dol('peektest.dol')))
 want = reads('software')
-for r in ['gl', 'gl-fast', 'vulkan-fast'] + (['metal', 'metal-fast'] if sys.platform == 'darwin' else []):
+for r in ['gl', 'gl-fast', 'gl-fast --msaa 4', 'vulkan-fast', 'vulkan-fast --msaa 4'] + (['metal', 'metal-fast', 'metal-fast --msaa 4'] if sys.platform == 'darwin' else []):
     got = reads(r)
-    above = [k for k in want if r == 'gl-fast' and k >= 'd8000' and got.get(k) == want[k] + 1]
+    above = [k for k in want if r.startswith('gl-fast') and k >= 'd8000' and got.get(k) == want[k] + 1]
     bad = [k for k in want if want[k] != got.get(k) and k not in above]
     report('framebuffer read ahead of time, ' + r, len(want) == 6550 and not bad, f'{len(want)} results, {len(bad)} differ from the software renderer {bad[:6]}, {len(above)} depths are a step higher')
 
@@ -373,7 +374,8 @@ else:
 
 # Settings that make pictures nicer. The first scene filters in every way the console has, the next two as forced
 # filtering should make it, and the fourth is a floor that anisotropic filtering makes sharper. The fifth is made for
-# 4:3 and the last is the same for 16:9, so showing more of the one's world has to give the other.
+# 4:3 and the sixth is the same for 16:9, so showing more of the one's world has to give the other. The seventh is a
+# slanted square in one colour on another, and the ninth shows its depths.
 def scene(r, k, *how):
     run('--renderer', r, *how, '--shot', os.path.join(tmp, 'nice'), 40 * k + 30, '--fields', 40 * k + 30, dol('nicetest.dol'))
     p = os.path.join(tmp, f'nice{40 * k + 30}.bmp')
@@ -381,6 +383,10 @@ def scene(r, k, *how):
     b = open(p, 'rb').read()
     os.remove(p)
     return b
+def colours(b):
+    # How often each colour is there. Four bytes a pixel, the last of them unused.
+    at = struct.unpack_from('<I', b, 10)[0]
+    return collections.Counter(b[i:i + 3] for i in range(at, len(b), 4))
 for r in ['gl'] + ['metal'] * (sys.platform == 'darwin') + ['vulkan'] * (scene('vulkan', 0) is not None):
     own = [scene(r, k) for k in range(4)]
     near, far = scene(r, 0, '--filter', 'nearest'), scene(r, 0, '--filter', 'linear')
@@ -393,6 +399,12 @@ for r in ['gl'] + ['metal'] * (sys.platform == 'darwin') + ['vulkan'] * (scene('
     auto = [scene(r + '-fast', k, '--aspect', 'auto') for k in (4, 5)]
     more = scene(r + '-fast', 4, '--aspect', '16:9', '--widescreen-hack', 'on')
     report('wide pictures, ' + r, None not in wide and wide[0] != wide[1] == more == auto[1] and auto[0] != wide[0], 'found by themselves, and made from narrow ones')
+    # The edge of the square may only mix the two colours in quarters (every GPU has 4 samples), and depths never mix.
+    flat, mixed, each = [colours(scene(r + '-fast', 6, *how)) for how in ([], ['--msaa', 4], ['--msaa', 4, '--ssaa', 'on'])]
+    a, b = [c for c, n in flat.most_common(2)]
+    quarters = {bytes((p * k + q * (4 - k)) // 4 for p, q in zip(a, b)) for k in range(5)}
+    deep = colours(scene(r + '-fast', 8, '--msaa', 4))
+    report('antialiasing, ' + r, len(flat) == 2 and set(mixed) == quarters and each == mixed and len(deep) == 2, 'the edge is mixed from 4 samples, the depths are not')
 
 for n in 'mp3player', 'oggplayer', 'modplay':
     wav = os.path.join(tmp, n + '.wav')

@@ -5,6 +5,9 @@
 //   3 a floor to the horizon, for anisotropic filtering
 //   4 a floor and a flat sign, made for a screen of 4:3
 //   5 the same made for 16:9
+//   6 one colour behind a turned square of another, for antialiasing
+//   7 the same with half of a third colour over the edges
+//   8 depths of the same, copied to a texture and shown
 #include <gccore.h>
 #include <malloc.h>
 #include <string.h>
@@ -73,6 +76,43 @@ static void sign(void) {
   GX_End();
 }
 
+// A square turned a little, or everything, in one colour.
+static void flat(int all, float z, u32 color) {
+  static const s16 at[8] = {150, 70, 530, 130, 470, 410, 90, 350}, over[8] = {0, 0, 640, 0, 640, 480, 0, 480};
+  Mtx44 p; guOrtho(p, 0, 480, 0, 640, 0, 10); GX_LoadProjectionMtx(p, GX_ORTHOGRAPHIC);
+  Mtx m; guMtxIdentity(m); GX_LoadPosMtxImm(m, GX_PNMTX0);
+  GX_SetTevColor(GX_TEVREG0, (GXColor){color >> 24, color >> 16, color >> 8, color});
+  GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
+  for (int k = 0; k < 4; k++) { const s16 *q = (all ? over : at) + k * 2; GX_Position3f32(q[0], q[1], z); GX_TexCoord2f32(0, 0); }
+  GX_End();
+}
+static void edges(int scene) {
+  static u8 *copy;
+  GX_SetViewport(0, 0, 640, 480, 0, 1); GX_SetScissor(0, 0, 640, 480);
+  GX_SetTevColorIn(GX_TEVSTAGE0, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_C0); GX_SetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_A0);
+  flat(1, -8, 0x203040FF);
+  flat(0, -4, 0xE0A060FF);
+  if (scene == 7) {
+    GX_SetBlendMode(GX_BM_BLEND, GX_BL_SRCALPHA, GX_BL_INVSRCALPHA, GX_LO_CLEAR);
+    flat(1, -2, 0x20FF2080);
+    GX_SetBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_CLEAR);
+  }
+  GX_SetTevOp(GX_TEVSTAGE0, GX_REPLACE);
+  if (scene == 8) {
+    if (!copy) copy = memalign(32, GX_GetTexBufferSize(640, 480, GX_TF_Z24X8, GX_FALSE, 0));
+    GX_SetTexCopySrc(0, 0, 640, 480); GX_SetTexCopyDst(640, 480, GX_TF_Z24X8, GX_FALSE); GX_CopyTex(copy, GX_FALSE); GX_PixModeSync();
+    DCInvalidateRange(copy, 640 * 480 * 4);
+    GXTexObj t; GX_InitTexObj(&t, copy, 640, 480, GX_TF_Z24X8, GX_CLAMP, GX_CLAMP, GX_FALSE);
+    GX_InitTexObjLOD(&t, GX_NEAR, GX_NEAR, 0, 0, 0, GX_DISABLE, GX_DISABLE, GX_ANISO_1); GX_InvalidateTexAll(); GX_LoadTexObj(&t, GX_TEXMAP0);
+    Mtx44 p; guOrtho(p, 0, 480, 0, 640, 0, 10); GX_LoadProjectionMtx(p, GX_ORTHOGRAPHIC);
+    GX_SetZMode(GX_FALSE, GX_ALWAYS, GX_FALSE);
+    GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
+    for (int k = 0; k < 4; k++) { int r = k == 1 || k == 2, b = k > 1; GX_Position3f32(r * 640, b * 480, -1); GX_TexCoord2f32(r, b); }
+    GX_End();
+    GX_SetZMode(GX_TRUE, GX_LEQUAL, GX_TRUE);
+  }
+}
+
 int main(void) {
   VIDEO_Init();
   GXRModeObj *mode = VIDEO_GetPreferredMode(NULL);
@@ -92,7 +132,7 @@ int main(void) {
   image = memalign(32, SIZE * SIZE * 6);
   paint();
   GX_CopyDisp(fb, GX_TRUE);
-  for (int field = 0; field < 240; field++) {
+  for (int field = 0; field < 360; field++) {
     int scene = field / 40;
     if (scene < 3) {
       for (int k = 0; k < 12; k++) {
@@ -102,6 +142,8 @@ int main(void) {
         use(min, mag);
         slope(k % 4 * 160, k / 4 * 160, 160, 160, 1, k * 9 - 50, 20, 8);
       }
+    } else if (scene > 5) {
+      edges(scene);
     } else {
       use(GX_LIN_MIP_LIN, GX_LINEAR);
       slope(0, 0, 640, 480, scene == 5 ? 16 / 9.f : 4 / 3.f, 20, 60, 24);
