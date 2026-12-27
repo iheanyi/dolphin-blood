@@ -1,0 +1,174 @@
+package org.dolphinblood;
+
+import android.content.Context;
+import android.view.InputDevice;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.Surface;
+import java.io.File;
+import java.util.Arrays;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+
+/** What the library needs of the activity, without a screen. */
+class GameActivity {
+    native void start(String path, String saves, String name);
+    native void stop();
+    native void surface(Surface s);
+    native void pad(int port, boolean there, int hi, int lo);
+    native void keys(long pressed, long held);
+    native void pause(boolean on);
+    native void disc(int fd);
+    final LinkedBlockingQueue<String> said = new LinkedBlockingQueue<>();
+    void say(String text) { said.add(text); }
+    void rumble(int port, boolean on) {}
+    void wantDisc(int now) {}
+}
+
+/** Plays a game with the Android app's own library, `Core` and `Inputs`, on this computer. */
+class Check {
+    static final int PAD = 0x1000511, KEYBOARD = 0x101;
+    static int good, bad;
+    static Context c;
+    static Inputs in;
+
+    static void expect(String what, Object got, Object want) {
+        if (got.equals(want)) good++; else { bad++; System.out.println(what + ": " + got + " and not " + want); }
+    }
+    static String port(int k) { int[] p = in.now[k]; return String.format("%d %08x %08x %d", p[0], p[1], p[2], p[3]); }
+    static boolean key(int device, int code, boolean down) {
+        boolean ours = in.key(new KeyEvent(device, device == 9 ? KEYBOARD : PAD, down, code, 0));
+        in.step();
+        return ours;
+    }
+    static void move(int device, float... axes) { in.motion(new MotionEvent(device, axes)); in.step(); }
+    static String tap(int device, int... codes) {
+        StringBuilder out = new StringBuilder();
+        for (int code : codes) { key(device, code, true); out.append(Long.toHexString(in.pressed)).append(' '); }
+        for (int k = codes.length; k-- > 0; ) { key(device, codes[k], false); out.append(Long.toHexString(in.pressed)).append(' '); }
+        return out.toString().trim();
+    }
+
+    static void controls() {
+        new InputDevice(5, "Thor", PAD, 0, 1, 11, 14, 15, 16, 17, 18, 32);
+        new InputDevice(9, "Keyboard", KEYBOARD);
+        in = new Inputs(c);
+        in.read("");
+        String rest = "1 00808080 80800000 100";
+        move(5);
+        expect("at rest", port(0), rest);
+        // A south, B west, X east, Y north, Z on the right shoulder; the left one is free.
+        int[][] all = {{96, 0x100}, {99, 0x200}, {97, 0x400}, {100, 0x800}, {103, 0x10}, {102, 0}, {108, 0x1000}, {19, 8}, {20, 4}, {21, 1}, {22, 2}};
+        for (int[] b : all) {
+            key(5, b[0], true);
+            expect("button " + b[0], in.now[0][1], 0x808080 | b[1] << 16);
+            key(5, b[0], false);
+        }
+        expect("let go", port(0), rest);
+        // Up on Android's sticks is less; the triggers say how far, and are buttons, too.
+        move(5, 0, 1, 1, -0.5f);
+        expect("the stick", port(0), String.format("1 0080%02x%02x 80800000 100", in.now[0][1] >> 8 & 255, in.now[0][1] & 255));
+        expect("right and up", (in.now[0][1] >> 8 & 255) > 190 && (in.now[0][1] & 255) > 160, true);
+        move(5, 11, -1, 14, 1);
+        expect("the C stick left and down", (in.now[0][2] >>> 24) < 60 && (in.now[0][2] >> 16 & 255) < 60, true);
+        move(5, 17, 0.5f);
+        expect("a trigger half way", port(0), "1 00808080 80808000 100".replace("80808000", String.format("8080%02x00", in.now[0][2] >> 8 & 255)));
+        expect("how far", Math.abs((in.now[0][2] >> 8 & 255) - 127) <= 1, true);
+        move(5, 17, 1, 18, 1);
+        expect("both triggers", port(0), "1 00e08080 8080ffff 100");
+        key(5, 104, true);
+        move(5);
+        expect("their buttons don't count beside the axes", port(0), rest);
+        key(5, 104, false);
+        move(5, 15, -1, 16, 1);
+        expect("a cross that is an axis", in.now[0][1], 0x858080);
+        move(5);
+        // Select alone is the menu once it is let go, with another it is that hotkey only.
+        expect("the menu", tap(5, 109), "0 1");
+        expect("saving", tap(5, 109, 103), "0 800 0 0");
+        // A keyboard, whose arrows are the stick; and the system's keys stay the system's.
+        key(9, 19, true);
+        expect("an arrow", (in.now[0][1] >> 16 & 255) == 0x80 && (in.now[0][1] & 255) > 190, true);
+        key(9, 19, false);
+        expect("the volume", key(9, 24, true), false);
+        // Another gamepad, by adb, gets the next port; one that comes back gets its own.
+        key(-1, 96, true);
+        expect("the second port", port(1), "1 01808080 80800000 100");
+        expect("and not the first", port(0), rest);
+        key(-1, 96, false);
+        InputDevice.all.remove(5);
+        in.assign();
+        in.step();
+        expect("one without its gamepad", port(1) + port(2), "1 00808080 80800000 1000 00808080 80800000 100");
+        new InputDevice(6, "Thor", PAD, 0, 1);
+        key(6, 96, true);
+        expect("back again", in.now[0][1], 0x1808080);
+        key(6, 96, false);
+        // Changed by the player.
+        expect("changing", Core.bind(c, "", 0, "Buttons/A", "`Button E`"), true);
+        in.read("");
+        key(6, 97, true);
+        expect("changed", in.now[0][1] >> 16 & 0x100, 0x100);
+        key(6, 97, false);
+        expect("a profile", Core.profile(c, "", 0, Core.SAVE, "Mine") && new File(Core.folder(c), "profiles/Mine.ini").exists(), true);
+        expect("first again", Core.unbind(c, "", 0) && Core.bound(c, "", 0, "Buttons/A").contains("Button S"), true);
+        expect("a gamepad for a port", Core.want(c, 1, Core.device(c, in.names, 2)) && Core.wanted(c, 1).endsWith("Thor"), true);
+        expect("any again", Core.want(c, 1, ""), true);
+        for (String[] r : Core.controls(c, "", 0)) if (r.length != 6) expect("a row of the controls", Arrays.toString(r), "6 parts");
+        for (String[] s : Core.settings(c, "GALE01")) if (s.length < 9 || s.length % 2 == 0) expect("a setting", Arrays.toString(s), "9 parts and pairs");
+        expect("a layout", Core.set(c, "", "App.TouchLayout", "A -0.240 0.560 0.100, Stick 0.200 0.500 0.140", false) ? Core.setting(c, "", "App.TouchLayout") : "", "A -0.240 0.560 0.100, Stick 0.200 0.500 0.140");
+    }
+
+    static void says(GameActivity g, String want) throws InterruptedException {
+        String s = g.said.poll(60, TimeUnit.SECONDS);
+        expect("said", s == null ? "nothing" : s, want);
+    }
+    static void game(String path) throws InterruptedException {
+        String saves = Core.folder(c), base = saves + "/game.dol";
+        Core.set(c, "", "App.Renderer", "software", false);
+        Core.set(c, "", "App.StateOnExit", "True", false);
+        Core.set(c, "", "App.ResumeOnStart", "True", false);
+        GameActivity g = new GameActivity();
+        g.surface(new Surface());
+        g.start(path, saves, "game.dol");
+        Thread.sleep(500);
+        g.keys(1L << 29, 0); says(g, "Saved to slot 1");
+        String[][] slots = Core.slots(base);
+        expect("the slots", slots.length + slots[0][0] + slots[1][0] + new File(slots[0][2]).length(), "1010" + (54 + 160 * 120 * 4));
+        // With a menu open, as the app's are.
+        g.pause(true);
+        g.keys(1L << 38, 0); says(g, "Saved to slot 10");
+        g.keys(1L << 19, 0); says(g, "Loaded slot 1");
+        g.keys(1L << 17, 0); says(g, "Back to before the state was loaded");
+        g.keys(1L << 20, 0); says(g, "Slot 2 is empty");
+        g.keys(1L << 62, 0); says(g, "There is no such state, or it is from another version");
+        g.keys(1L << 9, 0); says(g, "Fast forward: no limit");
+        g.keys(1L << 1, 0); says(g, "Paused");
+        g.pause(false);
+        g.keys(1L << 1, 0); says(g, "Running");
+        Core.set(c, "", "App.Speed", "50", false);
+        g.keys(1L << 59, 0);
+        g.keys(1L << 7, 0); says(g, "Speed: 60%");
+        g.keys(1L << 60, 0);
+        g.pause(true);
+        for (int k = 0; k < 600 && !new File(base + ".auto.bmp").exists(); k++) Thread.sleep(100);
+        expect("a state from leaving", new File(base + ".auto").length() > 1000, true);
+        g.stop();
+    }
+    static void resume(String path) throws InterruptedException {
+        GameActivity g = new GameActivity();
+        g.start(path, Core.folder(c), "game.dol");
+        says(g, "Resumed");
+        g.stop();
+    }
+
+    public static void main(String[] a) throws Exception {
+        File files = new File(a[1]);
+        c = new Context(files);
+        new File(Core.folder(c)).mkdirs();
+        // A process plays one game, as in the app.
+        if (a.length > 2) resume(a[0]); else { controls(); game(a[0]); }
+        System.out.println(bad == 0 ? "ok: " + good + " things" : bad + " wrong");
+        System.exit(bad == 0 ? 0 : 1);
+    }
+}

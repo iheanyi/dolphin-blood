@@ -154,6 +154,9 @@ bad = [max(abs(x - y) for x, y in zip(pad(a), pad(b))) for a, b in zip(want, got
 report("sticks and triggers as Dolphin's", len(want) == len(got) == 20000 and len(bad) <= 9 and max(bad, default=0) <= 1, f'{len(got)} cases, {len(bad)} differ, by {max(bad, default=0)} at most')
 p = subprocess.run([sys.executable, os.path.join(here, 'playcheck.py')], capture_output=True, text=True)
 report('hotkeys, slots, settings and controls in the Mac app', p.returncode == 0, (p.stdout + p.stderr).strip()[:300])
+p = subprocess.run([os.path.join(here, 'droidcheck', 'run.sh')], capture_output=True, text=True)
+if p.returncode == 77: print('skipped: the Android app\'s library and controls,', p.stdout.strip())
+else: report("the Android app's library and controls, without Android", p.returncode == 0, (p.stdout if p.stdout.strip() else p.stderr).strip().replace('\n', ', ')[-300:])
 
 # Address translation and exceptions, without and with Dolphin's MMU option. Dolphin's interpreter and its
 # translator disagree here and there; every result has to be what one of them gives. Its translator stops

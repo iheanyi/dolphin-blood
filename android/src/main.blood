@@ -4,8 +4,9 @@ namespace droid
 
 extern service Front {
     fn on_load(vm: u64) -> i32 = "front_on_load";
-    /// Fills 4 x {plugged in, buttons and stick, C-stick and triggers} and returns the ASK_ bits.
-    fn poll(pads: u64) -> u32 = "front_poll";
+    /// Fills 4 x {plugged in, buttons and stick, C-stick and triggers} and then the hotkeys that are down, and returns what
+    /// was asked for: hotkeys pressed and gekko's IN_ASK_ bits. Waits while a menu is open and nothing is.
+    fn poll(pads: u64) -> u64 = "front_poll";
     fn rumble(port: u32, on: i32) = "front_rumble";
     fn present(pixels: u64, w: u32, h: u32, stride: u32) = "front_present";
     fn window() -> u64 = "front_window";
@@ -13,8 +14,6 @@ extern service Front {
     fn sound(source: u32, frames: u64, n: u32, rate: u32) = "front_sound";
     fn pace(ns: u64) -> i32 = "front_pace";
     fn say(text: [u8]) = "front_say";
-    /// 0 the console's language, 1 whether it has a component cable, 2 whether its sound is interpreted.
-    fn option(k: u32) -> i32 = "front_option";
     /// The file, already open, of the disc to change to.
     fn disc() -> i32 = "front_disc";
     /// The game asks for another disc than number `now`.
@@ -22,24 +21,15 @@ extern service Front {
     fn answer(bytes: [u8]) = "front_answer";
 }
 
-const ASK_QUIT: u32 = 1
-const ASK_SAVE: u32 = 2
-const ASK_LOAD: u32 = 4
-const ASK_RESET: u32 = 8
-const ASK_FAST: u32 = 16
-const ASK_CHEATS: u32 = 32 // read their file again
-const ASK_DISC: u32 = 64
-
 @export("JNI_OnLoad") pub fn loaded(vm: u64, reserved: u64) -> i32 { provide { Front } { Front.on_load(vm) } }
 
-/// Runs the game at `path` until the app asks to quit. `saves` is a directory and `name` the game's.
-/// `renderer` is 0 to draw without the GPU, 1 with it, 2 leaving copies of the framebuffer there. `scale`
-/// multiplies the size it draws at.
+/// Runs the game at `path` until the app asks to quit. `saves` is a directory, which has the settings, and `name` the
+/// game's.
 @export("gekko_run")
-pub fn run(path: [u8], saves: [u8], name: [u8], pal: i32, renderer: i32, scale: i32) -> i32 {
+pub fn run(path: [u8], saves: [u8], name: [u8]) -> i32 {
     provide { std.Unsafe } {
         provide { gekko.Host, gekko.Code, gekko.Sym, gekko.Pool, gekko.PoolSym, Front } {
-            return play(std.text.from_utf8_lossy(path), std.text.from_utf8_lossy(saves), std.text.from_utf8_lossy(name), pal != 0, renderer, scale.to_u32())
+            return play(std.text.from_utf8_lossy(path), std.text.from_utf8_lossy(saves), std.text.from_utf8_lossy(name))
         }
     }
 }
@@ -65,7 +55,7 @@ fn app_answer(what: i32, path: str, data: [u8], n: u64) needs { std.Unsafe, gekk
             if n < all.len() { out = gekko.app_save_get(all[n]) }
         }
         6 => for b in std.bytes.of_str(gekko.app_save_add(path, data)) { out.push(b) },
-        _ => (),
+        _ => out = gekko.in_app(what, path, data, n),
     }
     if out.len() != 0 { Front.answer(out) }
 }
@@ -89,9 +79,10 @@ fn feed(mut h: Heard, source: u32, ring: u64, total: u32, rate: u32) needs { std
     if n > first { Front.sound(source, ring, n - first, rate) }
 }
 
-fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) -> i32 needs { std.Unsafe, gekko.Host, gekko.Code, gekko.Sym, gekko.Pool, gekko.PoolSym, Front } {
+fn play(path: str, saves: str, name: str) -> i32 needs { std.Unsafe, gekko.Host, gekko.Code, gekko.Sym, gekko.Pool, gekko.PoolSym, Front } {
+    let cf = gekko.in_open(saves, "", "")
     let j = try {
-        let c = gekko.power_on(pal)?
+        let c = gekko.power_on(gekko.in_number(cf, "Core.FallbackRegion") == 2)?
         gekko.load_file(c, path)?
         gekko.Jit.new(c)?
     } catch {
@@ -103,21 +94,22 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
     let c = j.machine()
     let _ = gekko.Host.make_dir(std.bytes.of_str(saves))
     gekko.load_sram(c, gekko.read_file("$saves/sram.raw"))
-    gekko.rt_set_language(c, Front.option(0).to_u32())
-    gekko.rt_set_component(c, Front.option(1) != 0)
-    if Front.option(2) != 0 { gekko.hle_choose(c, false) }
+    let id = gekko.rt_game_id(c)
+    cf = gekko.in_open(saves, id, "")
+    gekko.in_apply(c, cf)
+    let g = gekko.in_play(c, cf, name)
     let _ = gekko.use_card(c, 0, "$saves/card-a.raw")
     let _ = gekko.use_card(c, 1, "$saves/card-b.raw")
-    let state = "$saves/$name.state"
     // Only discs have codes to name the file by.
-    let codes = "$saves/${gekko.rt_game_id(c)}.ini"
+    let codes = "$saves/$id.ini"
     let cheats = read_cheats(if gekko.has_disc(c) { codes } else { "" })
     let wait = gekko.AppAsk { fields: 0 }
     gekko.log_start(c, "$saves/log.txt", "$name, on Android")
-    if renderer != 0 {
+    let renderer = gekko.in_text(cf, "App.Renderer")
+    if renderer != "software" {
         let programs = "$saves/programs"
         let _ = gekko.Host.make_dir(std.bytes.of_str(programs))
-        if !gekko.gl_start(c, 0, scale, if renderer == 1 { 0 } else { 6 }, std.bytes.of_str(programs)) { Front.say(std.bytes.of_str("This device's OpenGL can't be used, so drawing without it")) }
+        if !gekko.gl_start(c, 0, gekko.in_number(cf, "Video_Settings.InternalResolution").to_u32(), if renderer == "exact" { 0 } else { 6 }, std.bytes.of_str(programs)) { Front.say(std.bytes.of_str("This device's OpenGL can't be used, so drawing without it")) }
     }
     if !gekko.gl_alone(c) { gekko.gpu_threads(c, 0) }
     let pads = gekko.Host.zeroed(4096)
@@ -125,14 +117,17 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
     let disc = Heard { count: 0 }
     let skipped: u32 = 0
     // The loading screen, as on the desktop: the machine starts under it and waits once it has a picture.
+    gekko.in_resume(mut g, c)
     let cover = if gekko.gl_alone(c) { gekko.splash_open() } else { 0 }
     let from = gekko.Host.millis()
     let ready = false
     let left: u32 = 20
-    let early: u32 = 0 // what was asked for meanwhile
+    let early: u64 = 0 // what was asked for meanwhile
     while cover != 0 && left > 0 && !gekko.stopped(c) {
         early = early | Front.poll(pads)
-        if (early & ASK_QUIT) != 0 { break }
+        if (early & gekko.IN_ASK_QUIT) != 0 { break }
+        // A menu may be open, but this is soon over.
+        early &= ~gekko.IN_ASK_WAIT
         gekko.gl_to_window(c, Front.window())
         if !ready {
             let _ = gekko.app_cheats_run(c, mut cheats)
@@ -149,18 +144,21 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
     while !gekko.stopped(c) {
         let ask = Front.poll(pads) | early
         early = 0
-        if (ask & ASK_QUIT) != 0 { break }
-        if (ask & ASK_SAVE) != 0 {
-            let ok = gekko.Host.file_write(std.bytes.of_str(state), gekko.save_state(c)) != 0
-            Front.say(std.bytes.of_str(if ok { "State saved" } else { "Could not save the state" }))
+        if (ask & gekko.IN_ASK_QUIT) != 0 { break }
+        if (ask & gekko.IN_ASK_SETTINGS) != 0 { g.cf = gekko.in_open(saves, id, "") }
+        // States have a picture, which is drawn where the window is.
+        if gekko.gl_alone(c) && ask != 0 { gekko.gl_to_window(c, Front.window()) }
+        gekko.in_play_keys(mut g, c, ask, gekko.ld64(pads + 48))
+        if gekko.gl_alone(c) && ask != 0 { Front.window_done() }
+        for t in g.says { Front.say(std.bytes.of_str(t)) }
+        g.says = []
+        if (ask & gekko.IN_ASK_CHEATS) != 0 { cheats = read_cheats(codes) }
+        if (ask & gekko.IN_ASK_DISC) != 0 && !gekko.rt_disc_change(c, "fd:${Front.disc()}") { Front.say(std.bytes.of_str("This is not a disc image")) }
+        if (ask & gekko.IN_ASK_WAIT) != 0 { continue }
+        if !gekko.in_play_runs(mut g) {
+            let _ = Front.pace(16_666_667)
+            continue
         }
-        if (ask & ASK_LOAD) != 0 {
-            let ok = gekko.load_state(c, gekko.read_file(state))
-            Front.say(std.bytes.of_str(if ok { "State loaded" } else { "No state to load" }))
-        }
-        if (ask & ASK_RESET) != 0 { gekko.press_reset(c) }
-        if (ask & ASK_CHEATS) != 0 { cheats = read_cheats(codes) }
-        if (ask & ASK_DISC) != 0 && !gekko.rt_disc_change(c, "fd:${Front.disc()}") { Front.say(std.bytes.of_str("This is not a disc image")) }
         for k in 0..4u32 {
             let p = pads + k.to_u64() * 12
             gekko.plug_pad(c, k, gekko.ld32(p) != 0)
@@ -174,8 +172,8 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
         if gekko.app_disc_due(c, mut wait) { Front.want_disc(gekko.app_disc_number(c)) }
         feed(mut speaker, 0, c.st + gekko.A_RING, gekko.get(c, gekko.A_FRAMES), gekko.speaker_rate(c))
         feed(mut disc, 1, c.st + gekko.D_RING, gekko.get(c, gekko.D_FRAMES), gekko.stream_rate(c))
-        // 486 MHz. Pacing says when the machine is behind; a few pictures are then not shown.
-        let late = Front.pace(if (ask & ASK_FAST) != 0 { 0 } else { gekko.field_cycles(c) * 1000 / 486 }) != 0
+        // Pacing says when the machine is behind; a few pictures are then not shown.
+        let late = Front.pace(gekko.in_play_pace(g, c)) != 0
         if late && skipped < 4 {
             skipped += 1
             continue
@@ -190,6 +188,9 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
         let (at, w, h, stride) = gekko.display(c)
         if w != 0 && h != 0 && at + stride * h <= gekko.RAM_SIZE { Front.present(gekko.host(c, at), w, h, stride) }
     }
+    if gekko.gl_alone(c) { gekko.gl_to_window(c, Front.window()) }
+    gekko.in_leave(mut g, c)
+    if gekko.gl_alone(c) { Front.window_done() }
     let _ = gekko.Host.file_write(std.bytes.of_str("$saves/sram.raw"), gekko.save_sram(c))
     0
 }

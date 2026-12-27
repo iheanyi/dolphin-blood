@@ -11,6 +11,7 @@ pub const IN_ASK_DISC: u64 = 1 << 58
 pub const IN_ASK_SETTINGS: u64 = 1 << 59 // they changed
 pub const IN_ASK_LEAVE: u64 = 1 << 60 // the player goes elsewhere, maybe for good
 pub const IN_ASK_WAIT: u64 = 1 << 61 // a menu is open, so no field is to run
+pub const IN_ASK_OLD: u64 = 1 << 62 // load the only state there was before there were slots
 
 const IN_SLOTS: u32 = 10
 const IN_SMALL_W: u32 = 160
@@ -67,6 +68,7 @@ pub fn in_play_keys(mut g: InPlay, c: Cpu, pressed: u64, held: u64) needs { std.
         g.says.push(if ok { "Back to before the state was loaded" } else { "Nothing was loaded yet" })
     }
     if in_hot(pressed, IN_UNDO_SAVE) { in_load(mut g, c, "${g.base}.undo", "The state that was saved over", "No state was saved over yet") }
+    if (pressed & IN_ASK_OLD) != 0 { in_load_old(mut g, c) }
     if (pressed & IN_ASK_LEAVE) != 0 { in_leave(mut g, c) }
 }
 
