@@ -277,7 +277,7 @@ fn gl_key(c: Cpu, k: u64) needs { std.Unsafe } {
     if ld64(g + GL_VK) != 0 { f |= GLF_ZERO }
     if (caps & GLC_METAL) != 0 { f |= GLF_METAL | ld32(g + GL_SCALE) << 8 | (if ld32(g + GL_BOXING) != 0 { GLF_BOX } else { 0 }) }
     if early { f |= GLF_EARLY }
-    if (zm & 1) != 0 && ((zt >> 2 & 3) != 0 && !early || (caps & GLC_CLAMP) == 0 || ld32(g + GL_FAST) == 0) { f |= GLF_DEPTH }
+    if (zm & 1) != 0 && ((zt >> 2 & 3) != 0 && !early || (caps & GLC_CLAMP) == 0 || ld32(g + GL_FAST) == 0 || !pg_on(c, PG_FAST_DEPTH)) { f |= GLF_DEPTH }
     if (caps & GLC_CLAMP) == 0 { f |= GLF_LEVEL }
     gl_put(k, GLK_FLAGS, f)
     for i in 0..8u32 {
@@ -293,7 +293,7 @@ fn gl_key(c: Cpu, k: u64) needs { std.Unsafe } {
         let kept = ld32(u + T_IMAGE) >= C_WAYS.to_u32()
         // Hardware can only do sizes and wraps that it agrees with the console about.
         let odd = odd_w && ((m & 3) == 1 || (m & 3) == 2) || odd_h && ((m >> 2 & 3) == 1 || (m >> 2 & 3) == 2) || (odd_w || odd_h) && mip != 0
-        let fast = ld32(g + GL_FAST) != 0 && !odd || kept
+        let fast = ld32(g + GL_FAST) != 0 && !odd && pg_on(c, PG_FAST_SAMPLING) || kept
         gl_put(k, GLK_UNIT + i.to_u64(), m & 15 | (m >> 8 & 1) << 8 | gl_filter(g, m, fast) | (if fast { 0x1200 } else { 0x1000 }))
     }
 }
@@ -502,7 +502,7 @@ fn gl_numbers(c: Cpu, k: u64, u: u64) needs { std.Unsafe } {
         }
         if (v >> 10 & 3) == 0 {
             let lim = ld32(t + T_LODS)
-            gl_put(u, o + 2, (sbits(ld32(t + T_MODE), 9, 8) >> 1).to_u32())
+            gl_put(u, o + 2, (sbits(ld32(t + T_MODE), 9, 8) >> 1).to_u32() + pg_lod(t, ld32(get64(c, GL_AT) + GL_SCALE)))
             let most = std.num.max(lim & 255, lim >> 8 & 255) / 16 + 1
             let end = gl_last(ld32(t + T_W), ld32(t + T_H), most)
             gl_put(u, o + 3, lim & 0xFFFF | end << 16)
@@ -778,7 +778,11 @@ fn gl_copy(c: Cpu, v: u32, left: i32, top: i32, right: i32, bottom: i32, stride:
     if stride == 0 { return false }
     if ld32(g + GL_KEEP) != 0 {
         gl_ready(c, six)
-        if if screen { gl_keep_screen(c, v, left, top, right, bottom, stride) } else { gl_keep_texture(c, v, left, top, stride) } { return true }
+        if if screen { gl_keep_screen(c, v, left, top, right, bottom, stride) } else { gl_keep_texture(c, v, left, top, stride) } {
+            // The game looks at it with the processor.
+            if !pg_on(c, if screen { PG_XFB_TEXTURE } else { PG_EFB_TEXTURE }) { gl_write(c, bp(c, 0x4B) << 5, 32) }
+            return true
+        }
     }
     gl_forget(c, bp(c, 0x4B) << 5 & 0x01FF_FFFF, stride * (bottom - top).to_u32() * 2)
     if ld32(g + GL_OWNER) != 1 { return false }

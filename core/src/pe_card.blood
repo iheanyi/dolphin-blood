@@ -166,9 +166,8 @@ fn pe_folder_load(f: u64, n: u64, name: str, b: [u8]) -> bool needs { std.Unsafe
 /// field and `pe_cards_close` at the end.
 @overflow(wrap)
 pub fn pe_use_folder(c: Cpu, k: u32, dir: str, image: str) -> bool needs { std.Unsafe, Host } {
-    let flags = rt_game_flags(c)
     let japan = (r16(c, 0x206E) & 2) != 0
-    let size: u64 = if (flags & RT_CARD_59) != 0 { 0x8_0000 } else if (flags & RT_CARD_251) != 0 { 0x20_0000 } else { 0x100_0000 }
+    let size = pg_card_bytes(pg_get(c, PG_CARD_SIZE))
     let path = if japan { "$dir.jp" } else { dir.clone() }
     if std.bytes.of_str(path).len() > 3000 { return false }
     let files = pe_gci_files(path) ?? []

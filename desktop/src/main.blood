@@ -133,6 +133,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             let j = try {
                 let c = gekko.power_on(o.pal)?
                 gekko.load_file(c, o.path)?
+                gekko.pg_user(c, read_cheats(c, o))
                 if (o.threads ?? 1) != 0 && o.renderer == "software" { gekko.gpu_threads(c, o.threads ?? 0) }
                 gekko.Jit.new(c)?
             } catch {
@@ -278,7 +279,7 @@ fn show(mut j: gekko.Jit, o: Options) -> u8 needs { std.Unsafe, gekko.Host, gekk
     let full = false
     let sound = open_sound()
     let mic = Mic { stream: 0, rate: 0, room: gekko.Host.zeroed(4096) }
-    let cheats = gekko.rt_cheats_read(read_cheats(c, o))
+    let cheats = gekko.pg_codes(gekko.pg_game_text(c), read_cheats(c, o))
     if o.splash && o.shot_at == 0 && !splash(mut j, screen, o, event, mut sound, mut cheats) { return 0 }
     let over = open_menu(screen)
     let ask = gekko.AppAsk { fields: 0 }
