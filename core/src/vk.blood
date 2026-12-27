@@ -4,7 +4,7 @@
 ///
 /// Vulkan's structures are written as 64-bit words, two 32-bit fields to a word where they share one. The
 /// environment variable GEKKO_VK changes choices for testing: validate, sync, surface, nofetch, nodual,
-/// nologic, noclamp, nodynamic, fetch, zero. Where reads of the framebuffer have no order, fetch makes a pass per triangle.
+/// nologic, noclamp, noclip, nodynamic, fetch, zero. Where reads of the framebuffer have no order, fetch makes a pass per triangle.
 namespace gekko
 
 // Vulkan's block, at the address in GL_VK of the hardware renderer's.
@@ -42,6 +42,8 @@ const VKO_SURFACE: u64 = 200
 const VKO_FORMAT: u64 = 208 // of the window
 const VKO_MAKING: u64 = 216 // u64 raised for every job
 const VKO_STALE: u64 = 0x150 // u64: the surface is lost, though the window may look the same
+const VKO_NUMBERED: u64 = 0x158 // u64: the slot that has the numbers of the vertex programs, and where
+const VKO_NUMBERS: u64 = 0x160
 const VKO_QUIT: u64 = 224
 const VKO_COUNTED: u64 = 232 // u64 x 3
 const VKO_MAIN: u64 = 256 // "main"
@@ -57,7 +59,6 @@ const VKO_SCRATCH: u64 = 0x2000 // for the machine's thread
 const VKO_PLAYING: u64 = 0x6000 // and the recording one
 const VKO_SLOTS: u64 = 0xA000
 const VKO_PASSES: u64 = 0xC000
-const VKO_PROG: u64 = 0x1_0000
 const VKO_PIPE: u64 = 0x64_0000
 const VKO_RINGS: u64 = 0x7C_0000
 const VKO_RING: u64 = 0x84_0000 // u64 tail of each
@@ -69,7 +70,8 @@ const VKO_HOLES: u64 = 0x91_4000
 const VKO_SAMPLERS: u64 = 0x93_0000
 const VKO_SETS: u64 = 0x93_4000
 const VKO_DESK: u64 = 0x94_0000 // 256 KiB for each worker
-const VKO_SIZE: u64 = 0xA0_0000
+const VKO_PROG: u64 = 0xA0_0000
+const VKO_SIZE: u64 = VKO_PROG + VK_MOST_PROGS.to_u64() * VK_PROG_SIZE
 
 // What this device is used with.
 const VKU_ORDERED: u32 = 1 // reads the framebuffer through VK_EXT_rasterization_order_attachment_access
@@ -97,11 +99,12 @@ const VKS_TAKEN: u64 = 112 // sets of textures taken from the pools
 const VKS_POOLS: u64 = 128 // descriptor pools
 const VKS_GROUP: u64 = 0x400 // u8 for each query: whose counter
 const VK_STREAM: u64 = 0x100_0000
+const VK_NUMBERS: u64 = 0x1000 // room for the vertex programs' numbers
 const VK_LIST: u64 = 0x20_0000
 const VK_QUERIES: u32 = 1024
 const VK_POOL_SETS: u32 = 512
 
-const VK_PROG_SIZE: u64 = 8 + 96 * 4 // hash, key
+const VK_PROG_SIZE: u64 = 8 + GLK_WORDS * 4 // hash, key
 const VK_MOST_PROGS: u32 = 16384
 const VK_PIPE_SIZE: u64 = 48
 const VK_MOST_PIPES: u32 = 32768
@@ -225,7 +228,9 @@ const VKF_PRESENT: u64 = 107
 const VKF_CMD_TEST: u64 = 108
 const VKF_CMD_WRITE: u64 = 109
 const VKF_CMD_COMPARE: u64 = 110
-const VK_DEVICE_FNS: [str; 79] = [
+const VKF_CMD_INDICES: u64 = 111
+const VKF_CMD_DRAW_INDEXED: u64 = 112
+const VK_DEVICE_FNS: [str; 81] = [
     "vkGetDeviceQueue", "vkDestroyDevice", "vkDeviceWaitIdle", "vkAllocateMemory", "vkFreeMemory", "vkMapMemory",
     "vkInvalidateMappedMemoryRanges", "vkCreateBuffer", "vkDestroyBuffer", "vkGetBufferMemoryRequirements", "vkBindBufferMemory",
     "vkCreateImage", "vkDestroyImage", "vkGetImageMemoryRequirements", "vkBindImageMemory", "vkCreateImageView", "vkDestroyImageView",
@@ -241,6 +246,7 @@ const VK_DEVICE_FNS: [str; 79] = [
     "vkCmdPipelineBarrier", "vkCmdCopyBufferToImage", "vkCmdCopyImageToBuffer", "vkCmdResetQueryPool", "vkCmdBeginQuery",
     "vkCmdEndQuery", "vkCreateSwapchainKHR", "vkDestroySwapchainKHR", "vkGetSwapchainImagesKHR", "vkAcquireNextImageKHR",
     "vkQueuePresentKHR", "vkCmdSetDepthTestEnableEXT", "vkCmdSetDepthWriteEnableEXT", "vkCmdSetDepthCompareOpEXT",
+    "vkCmdBindIndexBuffer", "vkCmdDrawIndexed",
 ]
 
 // ---- Calling --------------------------------------------------------------------------------------
@@ -480,8 +486,13 @@ fn vk_device(v: u64, t: u64, scale: u32, fast: bool) -> bool needs { std.Unsafe,
     let logic = ld32(feature + 8 * 4) != 0 && !vk_wish(v, "nologic")
     let clamp = ld32(feature + 11 * 4) != 0 && !vk_wish(v, "noclamp")
     let exact = ld32(feature + 23 * 4) != 0
+    // What `glvertex.blood` needs. Everyone has to allow these numbers, but asking is cheap.
+    let room = ld32(limits + 24).to_u64() >= VK_NUMBERS && ld32(limits + 128) >= 16 && ld32(limits + 144) >= 64 && ld32(limits + 200) >= 64
+    let clip = ld32(feature + 37 * 4) != 0 && ld32(limits + 428) >= 2 && !vk_wish(v, "noclip")
+    let hard = room && clip
+    if !hard { vk_tell("vulkan: the processor moves the vertices: ${if !clip { "no clip distances" } else { "too little room in programs" }}") }
     let reads = (ordered || vk_wish(v, "fetch")) && !vk_wish(v, "nofetch") && (!fast || !dual || vk_wish(v, "fetch"))
-    let caps = GLC_ES | (if reads { GLC_FETCH } else { 0 }) | (if dual { GLC_DUAL } else { 0 }) | (if logic { GLC_LOGIC } else { 0 }) | (if clamp { GLC_CLAMP } else { 0 })
+    let caps = GLC_ES | (if reads { GLC_FETCH } else { 0 }) | (if dual { GLC_DUAL } else { 0 }) | (if logic { GLC_LOGIC } else { 0 }) | (if clamp { GLC_CLAMP } else { 0 }) | (if hard { GLC_HARD } else { 0 })
     let zero = adreno && version >= 0x802B_C000 || vk_wish(v, "zero")
     st32(v + VKO_CAPS, caps)
     st32(v + VKO_USES, (if reads && ordered { VKU_ORDERED } else { 0 }) | (if dynamic { VKU_DYNAMIC } else { 0 }) | (if zero { VKU_ZERO } else { 0 }) | (if exact { VKU_EXACT } else { 0 }) | (if vk_wish(v, "surface") { VKU_HEADLESS } else { 0 }))
@@ -491,6 +502,7 @@ fn vk_device(v: u64, t: u64, scale: u32, fast: bool) -> bool needs { std.Unsafe,
     st32(feature + 8 * 4, if logic { 1 } else { 0 })
     st32(feature + 11 * 4, if clamp { 1 } else { 0 })
     st32(feature + 23 * 4, if exact { 1 } else { 0 })
+    st32(feature + 37 * 4, if hard { 1 } else { 0 })
     st32(f + 0x214, 0)
     st32(f + 0x218, 0)
     let chain = if reads && ordered { f + 0x200 } else { 0 }
@@ -556,10 +568,10 @@ fn vk_buffer(v: u64, t: u64, to: u64, size: u64, usage: u32, wants: [u32]) -> bo
 @overflow(wrap)
 fn vk_objects(v: u64, t: u64) -> bool needs { std.Unsafe, Host, Pool } {
     let dev = ld64(v + VKO_DEVICE)
-    // Set 0 has the uniform block and the framebuffer's pixel, set 1 the textures.
+    // Set 0 has the uniform block, the vertex program's and the framebuffer's pixel, set 1 the textures.
     let binds = t + 0x100
-    let _ = vk_put(binds, [vk_two(0, 8), vk_two(1, 16), 0, vk_two(1, 10), vk_two(1, 16), 0])
-    st64(v + VKO_SET0, vk_make(v, VKF_SET_LAYOUT, vk_put(t, [32, 0, vk_two(0, if (ld32(v + VKO_CAPS) & GLC_FETCH) != 0 { 2 } else { 1 }), binds])))
+    let _ = vk_put(binds, [vk_two(0, 8), vk_two(1, 16), 0, vk_two(2, 8), vk_two(1, 1), 0, vk_two(1, 10), vk_two(1, 16), 0])
+    st64(v + VKO_SET0, vk_make(v, VKF_SET_LAYOUT, vk_put(t, [32, 0, vk_two(0, if (ld32(v + VKO_CAPS) & GLC_FETCH) != 0 { 3 } else { 2 }), binds])))
     for k in 0..8u64 { let _ = vk_put(binds + k * 24, [vk_two(k.to_u32(), 1), vk_two(1, 16), 0]) }
     st64(v + VKO_SET1, vk_make(v, VKF_SET_LAYOUT, vk_put(t, [32, 0, vk_two(0, 8), binds])))
     // Three vectors that change with every draw, or pass.
@@ -575,7 +587,7 @@ fn vk_objects(v: u64, t: u64) -> bool needs { std.Unsafe, Host, Pool } {
         st64(s + VKS_POOL, vk_make(v, VKF_COMMAND_POOL, vk_put(t, [39, 0, vk_two(1, ld32(v + VKO_FAMILY))])))
         if vk_dev(v, VKF_COMMANDS, vk_put(t, [40, 0, ld64(s + VKS_POOL), vk_two(0, 2)]), s + VKS_EARLY, 0) != 0 { return false }
         st64(s + VKS_QUERIES, vk_make(v, VKF_QUERY_POOL, vk_put(t, [11, 0, vk_two(0, 0), VK_QUERIES.to_u64()])))
-        if !vk_buffer(v, t, s + VKS_STREAM, VK_STREAM, 1 | 16 | 128, [7, 6]) { return false }
+        if !vk_buffer(v, t, s + VKS_STREAM, VK_STREAM + VK_NUMBERS, 1 | 16 | 64 | 128, [7, 6]) { return false }
         st64(s + VKS_LIST, Host.zeroed(VK_LIST))
         if ld64(s + VKS_LIST) == 0 { return false }
     }
@@ -646,7 +658,7 @@ fn vk_pass_kind(v: u64, t: u64, k: u32, format: u32) -> u64 needs { std.Unsafe, 
 
 // ---- Programs and pipelines -----------------------------------------------------------------------
 
-const VK_KEYS: u32 = 0x564B_0001 // changes with the meaning of a key
+const VK_KEYS: u32 = 0x564B_0003 // changes with the meaning of a key
 
 const VKP_FLAT_COLOR: u32 = 0x8000 // programs of our own, for passes over a rectangle
 const VKP_FLAT_DEPTH: u32 = 0x8001
@@ -693,8 +705,8 @@ fn vk_full(v: u64, what: str) needs { std.Unsafe, Pool } {
 fn vk_word(b: [u8], o: u64) -> u32 { b[o].to_u32() | b[o + 1].to_u32() << 8 | b[o + 2].to_u32() << 16 | b[o + 3].to_u32() << 24 }
 
 /// Number of the pipeline that draws with program `what & 0xFFFF` to target `what >> 16`, wanted from now on.
-/// `how` has the vertex layout, << 8 the channels written, << 12 a logic operation + 1 and << 17 whether to
-/// blend; `mix` the equation, source and destination factor in 4, 5 and 5 bits, then the same for alpha.
+/// `how` has the vertex layout unless the program moves them, << 8 the channels written, << 12 a logic operation
+/// + 1, << 17 whether to blend and << 18 what to cull, as GLR_CULL; `mix` the equation, source and destination factor in 4, 5 and 5 bits, then the same for alpha.
 @overflow(wrap)
 fn vk_pipe(v: u64, what: u32, how: u32, mix: u32, depth: u32) -> u32 needs { std.Unsafe, Pool } {
     let n = ld32(v + VKO_PIPES)
@@ -786,6 +798,29 @@ fn vk_replace(s: [u8], from: str, to: str) -> std.bytes.Bytes {
     out
 }
 
+/// Describes the parts of a vertex the program of layout `w` transforms, and returns how many they are.
+@overflow(wrap)
+fn vk_layout_hard(to: u64, w: u32) -> u32 needs { std.Unsafe } {
+    let n: u32 = 0
+    let at: u32 = 0
+    // Three numbers, or four bytes, in the order of the layout; then two numbers for each coordinate.
+    let bytes = w & GLV_IDX
+    let parts: [(u32, u32); 9] = [(1, 106), (bytes, 37), (bytes, 37), (bytes, 37), (w & GLV_NORMAL, 106), (w & GLV_TANGENTS, 106), (w & GLV_TANGENTS, 106), (w & GLV_COLOR, 37), (w & GLV_COLOR * 2, 37)]
+    for q in parts {
+        if q.0 == 0 { continue }
+        let _ = vk_put32(to + n.to_u64() * 16, [n, 0, q.1, at])
+        at += if q.1 == 106 { 12 } else { 4 }
+        n += 1
+    }
+    for k in 0..8u32 {
+        if (w & GLV_COORD << k) == 0 { continue }
+        let _ = vk_put32(to + n.to_u64() * 16, [n, 0, 103, at])
+        at += 8
+        n += 1
+    }
+    n
+}
+
 /// Makes pipeline `n` unless that has been done.
 @overflow(wrap)
 fn vk_forge(v: u64, t: u64, n: u32) needs { std.Unsafe, Host, Pool } {
@@ -814,7 +849,7 @@ fn vk_forge(v: u64, t: u64, n: u32) needs { std.Unsafe, Host, Pool } {
     let vm = vk_module(v, t, vk_compile(vs.view_of(), false))
     let fm = vk_module(v, t, vk_compile(fs.view_of(), true))
     if vm == 0 || fm == 0 {
-        vk_tell("vulkan: no shader from\n${std.text.from_utf8_lossy(fs.view_of())}")
+        vk_tell("vulkan: no shader from\n${std.text.from_utf8_lossy(if vm == 0 { vs.view_of() } else { fs.view_of() })}")
         Pool.post(e + VKJ_STATE, 3)
         return
     }
@@ -822,20 +857,26 @@ fn vk_forge(v: u64, t: u64, n: u32) needs { std.Unsafe, Host, Pool } {
     // Position, colours, coordinates.
     let nc = how & 15
     let nt = how >> 4 & 15
-    let at = t + 0x300
+    let at = t + 0x800
     let count: u32 = 0
-    if program < 0x8000 {
+    let stride = 12 + nc * 16 + nt * 12
+    if program < 0x8000 && gl_hard_key(v + VKO_PROG + program.to_u64() * VK_PROG_SIZE + 8) {
+        let w = gl_get(v + VKO_PROG + program.to_u64() * VK_PROG_SIZE + 8, GLK_VERT)
+        count = vk_layout_hard(at, w)
+        stride = gl_stride(w)
+    } else if program < 0x8000 {
         let _ = vk_put32(at, [0, 0, 106, 0])
         for k in 0..nc { let _ = vk_put32(at + (1 + k).to_u64() * 16, [1 + k, 0, 109, 12 + k * 16]) }
         for k in 0..nt { let _ = vk_put32(at + (1 + nc + k).to_u64() * 16, [3 + k, 0, 106, 12 + nc * 16 + k * 12]) }
         count = 1 + nc + nt
     }
-    let bind = vk_put32(t + 0x2F0, [0, 12 + nc * 16 + nt * 12, 0])
+    let bind = vk_put32(t + 0x2F0, [0, stride, 0])
     let inputs = vk_put(t + 0x400, [19, 0, vk_two(0, if count != 0 { 1 } else { 0 }), bind, count.to_u64(), at])
     let shape = vk_put(t + 0x440, [20, 0, vk_two(0, 3), 0])
     let view = vk_put(t + 0x480, [22, 0, vk_two(0, 1), 0, 1, 0])
     let clamp: u32 = if (ld32(v + VKO_CAPS) & GLC_CLAMP) != 0 { 1 } else { 0 }
-    let raster = vk_put(t + 0x4C0, [23, 0, vk_two(0, clamp), 0, 0, 0, 0, vk_two(0x3F80_0000, 0)])
+    // What turns from right to down is clockwise for Vulkan, and in front.
+    let raster = vk_put(t + 0x4C0, [23, 0, vk_two(0, clamp), 0, vk_two(how >> 18 & 3, 1), 0, 0, vk_two(0x3F80_0000, 0)])
     let samples = vk_put(t + 0x500, [24, 0, vk_two(0, 1), 0, 0, 0])
     let depth = t + 0x540
     for k in 0..13u64 { st64(depth + k * 8, 0) }
