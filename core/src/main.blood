@@ -156,6 +156,9 @@ pub fn base16(s: str) -> u32 {
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let path = ""
     let wav = ""
+    let aloud = ""
+    let speeds = "100"
+    let sounds: Vec<str> = []
     let cards = ["", ""]
     let sram = ""
     let other = ""
@@ -213,6 +216,15 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         }
         if args[k] == "--wav" && k + 1 < args.len() {
             wav = args[k + 1].clone()
+            k += 2
+            continue
+        }
+        if (args[k] == "--heard" || args[k] == "--speed" || args[k] == "--sound") && k + 1 < args.len() {
+            match args[k] {
+                "--heard" => aloud = args[k + 1].clone(),
+                "--speed" => speeds = args[k + 1].clone(),
+                _ => sounds.push(args[k + 1].clone()),
+            }
             k += 2
             continue
         }
@@ -359,7 +371,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         return 0
     }
     if path == "" {
-        std.sys.Stdio.eprintln("usage: gekko [--interp] [--mmu] [--pal] [--component] [--language 0-5] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--sram FILE] [--import-save FILE.gci]... [--export-saves PREFIX] [--disc2 FILE] [--cheats FILE.ini] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--renderer software|gl|gl-fast|both|metal|metal-fast|metal-both|metal-both-fast] [--scale N] [--programs DIR] [--hash] [--dsp hle|lle] [--about] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
+        std.sys.Stdio.eprintln("usage: gekko [--interp] [--mmu] [--pal] [--component] [--language 0-5] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--heard FILE] [--speed PERCENT,...] [--sound NAME=NUMBER]... [--card-a FILE] [--card-b FILE] [--sram FILE] [--import-save FILE.gci]... [--export-saves PREFIX] [--disc2 FILE] [--cheats FILE.ini] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--renderer software|gl|gl-fast|both|metal|metal-fast|metal-both|metal-both-fast] [--scale N] [--programs DIR] [--hash] [--dsp hle|lle] [--about] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
         return 2
     }
     if about {
@@ -369,6 +381,18 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                 let d = app_disc(path)
                 if d.len() == 0 { return 1 }
                 std.sys.Stdio.write_out("${std.text.from_utf8_lossy(d[0..6])} ${d[6]} ${std.text.from_utf8_lossy(d[7..])}\n") catch { _ => return 1 }
+                return 0
+            }
+        }
+    }
+    if aloud != "" && path.ends_with(".wav") {
+        // Only the mixer, playing a sound file.
+        provide { std.Unsafe } {
+            provide { Host, Pool } {
+                let Some(s) = au_stage(sounds, speeds) else { return 2 }
+                au_perform_file(mut s, std.sys.Fs.read(path) catch { _ => return 1 }, std.sys.Fs.read("$path.disc.wav") catch { _ => std.bytes.of_str("") })
+                std.sys.Fs.write(aloud, au_performed(s)) catch { _ => return 1 }
+                std.sys.Stdio.eprintln(au_report(s.a))
                 return 0
             }
         }
@@ -461,13 +485,14 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                     std.sys.Stdio.eprintln(if same { "lockstep ok" } else { "lockstep MISMATCH" })
                     return if same { 0 } else { 1 }
                 }
-                if wav == "" && every == 0 && presses.len() == 0 && save == "" && cheats == "" {
+                if wav == "" && aloud == "" && every == 0 && presses.len() == 0 && save == "" && cheats == "" {
                     run_jit(mut j, fields)
                 } else {
                     let sound: Vec<u8> = []
                     let heard: u32 = 0
                     let music: Vec<u8> = []
                     let played: u32 = 0
+                    let Some(stage) = au_stage(sounds, speeds) else { return 2 }
                     let f = get(c, H_FRAMES)
                     while !stopped(c) && (fields == 0 || f < fields || save != "") {
                         let now = held.0
@@ -478,6 +503,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                         run_jit(mut j, f)
                         heard = take_sound(c, A_FRAMES, A_RING, heard, mut sound)
                         played = take_sound(c, D_FRAMES, D_RING, played, mut music)
+                        if aloud != "" {
+                            au_hear(stage.a, c)
+                            au_perform(mut stage, field_cycles(c))
+                        }
                         if save != "" && f >= save_at {
                             std.sys.Fs.write(save, save_state(c)) catch { _ => std.sys.Stdio.eprintln("could not write $save") }
                             save = ""
@@ -487,6 +516,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                                 std.sys.Fs.write("$shot$f.bmp", gl_shot(c, 640 * scale, 480 * scale)) catch { _ => std.sys.Stdio.eprintln("could not write $shot$f.bmp") }
                             }
                         } else if every != 0 && f % every == 0 { std.sys.Fs.write("$shot$f.ppm", picture(c)) catch { _ => std.sys.Stdio.eprintln("could not write $shot$f.ppm") } }
+                    }
+                    if aloud != "" {
+                        std.sys.Fs.write(aloud, au_performed(stage)) catch { _ => std.sys.Stdio.eprintln("could not write $aloud") }
+                        std.sys.Stdio.eprintln(au_report(stage.a))
                     }
                     if wav != "" {
                         std.sys.Fs.write("$wav.disc.wav", wav_file(stream_rate(c), music)) catch { _ => () }

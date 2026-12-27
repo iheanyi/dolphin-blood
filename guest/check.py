@@ -7,7 +7,7 @@ first of runs whose samples were compared with Dolphin's, the second only to not
 import gzip, hashlib, os, random, re, struct, subprocess, sys, tempfile, zlib
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, here)
-import mkwia
+import mkwia, speakers
 gekko = os.path.join(here, '..', 'out', 'gekko')
 tmp = tempfile.mkdtemp()
 failed = False
@@ -226,6 +226,8 @@ for n in 'mp3player', 'oggplayer', 'modplay':
     wav = os.path.join(tmp, n + '.wav')
     run('--pal', '--fields', 480, '--wav', wav, dol(f'snd_{n}.dol'), dsp='hle')
     report('high-level sound ' + n, stored('sound.txt', 'dolphin_hle_' + n, heard(wav), False), "Dolphin's samples")
+
+speakers.check(report)
 
 for n in 'acube', 'lesson06', 'texturetest', 'triangle', 'gxSprites':
     for how in [], ['--threads', 0]:
