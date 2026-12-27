@@ -23,6 +23,22 @@ pub extern service Pool {
     fn vk_threads(run: u64, a: u64, b: u64, count: u32) -> i32 = "host_pool_start";
     @indirect fn vk_call(f: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u64, h: u64, i: u64) -> u64;
     @indirect fn vk_call_barrier(f: u64, cb: u64, src: u32, dst: u32, flags: u32, n: u32, p: u64, bn: u32, bp: u64, im: u32, ip: u64);
+    // Sockets, see pe_net.blood.
+    fn pe_socket(family: i32, kind: i32, protocol: i32) -> i32 = "socket";
+    fn pe_bind(s: i32, @ptr address: [u8], n: u32) -> i32 = "bind";
+    fn pe_listen(s: i32, most: i32) -> i32 = "listen";
+    fn pe_accept(s: i32, address: u64, n: u64) -> i32 = "accept";
+    fn pe_send(s: i32, b: [u8], how: i32) -> i64 = "send";
+    fn pe_recv(s: i32, mut b: [u8], how: i32) -> i64 = "recv";
+    fn pe_poll(@ptr mut what: [u8], n: u32, ms: i32) -> i32 = "poll";
+    fn pe_close(s: i32) -> i32 = "close";
+    fn pe_connect(s: i32, @ptr address: [u8], n: u32) -> i32 = "connect";
+    fn pe_send_to(s: i32, b: [u8], how: i32, @ptr address: [u8], n: u32) -> i64 = "sendto";
+    fn pe_recv_from(s: i32, mut b: [u8], how: i32, address: u64, n: u64) -> i64 = "recvfrom";
+    fn pe_getsockname(s: i32, address: u64, n: u64) -> i32 = "getsockname";
+    fn pe_getsockopt(s: i32, level: i32, name: i32, value: u64, n: u64) -> i32 = "getsockopt";
+    fn pe_dont_wait(s: i32) = "host_dont_wait";
+    fn pe_setsockopt(s: i32, level: i32, name: i32, @ptr value: [u8], n: u32) -> i32 = "setsockopt";
     // OpenGL, see glcall.blood: finding its functions and calling them, by the arguments they take.
     fn glx_library(name: u64, how: i32) -> u64 = "dlopen";
     fn glx_symbol(library: u64, name: u64) -> u64 = "dlsym";

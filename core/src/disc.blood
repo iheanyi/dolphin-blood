@@ -333,6 +333,7 @@ fn di_read(c: Cpu, at: u64, want: u32) -> u32 needs { std.Unsafe, Pool } {
         put64(c, D_BUFT1, now + ticks + (hz * raw_read_time(start, end - start)).to_u64())
     }
     put(c, D_READN, n)
+    put(c, PE_READ_OLD, 0)
     put(c, D_READK, 0)
     put(c, D_READTO, r32(c, 0x6014))
     put(c, D_READLEFT, len.to_u32())
@@ -363,7 +364,7 @@ fn di_chunk(c: Cpu) needs { std.Unsafe, Pool } {
     let part = std.num.min((ECC - at % ECC).to_u32(), left)
     let last = k + 1 == get(c, D_READN)
     let to = get(c, D_READTO)
-    let ok = (to & 0x03FF_FFFF) + part <= RAM_SIZE && blob_read(c, at, part.to_u64(), phys(c, to))
+    let ok = (to & 0x03FF_FFFF) + part <= RAM_SIZE && pe_disc_read(c, at, part.to_u64(), phys(c, to))
     if !ok { put(c, D_ERR, 0x31100) }
     put(c, D_READK, if last { 0 } else { k + 1 })
     if last { put(c, D_READN, 0) }
