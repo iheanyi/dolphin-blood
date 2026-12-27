@@ -77,9 +77,9 @@ fn glp_set(c: Cpu, want: u64) needs { std.Unsafe, Host, Pool, PoolSym } {
     let o = if g == 0 { 0 } else { ld64(g + GL_PACK) }
     if o == 0 || ld64(o + GLP_WANT) == want { return }
     if ld64(o + GLP_ROOM) == 0 {
-        // A quarter of the memory there is.
+        // A quarter of the memory there is, but phones soon end large apps.
         let mac = std.os.target() is .MacOs
-        st64(o + GLP_ROOM, std.num.clamp(Pool.glp_system(if mac { 200 } else { 98 }) * Pool.glp_system(if mac { 29 } else { 39 }) / 4, 0x1000_0000, 0xC000_0000).to_u64())
+        st64(o + GLP_ROOM, std.num.clamp(Pool.glp_system(if mac { 200 } else { 98 }) * Pool.glp_system(if mac { 29 } else { 39 }) / 4, 0x1000_0000, if mac { 0xC000_0000 } else { 0x2000_0000 }).to_u64())
         let how = glx_env(c"GEKKO_TEXTURES") ?? ""
         st32(o + GLP_CAN, if how == "unpack" { ld32(g + GL_BLOCKS) & ~255u32 } else { ld32(g + GL_BLOCKS) })
         st32(o + GLP_WAITS, if how != "" { 1 } else { 0 })
