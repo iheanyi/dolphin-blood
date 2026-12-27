@@ -92,6 +92,7 @@ const GLF_MARK: u32 = 16 // only marks pixels
 const GLF_METAL: u32 = 32 // in Metal's language, with the scale << 8
 const GLF_BOX: u32 = 64 // marks pixels as well as drawing them
 const GLF_LEVEL: u32 = 128 // depth is clipped, not clamped, so programs can't have the hardware's
+const GLF_ZERO: u32 = 1 << 12 // the hardware's depth starts at 0, not -1
 // How colours leave the program: factors, then
 const GLB_ON: u32 = 1 << 6
 const GLB_SUB: u32 = 1 << 7
@@ -242,6 +243,7 @@ fn gl_key(c: Cpu, k: u64) needs { std.Unsafe } {
     if (zt >> 2 & 3) != 0 { gl_put(k, GLK_ZTEX, zt & 15) }
     let f: u32 = if ld32(g + GL_SCALE) > 1 { GLF_SCALED } else { 0 }
     f |= caps & GLC_ES
+    if ld64(g + GL_VK) != 0 { f |= GLF_ZERO }
     if (caps & GLC_METAL) != 0 { f |= GLF_METAL | ld32(g + GL_SCALE) << 8 | (if ld32(g + GL_BOXING) != 0 { GLF_BOX } else { 0 }) }
     if early { f |= GLF_EARLY }
     if (zm & 1) != 0 && ((zt >> 2 & 3) != 0 && !early || (caps & GLC_CLAMP) == 0 || ld32(g + GL_FAST) == 0) { f |= GLF_DEPTH }

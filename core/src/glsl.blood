@@ -54,7 +54,7 @@ fn gl_vertex_hard(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
     let at: u32 = 1
     if (w & GLV_IDX) != 0 {
         b.push_str("layout(location=1) in vec4 m0;layout(location=2) in vec4 m1;layout(location=3) in vec4 m2;\n")
-        main.push_str("float m[9];m[0]=m0.x;m[1]=m0.y;m[2]=m0.z;m[3]=m0.w;m[4]=m1.x;m[5]=m1.y;m[6]=m1.z;m[7]=m1.w;m[8]=m2.x;\n")
+        main.push_str("float m[9];{vec4 b=floor(m0*255.0+0.5);m[0]=b.x;m[1]=b.y;m[2]=b.z;m[3]=b.w;b=floor(m1*255.0+0.5);m[4]=b.x;m[5]=b.y;m[6]=b.z;m[7]=b.w;b=floor(m2*255.0+0.5);m[8]=b.x;}\n")
         at += 3
     }
     for i in 0..3u32 {
@@ -80,7 +80,7 @@ fn gl_vertex_hard(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
     b.push_str("void main(){float part=at.z;\n")
     b.push_bytes(main.view_of())
     b.push_bytes(gl_vertex_body(k).view_of())
-    b.push_str("gl_Position=vec4(P.xy*vec2(2.0/640.0,2.0/528.0)-P.w,P.z*(2.0/16777216.0)-P.w,P.w);gl_ClipDistance[0]=near;gl_ClipDistance[1]=far;\n")
+    b.push_str("gl_Position=vec4(P.xy*vec2(2.0/640.0,2.0/528.0)-P.w,${if (gl_get(k, GLK_FLAGS) & GLF_ZERO) != 0 { "P.z/16777216.0" } else { "P.z*(2.0/16777216.0)-P.w" }},P.w);gl_ClipDistance[0]=near;gl_ClipDistance[1]=far;\n")
     if (gl_get(k, GLK_FLAGS) & GLF_LEVEL) != 0 { b.push_str("gl_Position.z=0.0;") }
     for v in gl_varyings(k) { b.push_str("i_${v.name}=${v.name};") }
     b.push_str("}\n")

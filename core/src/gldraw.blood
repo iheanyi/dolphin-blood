@@ -562,7 +562,7 @@ fn glx_layout_hard(d: u64, w: u32) needs { std.Unsafe, Pool } {
         if q.0 == 0 { continue }
         if q.1 != 0 { glx_attribute(d, n, q.1, stride, at) } else {
             glx1(d, GLX_ENABLE_ATTRIBUTE, n)
-            Pool.glx_attribute(ld64(d + GLX_ATTRIBUTE), n, 4, GLE_BYTE, if q.0 >= GLV_COLOR { 1 } else { 0 }, stride, at)
+            Pool.glx_attribute(ld64(d + GLX_ATTRIBUTE), n, 4, GLE_BYTE, 1, stride, at)
         }
         at += if q.1 != 0 { 12 } else { 4 }
         n += 1

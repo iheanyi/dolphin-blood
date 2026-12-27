@@ -240,9 +240,9 @@ if sys.platform == 'darwin': graphics('Metal, vertices too', 'metal-both', 78, 2
 # The same with Vulkan, watched by its validation layers if they are installed: a complaint ends the emulator with 3.
 # "fetch" blends in the program by reading the framebuffer, as on a phone that does so in order; elsewhere it draws
 # one triangle at a time.
-def vulkan(renderer, name, vk):
+def vulkan(renderer, name, vk, **env):
     for v in vk + ',validate', vk:
-        t = run('--renderer', renderer, dol(name), vk=v)
+        t = run('--renderer', renderer, dol(name), vk=v, **env)
         if 'vulkan: no instance' not in t: break
     said = [l for l in t.splitlines() if l.startswith('vulkan: ')][2:]
     return t, said, 'watched' if 'validate' in v else 'not watched: no validation layers'
@@ -258,8 +258,10 @@ else:
     report('framebuffer access, fast Vulkan', not bad and not said, f'{len(bad)} differ by more than one step {bad[:6]}; {how}, {len(said)} complaints {said[:1]}')
     # Without reading the framebuffer, logic operations need the driver's help. MoltenVK offers none, which spoils
     # 32 scenes; one that does has OpenGL's 27.
-    for name, vk, known, most in ('Vulkan reading the framebuffer', 'fetch', 14, 195), ('Vulkan with two source colours', 'nofetch', 59, 275):
-        t, said, how = vulkan('vulkan-both', 'gxtest.dol', vk)
+    # "Vertices too" adds what it does on Metal, see above.
+    for name, vk, known, most, env in (('Vulkan reading the framebuffer', 'fetch', 14, 195, {}), ('Vulkan with two source colours', 'nofetch', 59, 275, {}),
+            ('Vulkan reading the framebuffer, vertices too', 'fetch', 77, 294, {'GEKKO_VERTICES': 'gpu'}), ('Vulkan with two source colours, vertices too', 'nofetch', 115, 365, {'GEKKO_VERTICES': 'gpu'})):
+        t, said, how = vulkan('vulkan-both', 'gxtest.dol', vk, **env)
         s = scenes(t)
         far = [k for k, o in sorted(s.items()) if max(o[:2]) >= .01]
         bad = [k for k in far if s[k][2] == 0]

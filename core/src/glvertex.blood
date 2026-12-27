@@ -26,6 +26,7 @@ const GL_LASTX: u64 = 0xE8 // i32 x 2: the offset of its scissor rectangle, whic
 const GL_LASTC: u64 = 0xB8 // what it culls, as in the register
 const GL_FROZEN: u64 = 0xBC // zfreeze has been used, so every batch has to leave its slope
 const GL_WHY: u64 = 0xC0 // u32 x 9: draws by what `gl_why` says
+const GL_CROWDED: u64 = 0xE4 // the vertex has more parts than programs are sure to have inputs for
 const GL_FORM: u64 = 0x4000 // the key's words from GLK_VERT on, for the current registers
 const GL_VREC: u64 = 0x5000 // the program's numbers, for the batch
 const GL_VNEXT: u64 = 0x6000 // and for the current registers
@@ -61,7 +62,7 @@ pub const GLR_HARD: u64 = 89
 pub const GLR_CULL: u64 = 90 // 0 nothing, 1 triangles that turn from right to down on the screen, 2 the others
 
 /// Why a draw is left to the processor, or 0: 1 lines and points, 2 zfreeze, 3 scissor rectangles, 4 culls
-/// everything, which still sets depth slopes, 5 no position, 6 too much, 7 this OpenGL can't, 8 doesn't clip, but
+/// everything, which still sets depth slopes, 5 no position, 6 too much, or too many parts (GL_CROWDED), 7 this OpenGL can't, 8 doesn't clip, but
 /// what is wholly outside still goes.
 @inline(always) @overflow(wrap)
 fn gl_why(c: Cpu, g: u64, prim: u32, n: u32, size: u32) -> u32 needs { std.Unsafe } {
@@ -170,6 +171,8 @@ fn gl_form(c: Cpu, g: u64, vat: u32) needs { std.Unsafe } {
     if (xf(c, 0x1012) & 1) != 0 { w |= GLV_DUAL }
     if ld32(g + GL_SCALE) == 1 { w |= if ld32(g + GL_FAST) != 0 { GLV_SNAP } else { GLV_SNAP | GLV_SLIP } }
     gl_put(f, 0, w)
+    let parts = 1 + (w & GLV_IDX) * 3 + (w >> 1 & 1) + (w >> 2 & 1) * 2 + (w >> 3 & 3).popcount() + (w >> 5 & 255).popcount()
+    st32(g + GL_CROWDED, if parts > 16 && !mtl_on(g) { 1 } else { 0 })
 
     // The attributes that are looked at, with places in the decoded vertex.
     let count: u32 = 0
@@ -419,6 +422,10 @@ fn gl_window(c: Cpu, n: u64) needs { std.Unsafe } {
 fn gl_vertices(c: Cpu, prim: u32, vat: u32, p: u64, n: u32, size: u32) -> bool needs { std.Unsafe, Pool } {
     let g = get64(c, GL_AT)
     let why = gl_why(c, g, prim, n, size)
+    if why == 0 {
+        if ld32(g + GL_FORMED) == 0 { gl_form(c, g, vat) }
+        if ld32(g + GL_CROWDED) != 0 { why = 6 }
+    }
     let tally = g + GL_WHY + why.to_u64() * 4
     st32(tally, ld32(tally) + 1)
     if why != 0 {
@@ -427,7 +434,6 @@ fn gl_vertices(c: Cpu, prim: u32, vat: u32, p: u64, n: u32, size: u32) -> bool n
         gl_join(c, g, 0)
         return false
     }
-    if ld32(g + GL_FORMED) == 0 { gl_form(c, g, vat) }
     gl_join(c, g, 1)
     // Before `raster_in` draws into the arrays too, if it does.
     if ld32(g + GL_OWNER) == 0 { gl_ready(c, gl_get(g + GL_REC, GLR_SIX)) }
