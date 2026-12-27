@@ -307,6 +307,12 @@ for r in ['gl-fast'] + ['metal-fast'] * (sys.platform == 'darwin'):
             if vertices == 'gpu' and k == 0: continue
             bad = [k for k in want if want[k] != got.get(k)]
             report(f'{mode[0] if vertices == "cpu" else "listed"} programs, {r}', len(want) == 12500 and not bad, f'{len(want)} hashes, {len(bad)} differ from those of special ones {bad[:6]}')
+    # Nor with the settings that filter otherwise; the fourth scene is a floor.
+    def floor(mode, *how):
+        run('--renderer', r, '--scale', 2, '--shaders', mode, *how, '--shot', os.path.join(folder, 'floor'), 150, '--fields', 150, dol('nicetest.dol'), GEKKO_VERTICES='cpu')
+        return open(os.path.join(folder, 'floor150.bmp'), 'rb').read()
+    a, b, plain = floor('wait', '--anisotropy', 16), floor('general', '--anisotropy', 16), floor('general')
+    report(f'general program with anisotropic filtering, {r}', a == b != plain, 'as the special ones')
     folder = tempfile.mkdtemp()
     def listed():
         t = run('--renderer', r, '--shaders', 'background', '--warm', '--programs', folder, '--fields', 900, dol('gltest.dol'), MTL_DEBUG_LAYER='1')

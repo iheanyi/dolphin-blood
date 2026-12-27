@@ -34,8 +34,9 @@ c-=64;ivec2 r=c&127;c>>=7;ivec2 p=ivec2(wrap(c.x,z.x,v&3),wrap(c.y,z.y,v>>2&3)),
 return (texel(u,p,l)*((128-r.x)*(128-r.y))+texel(u,ivec2(q.x,p.y),l)*(r.x*(128-r.y))+texel(u,ivec2(p.x,q.y),l)*((128-r.x)*r.y)+texel(u,q,l)*(r.x*r.y))>>14;}
 ivec4 look(int u,ivec2 c,vec4 e){
 int v=Y[20+(u>>2)][u&3],mip=v>>6&3,l=0;ivec4 t=T[u];bool one=(v>>10&3)!=0,f=(v>>10&3)==2;
+if((v&0x2000)!=0){vec2 z=vec2(t.xy+1);float k=exp2(float(t.z)/16.0);return sharp_texel(u,vec2(c)/(128.0*z),e.xy*k/z,e.zw*k/z);}
 if(!one){
-vec2 g=(v>>8&1)!=0?e.xy+e.zw:max(e.xy,e.zw);
+e=abs(e);vec2 g=(v>>8&1)!=0?e.xy+e.zw:max(e.xy,e.zw);
 l=floatBitsToInt(max(g.x,g.y));l=((l&0x7F800000)>>19)-2032+((l&0x7FFFFF)>>19)+t.z;
 f=l>0?(v>>5&1)!=0:(v>>4&1)!=0;int lo=t.w&255,hi=t.w>>8&255;l=l>hi?hi:l<lo?lo:l;}
 if((v&0x200)!=0){
@@ -48,7 +49,7 @@ ivec4 p=near(u,v,t,c,l,f);
 if(r!=0)p=(p*(16-r)+near(u,v,t,c,l+1,f)*r)>>4;
 return p;}
 ivec2 uv(vec3 v){vec2 p=v.xy/v.z*128.0;p+=sign(p)*(abs(p)*3e-7+0.01);return ivec2(clamp(p,-2147483520.0,2147483520.0))<<8>>8;}
-vec4 dd(vec3 v){vec3 x=dFdx(v),y=dFdy(v);vec2 p=vec2(ivec2(gl_FragCoord.xy)&1);v-=x*p.x+y*p.y;x+=v;y+=v;vec2 a=v.xy/v.z;return abs(vec4(a-x.xy/x.z,a-y.xy/y.z));}
+vec4 dd(vec3 v){vec3 x=dFdx(v),y=dFdy(v);vec2 p=vec2(ivec2(gl_FragCoord.xy)&1);v-=x*p.x+y*p.y;x+=v;y+=v;vec2 a=v.xy/v.z;return vec4(a-x.xy/x.z,a-y.xy/y.z);}
 "#;
 
 const UBT_STAGE: str = r#"
@@ -187,14 +188,18 @@ fn ub_fragment(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
         for u in 0..8u32 { b.push_str("uniform sampler2D s$u;") }
         let exact: Vec<str> = []
         let smooth: Vec<str> = []
+        let sharp: Vec<str> = []
         for u in 0..8u32 {
             exact.push("return ivec4(texelFetch(s$u,p,l)*255.0+0.5);")
             smooth.push("return ivec4(textureLod(s$u,p,l)*255.0+0.5);")
+            sharp.push("return ivec4(textureGrad(s$u,p,x,y)*255.0+0.5);")
         }
         b.push_str("\nivec4 texel(int u,ivec2 p,int l){")
         ub_tree(mut b, "u", 0, exact)
         b.push_str("}\nivec4 smooth_texel(int u,vec2 p,float l){")
         ub_tree(mut b, "u", 0, smooth)
+        b.push_str("}\nivec4 sharp_texel(int u,vec2 p,vec2 x,vec2 y){")
+        ub_tree(mut b, "u", 0, sharp)
         b.push_str("}")
         b.push_str(UBT_TEXTURE)
     }
