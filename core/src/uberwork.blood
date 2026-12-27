@@ -356,7 +356,7 @@ fn ub_open_small(d: u64) needs { std.Unsafe, Pool } {
         glx_buffer_new(d, q.1, q.2)
     }
     // Zeros do for the key a general program reads.
-    Pool.glx_range(ld64(d + GLX_BIND_BUFFER_RANGE), GLE_NUMBERS, 1, ld32(d + GLD_UBO), 0, (UB_WORDS * 4).to_i64())
+    Pool.glx_range(ld64(d + GLX_BIND_BUFFER_RANGE), GLE_NUMBERS, 2, ld32(d + GLD_UBO), 0, (UB_WORDS * 4).to_i64())
     let plain = glx_make(d, GLX_GEN_SAMPLERS)
     st32(d + GLD_PLAIN, plain)
     for q in [GLE_MIN, GLE_MAG] { glx3(d, GLX_SAMPLER_I, plain, q, GLE_NEAREST) }

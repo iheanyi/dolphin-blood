@@ -242,8 +242,8 @@ fn glx_program(g: u64, vertex: [u8], fragment: [u8]) -> u32 needs { std.Unsafe, 
     for k in 0..9u32 { glx_unit(d, p, k) }
     let block = Pool.glx_1pu(ld64(d + GLX_GET_BLOCK), p, glx_name(d, "U"))
     if block != NONE { glx3(d, GLX_BLOCK_BINDING, p, block, 0) }
-    let more = Pool.glx_1pu(ld64(d + GLX_GET_BLOCK), p, glx_name(d, "W"))
-    if more != NONE { glx3(d, GLX_BLOCK_BINDING, p, more, 1) }
+    let key = Pool.glx_1pu(ld64(d + GLX_GET_BLOCK), p, glx_name(d, "KEY"))
+    if key != NONE { glx3(d, GLX_BLOCK_BINDING, p, key, 2) }
     let e = d + GLD_PROGRAMS + n.to_u64() * 8
     st32(e, p)
     st32(e + 4, glx_uniform(d, p, "at"))

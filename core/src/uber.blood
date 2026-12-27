@@ -352,7 +352,7 @@ fn ub_bind(g: u64, r: u64) needs { std.Unsafe, Pool } {
     for k in 0..8u32 { if gl_get(r, GLR_TEX + (k * 2).to_u64()) == 0 { glx_bind(d, k, 0, ld32(d + GLD_PLAIN)) } }
     if ld32(u + UB_BOUND) == id { return }
     st32(u + UB_BOUND, id)
-    Pool.glx_range(ld64(d + GLX_BIND_BUFFER_RANGE), GLE_NUMBERS, 1, ld32(ub_job(u, id) + UBJ_BUFFER), 0, (UB_WORDS * 4).to_i64())
+    Pool.glx_range(ld64(d + GLX_BIND_BUFFER_RANGE), GLE_NUMBERS, 2, ld32(ub_job(u, id) + UBJ_BUFFER), 0, (UB_WORDS * 4).to_i64())
 }
 @overflow(wrap)
 fn ub_bind_metal(g: u64, m: u64, e: MtlId, r: u64) needs { std.Unsafe, Pool } {

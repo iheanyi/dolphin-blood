@@ -180,7 +180,7 @@ fn ub_fragment(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
         b.push_str("constant ivec4 *Y;")
     } else {
         gl_inputs(mut b, k)
-        b.push_str("layout(std140) uniform W{ivec4 Y[22];};\n")
+        b.push_str("layout(std140) uniform KEY{ivec4 Y[22];};\n")
     }
     b.push_str(UBT_NAMES)
     if ntex != 0 {
