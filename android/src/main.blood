@@ -109,7 +109,13 @@ fn play(path: str, saves: str, name: str) -> i32 needs { std.Unsafe, gekko.Host,
     if renderer != "software" {
         let programs = "$saves/programs"
         let _ = gekko.Host.make_dir(std.bytes.of_str(programs))
-        if !gekko.gl_start(c, 0, gekko.in_number(cf, "Video_Settings.InternalResolution").to_u32(), if renderer == "exact" { 0 } else { 6 }, std.bytes.of_str(programs)) { Front.say(std.bytes.of_str("This device's OpenGL can't be used, so drawing without it")) }
+        let scale = gekko.in_number(cf, "Video_Settings.InternalResolution").to_u32()
+        let vulkan = gekko.in_text(cf, "Core.GFXBackend") == "Vulkan"
+        let mode: u32 = (if renderer == "exact" { 0u32 } else { 6 }) | (if vulkan { 8 } else { 0 })
+        let ready = gekko.gl_start(c, 0, scale, mode, std.bytes.of_str(programs))
+        if !ready && vulkan && gekko.gl_start(c, 0, scale, mode & 7, std.bytes.of_str(programs)) {
+            Front.say(std.bytes.of_str("This device's Vulkan can't be used, so drawing with OpenGL"))
+        } else if !ready { Front.say(std.bytes.of_str("This device's GPU can't be used, so drawing without it")) }
     }
     if !gekko.gl_alone(c) { gekko.gpu_threads(c, 0) }
     let pads = gekko.Host.zeroed(4096)
@@ -147,9 +153,16 @@ fn play(path: str, saves: str, name: str) -> i32 needs { std.Unsafe, gekko.Host,
         if (ask & gekko.IN_ASK_QUIT) != 0 { break }
         if (ask & gekko.IN_ASK_SETTINGS) != 0 { g.cf = gekko.in_open(saves, id, "") }
         // States have a picture, which is drawn where the window is.
-        if gekko.gl_alone(c) && ask != 0 { gekko.gl_to_window(c, Front.window()) }
+        let drawn = gekko.gl_alone(c) && (ask & ~gekko.IN_ASK_WAIT) != 0
+        let window = if drawn { Front.window() } else { 0 }
+        if drawn { gekko.gl_to_window(c, window) }
         gekko.in_play_keys(mut g, c, ask, gekko.ld64(pads + 48))
-        if gekko.gl_alone(c) && ask != 0 { Front.window_done() }
+        if drawn {
+            // Vulkan let go of the window for that; and the player sees what was loaded, menu or not.
+            gekko.gl_to_window(c, window)
+            if gekko.gl_present(c, 0, 0) { gekko.gl_shown(c) }
+            Front.window_done()
+        }
         for t in g.says { Front.say(std.bytes.of_str(t)) }
         g.says = []
         if (ask & gekko.IN_ASK_CHEATS) != 0 { cheats = read_cheats(codes) }
@@ -192,5 +205,6 @@ fn play(path: str, saves: str, name: str) -> i32 needs { std.Unsafe, gekko.Host,
     gekko.in_leave(mut g, c)
     if gekko.gl_alone(c) { Front.window_done() }
     let _ = gekko.Host.file_write(std.bytes.of_str("$saves/sram.raw"), gekko.save_sram(c))
+    let _ = gekko.vk_close(c)
     0
 }

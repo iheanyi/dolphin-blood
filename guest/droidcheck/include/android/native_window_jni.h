@@ -3,14 +3,16 @@
 #include <jni.h>
 #include <stdint.h>
 #include <time.h>
-typedef struct { int32_t w, h; } ANativeWindow;
+typedef struct ANativeWindow ANativeWindow;
 typedef struct { int32_t width, height, stride, format; void *bits; } ANativeWindow_Buffer;
 enum { WINDOW_FORMAT_RGBX_8888 = 2 };
 static uint32_t no_screen[1024 * 1024];
-static inline ANativeWindow *ANativeWindow_fromSurface(JNIEnv *e, jobject s) { static ANativeWindow w; return &w; }
+static int32_t no_wide, no_high;
+// The number the Vulkan renderer has for a window that shows nothing, too.
+static inline ANativeWindow *ANativeWindow_fromSurface(JNIEnv *e, jobject s) { return (ANativeWindow *)1; }
 static inline void ANativeWindow_release(ANativeWindow *w) {}
-static inline void ANativeWindow_setBuffersGeometry(ANativeWindow *w, int32_t wide, int32_t high, int f) { w->w = wide, w->h = high; }
-static inline int ANativeWindow_lock(ANativeWindow *w, ANativeWindow_Buffer *b, void *r) { *b = (ANativeWindow_Buffer){w->w, w->h, 1024, 2, no_screen}; return w->w > 1024 || w->h > 1024; }
+static inline void ANativeWindow_setBuffersGeometry(ANativeWindow *w, int32_t wide, int32_t high, int f) { no_wide = wide, no_high = high; }
+static inline int ANativeWindow_lock(ANativeWindow *w, ANativeWindow_Buffer *b, void *r) { *b = (ANativeWindow_Buffer){no_wide, no_high, 1024, 2, no_screen}; return no_wide > 1024 || no_high > 1024; }
 static inline void ANativeWindow_unlockAndPost(ANativeWindow *w) {}
 // Linux has this; here a field takes a millisecond.
 #define TIMER_ABSTIME 1

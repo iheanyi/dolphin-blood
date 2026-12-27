@@ -23,6 +23,7 @@ fn in_row(page: str, name: str, values: str, start: str, when: u32, app: u32, ti
 /// `in_apply` below if it is something the machine has to be told. Both apps show it on their own.
 pub fn in_settings() -> Vec<InSetting> { [
     in_row("Graphics", "App.Renderer", "fast=GPU, fast|exact=GPU, exact but slower|software=No GPU", "fast", IN_START, IN_BOTH, "Drawing", "Exact also filters textures as the console does"),
+    in_row("Graphics", "Core.GFXBackend", "Vulkan=Vulkan|OGL=OpenGL", "Vulkan", IN_START, IN_ANDROID, "Drawing through", "The other one is for when something looks wrong"),
     in_row("Graphics", "Video_Settings.InternalResolution", "1=1x, as the console|2=2x|3=3x|4=4x", "2", IN_START, IN_BOTH, "Resolution", "More is sharper and slower"),
     in_row("Sound", "Core.DSPHLE", "True=High level, fast|False=Interpreted, exact but slow", "True", IN_START, IN_BOTH, "Sound processor", ""),
     in_row("System", "Core.SelectedLanguage", "0=English|1=German|2=French|3=Spanish|4=Italian|5=Dutch", "0", IN_START, IN_BOTH, "Language", "Only European games ask for it"),

@@ -30,7 +30,7 @@ class Settings {
 
     Settings(Activity a, Host host, String game) { this.a = a; this.host = host; this.game = game; }
 
-    /** Takes over what versions up to 0.3 kept elsewhere. */
+    /** Takes over what versions up to 0.4 kept elsewhere. */
     static void migrate(Context c) {
         SharedPreferences p = c.getSharedPreferences("GameActivity", 0);
         String[] old = {"graphics", "language", "component", "interpretedSound", "touch"};
@@ -41,9 +41,11 @@ class Settings {
             if (!p.contains(k)) continue;
             some = true;
             if (k.equals("graphics")) {
-                int g = p.getInt(k, 1);
-                Core.set(c, "", "App.Renderer", g == 4 ? "exact" : g == 5 ? "software" : "fast", false);
-                Core.set(c, "", "Video_Settings.InternalResolution", g < 4 ? "" + (g + 1) : g == 4 ? "2" : "1", false);
+                // OpenGL at 1x to 4x, 2x exact, none; Vulkan at 1x to 3x, 1x and 2x exact.
+                int g = Math.max(0, Math.min(10, p.getInt(k, 7)));
+                Core.set(c, "", "App.Renderer", g == 4 || g > 8 ? "exact" : g == 5 ? "software" : "fast", false);
+                Core.set(c, "", "Core.GFXBackend", g < 5 ? "OGL" : "Vulkan", false);
+                Core.set(c, "", "Video_Settings.InternalResolution", "" + new int[] {1, 2, 3, 4, 2, 1, 1, 2, 3, 1, 2}[g], false);
             }
             if (k.equals("language")) Core.set(c, "", "Core.SelectedLanguage", "" + p.getInt(k, 0), false);
             if (k.equals("component")) Core.set(c, "", "Display.ProgressiveScan", p.getBoolean(k, false) ? "True" : "False", false);

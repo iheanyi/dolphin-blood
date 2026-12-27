@@ -6,6 +6,7 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Surface;
 import java.io.File;
+import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
@@ -123,9 +124,14 @@ class Check {
         String s = g.said.poll(60, TimeUnit.SECONDS);
         expect("said", s == null ? "nothing" : s, want);
     }
-    static void game(String path) throws InterruptedException {
+    /** How many colours a BMP file has. */
+    static long colours(String file) throws java.io.IOException {
+        ByteBuffer b = ByteBuffer.wrap(java.nio.file.Files.readAllBytes(new File(file).toPath()));
+        b.position(54);
+        return java.util.stream.IntStream.generate(b::getInt).limit(160 * 120).distinct().count();
+    }
+    static void game(String path) throws Exception {
         String saves = Core.folder(c), base = saves + "/game.dol";
-        Core.set(c, "", "App.Renderer", "software", false);
         Core.set(c, "", "App.StateOnExit", "True", false);
         Core.set(c, "", "App.ResumeOnStart", "True", false);
         GameActivity g = new GameActivity();
@@ -135,9 +141,11 @@ class Check {
         g.keys(1L << 29, 0); says(g, "Saved to slot 1");
         String[][] slots = Core.slots(base);
         expect("the slots", slots.length + slots[0][0] + slots[1][0] + new File(slots[0][2]).length(), "1010" + (54 + 160 * 120 * 4));
+        expect("a picture with something in it", colours(slots[0][2]) > 50, true);
         // With a menu open, as the app's are.
         g.pause(true);
         g.keys(1L << 38, 0); says(g, "Saved to slot 10");
+        expect("another", colours(Core.slots(base)[9][2]) > 50, true);
         g.keys(1L << 19, 0); says(g, "Loaded slot 1");
         g.keys(1L << 17, 0); says(g, "Back to before the state was loaded");
         g.keys(1L << 20, 0); says(g, "Slot 2 is empty");
@@ -157,6 +165,7 @@ class Check {
     }
     static void resume(String path) throws InterruptedException {
         GameActivity g = new GameActivity();
+        g.surface(new Surface());
         g.start(path, Core.folder(c), "game.dol");
         says(g, "Resumed");
         g.stop();
@@ -167,7 +176,8 @@ class Check {
         c = new Context(files);
         new File(Core.folder(c)).mkdirs();
         // A process plays one game, as in the app.
-        if (a.length > 2) resume(a[0]); else { controls(); game(a[0]); }
+        Core.set(c, "", "App.Renderer", a[2], false);
+        if (a.length > 3) resume(a[0]); else { controls(); game(a[0]); }
         System.out.println(bad == 0 ? "ok: " + good + " things" : bad + " wrong");
         System.exit(bad == 0 ? 0 : 1);
     }

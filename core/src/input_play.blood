@@ -218,9 +218,11 @@ pub fn in_resume(mut g: InPlay, c: Cpu) needs { std.Unsafe, Host, Pool } {
 pub fn in_picture(c: Cpu, w: u32, h: u32) -> Vec<u8> needs { std.Unsafe, Host, Pool } {
     if gl_alone(c) {
         let layer = in_layer(c, 0)
+        let uses = in_no_window(c, 0)
         let there = gl_present(c, w.to_i32(), h.to_i32())
         let out = if there { gl_shot(c, w, h) } else { [] }
         let _ = in_layer(c, layer)
+        let _ = in_no_window(c, uses)
         if out.len() != 0 { return out }
     }
     let out: Vec<u8> = [66, 77]
@@ -253,6 +255,17 @@ pub fn in_shot(mut g: InPlay, c: Cpu, w: u32, h: u32) needs { std.Unsafe, Host, 
     while in_there("$base-$n.bmp") { n += 1 }
     let ok = Host.file_write(std.bytes.of_str("$base-$n.bmp"), in_picture(c, w, h)) != 0
     g.says.push(if ok { "Picture written to $base-$n.bmp" } else { "Could not write the picture" })
+}
+/// Vulkan's pictures can't be read while it has a window, so with 0 it lets go of that until the app gives it again. A window
+/// that only stands in for one comes by itself, so that is put off until this is called with the answer.
+fn in_no_window(c: Cpu, uses: u32) -> u32 needs { std.Unsafe, Pool } {
+    let g = get64(c, GL_AT)
+    let v = ld64(g + GL_VK)
+    if v == 0 { return 0 }
+    let old = ld32(v + VKO_USES)
+    if uses == 0 { vk_or_window(g, 0) }
+    st32(v + VKO_USES, if uses == 0 { old & ~VKU_HEADLESS } else { uses })
+    old
 }
 /// Metal only lets a window's pictures be read if it is told before they are made. With 0, tells it and returns the
 /// window's layer; with that, takes it back.
