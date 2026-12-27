@@ -683,7 +683,7 @@ fn gl_vertex_body(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
     } else { b.push_str("vec4 q=vec4(fma(X[0].x,v.x,X[0].y),fma(X[0].z,v.y,X[0].w),fma(X[1].x,v.z,X[1].y),1.0);\n") }
     b.push_str("near=q.z+q.w;far=-q.z;\n")
     // The console's grid is a sixteenth of a pixel off.
-    b.push_str("P=vec4(q.xy*X[2].xy+q.w*(X[2].zw+at.xy-0.0625*part),q.z*X[1].z+q.w*X[1].w,q.w);\n")
+    b.push_str("P=vec4(q.xy*X[2].xy+q.w*(X[2].zw+at.xy-0.0625*part),fma(q.z,X[1].z,q.w*X[1].w),q.w);\n")
     if (w & GLV_SNAP) != 0 { b.push_str("if(q.w>0.0)P.xy=(floor((P.xy/q.w+0.0625)*16.0+0.5)-1.0)*0.0625*q.w;\n") }
     if (w & GLV_SLIP) != 0 { b.push_str("S=vec3(P.xy-(q.xy*X[2].xy+q.w*(X[2].zw+at.xy)),max(abs(q.x),abs(q.y))>q.w||q.z>0.0||near<0.0?1.0:0.0);\n") }
     if (w & GLV_STILL) != 0 {
@@ -707,7 +707,7 @@ fn gl_vertex_body(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
         b.push_str("C$i=k$i;")
         if (w & GLV_SLIP) != 0 { b.push_str("E$i=k$i*P.w;") }
     }
-    if (gl_get(k, GLK_FLAGS) & GLF_LEVEL) != 0 { b.push_str("Z=P.z;") }
+    if gl_sends_depth(k) { b.push_str("Z=P.z;") }
     b.push_str("\n")
     b
 }
@@ -728,10 +728,16 @@ fn gl_vertex_names(mut b: std.bytes.Bytes, k: u64) needs { std.Unsafe } {
 /// - `S`: how far the corner moved to the console's grid, in pixels times w, and 1 if it is outside a clip plane;
 /// - `E0`, `E1`: colours times w. The console varies colours evenly over the screen, or over each piece that
 ///   clipping leaves of a triangle. That is what these are for; for cut triangles C0 and C1 are nearer.
-/// Depth is the hardware's, unless it can't clamp (GLF_LEVEL): then `Z` has it, times w.
+/// Depth is the hardware's, unless `gl_sends_depth`: then `Z` has it, times w.
 /// `gl_pixel_start` turns them into `vz`, `C0`, `C1` and `V0` to `V7` as the rest of the pixel program knows them,
 /// which is also what the program for vertices from the processor gets directly: evenly varying over the screen.
 struct GlVarying { kind: str, name: str }
+/// If the hardware can't clamp depth, or when a program writes it with OpenGL, whose depth from -1 to 1 is half a step
+/// too coarse.
+fn gl_sends_depth(k: u64) -> bool needs { std.Unsafe } {
+    let f = gl_get(k, GLK_FLAGS)
+    (f & GLF_LEVEL) != 0 || (f & (GLF_DEPTH | GLF_METAL)) == GLF_DEPTH
+}
 fn gl_varyings(k: u64) -> Vec<GlVarying> needs { std.Unsafe } {
     let gen = gl_get(k, GLK_GEN)
     let slip = (gl_get(k, GLK_VERT) & GLV_SLIP) != 0
@@ -742,7 +748,7 @@ fn gl_varyings(k: u64) -> Vec<GlVarying> needs { std.Unsafe } {
     }
     for i in 0..gen & 15 { v.push(GlVarying { kind: "vec3", name: "V$i" }) }
     if slip { v.push(GlVarying { kind: "vec3", name: "S" }) }
-    if (gl_get(k, GLK_FLAGS) & GLF_LEVEL) != 0 { v.push(GlVarying { kind: "float", name: "Z" }) }
+    if gl_sends_depth(k) { v.push(GlVarying { kind: "float", name: "Z" }) }
     v
 }
 fn gl_level(v: str, dx: str, dy: str) -> str { "$v+=$dx($v)*e.x+$dy($v)*e.y;" }
@@ -761,7 +767,7 @@ fn gl_pixel_start(k: u64, i: str, p: str, at: str, dx: str, dy: str) -> std.byte
         // Where the corners were differs from where they are by q, which varies evenly.
         b.push_str("vec2 q=${i}S.xy*$at.w,qx=$dx(q),qy=$dy(q);q-=0.005;vec2 e=vec2((1.0-qy.y)*q.x+qy.x*q.y,qx.y*q.x+(1.0-qx.x)*q.y)/((1.0-qx.x)*(1.0-qy.y)-qx.y*qy.x);\n")
     } else { b.push_str("const vec2 e=vec2(-0.0675);\n") }
-    b.push_str("${p}vz=${if (gl_get(k, GLK_FLAGS) & GLF_LEVEL) != 0 { "${i}Z*$at.w" } else { "$at.z*16777216.0" }};${gl_level("${p}vz", dx, dy)}\n")
+    b.push_str("${p}vz=${if gl_sends_depth(k) { "${i}Z*$at.w" } else { "$at.z*16777216.0" }};${gl_level("${p}vz", dx, dy)}\n")
     for n in 0..gen >> 4 & 15 { b.push_str("${p}C$n=${if slip { "${i}S.z==0.0?${i}E$n*$at.w:" } else { "" }}${i}C$n;${gl_level("${p}C$n", dx, dy)}") }
     for n in 0..gen & 15 { b.push_str("${p}V$n=${i}V$n*$at.w;${gl_level("${p}V$n", dx, dy)}") }
     b.push_str("}\n")
