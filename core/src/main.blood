@@ -207,6 +207,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let interp = false
     let lock: u64 = 0
     let rounds: u64 = 0
+    let shapes: u64 = 0
     let seed: u64 = 1
     let told = "" // settings, from --set
     let k: u64 = 0
@@ -223,6 +224,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         }
         if args[k] == "--fuzz" && k + 2 < args.len() {
             rounds = std.num.parse_u64(args[k + 1]) ?? 0
+            seed = std.num.parse_u64(args[k + 2]) ?? 1
+            k += 3
+            continue
+        }
+        if args[k] == "--fuzz-vertices" && k + 2 < args.len() {
+            shapes = std.num.parse_u64(args[k + 1]) ?? 0
             seed = std.num.parse_u64(args[k + 2]) ?? 1
             k += 3
             continue
@@ -484,7 +491,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     if games.len() != 0 { return 0 }
     if in_number(in_run(told), "Core.FallbackRegion") == 2 { pal = true }
     if path == "" || shaders == 9 {
-        std.sys.Stdio.eprintln("usage: gekko [--interp] [--mmu] [--pal] [--component] [--language 0-5] [--set NAME=VALUE]... [--list-settings] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--folder-a DIR] [--folder-b DIR] [--folder-image FILE] [--device NAME VALUE]... [--keys USB,...] [--mic FILE] [--sram FILE] [--import-save FILE.gci]... [--export-saves PREFIX] [--disc2 FILE] [--cheats FILE.ini] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--renderer software|gl|gl-fast|both|vulkan|vulkan-fast|vulkan-both|metal|metal-fast|metal-both|metal-both-fast] [--scale N] [--window W H] [--vertices gpu|cpu] $GL_OPTIONS [--programs DIR] [--shaders wait|general|background|skip] [--shader-threads N] [--warm] [--stalls] [--hash] [--dsp hle|lle] [--resets N] [--about] [--game ID[rREVISION]]... [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
+        std.sys.Stdio.eprintln("usage: gekko [--interp] [--mmu] [--pal] [--component] [--language 0-5] [--set NAME=VALUE]... [--list-settings] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--folder-a DIR] [--folder-b DIR] [--folder-image FILE] [--device NAME VALUE]... [--keys USB,...] [--mic FILE] [--sram FILE] [--import-save FILE.gci]... [--export-saves PREFIX] [--disc2 FILE] [--cheats FILE.ini] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--renderer software|gl|gl-fast|both|vulkan|vulkan-fast|vulkan-both|metal|metal-fast|metal-both|metal-both-fast] [--scale N] [--window W H] [--vertices gpu|cpu] $GL_OPTIONS [--programs DIR] [--shaders wait|general|background|skip] [--shader-threads N] [--warm] [--stalls] [--hash] [--dsp hle|lle] [--resets N] [--about] [--game ID[rREVISION]]... [--lockstep BLOCKS] [--fuzz ROUNDS SEED] [--fuzz-vertices ROUNDS SEED] FILE")
         return 2
     }
     if about {
@@ -569,6 +576,13 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             }
             let began = get(c, H_FRAMES)
             let codes = pg_codes(pg_game_text(c), mine)
+            if shapes != 0 {
+                if sp_loader_check(c, shapes, seed) is .Some(n) {
+                    std.sys.Stdio.eprintln("fuzz ok: $n vertices in $shapes formats")
+                    return 0
+                }
+                return 1
+            }
             if interp {
                 let sound: Vec<u8> = []
                 let heard: u32 = 0

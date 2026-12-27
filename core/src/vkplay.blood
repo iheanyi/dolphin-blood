@@ -9,7 +9,7 @@ const VKC_IMAGE: u32 = 2 // image, size and further levels, where from, size of 
 const VKC_CLEAR: u32 = 3 // x, y, w, h, colour, depth, what
 const VKC_STORE: u32 = 4
 const VKC_REFORMAT: u32 = 5 // to six bits a channel
-const VKC_FETCH: u32 = 6 // 1 colour, 2 depth; x, y, w, h
+const VKC_FETCH: u32 = 6 // 1 colour, 2 depth; x, y, w, h, where to, how much further for depths
 const VKC_UNMARK: u32 = 7
 const VKC_MARKS: u32 = 8
 const VKC_COPY: u32 = 9 // image, x, y, w, h, how
@@ -790,8 +790,8 @@ fn vk_play(v: u64, t: u64, n: u64) needs { std.Unsafe, Pool } {
             }
             VKC_FETCH => {
                 vk_settle(v, t)
-                if (ld32(o) & 1) != 0 { vk_bring_small(v, t, 0, color, 0, x, y, w, h) }
-                if (ld32(o) & 2) != 0 { vk_bring_small(v, t, 1, VKI_DEPTH, 640 * 1024 * 4, x, y, w, h) }
+                if (ld32(o) & 1) != 0 { vk_bring_small(v, t, 0, color, ld32(o + 20).to_u64(), x, y, w, h) }
+                if (ld32(o) & 2) != 0 { vk_bring_small(v, t, 1, VKI_DEPTH, (ld32(o + 20) + ld32(o + 24)).to_u64(), x, y, w, h) }
             }
             VKC_UNMARK => {
                 vk_settle(v, t)

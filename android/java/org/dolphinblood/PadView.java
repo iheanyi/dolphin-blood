@@ -2,6 +2,7 @@ package org.dolphinblood;
 
 import android.graphics.Canvas;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.view.MotionEvent;
 import android.view.View;
 import java.util.Locale;
@@ -148,20 +149,24 @@ class PadView extends View {
     @Override protected void onDraw(Canvas g) {
         if (quiet) return;
         float u = getHeight();
-        edge.setStrokeWidth(u * 0.004f);
+        // Dark around everything white, for bright pictures.
+        label.setShadowLayer(u * 0.006f, 0, 0, seen(0xFF000000));
         label.setColor(seen(0xD0FFFFFF));
         for (Control k : shown) {
             float x = cx(k), y = k.y * u, r = k.r * u;
             boolean lit = editing ? k == chosen : k.pointer >= 0;
             float dx = editing ? 0 : k.dx, dy = editing ? 0 : k.dy;
             fill.setColor(seen(lit ? 0x70FFFFFF : 0x30808080));
-            edge.setColor(seen(0x90FFFFFF));
+            Path shape = new Path();
             if (k.kind == CROSS) {
-                g.drawRoundRect(x - r, y - r / 3, x + r, y + r / 3, r / 8, r / 8, fill);
-                g.drawRoundRect(x - r / 3, y - r, x + r / 3, y + r, r / 8, r / 8, fill);
-                continue;
-            }
-            g.drawCircle(x, y, r, edge);
+                Path bar = new Path();
+                bar.addRoundRect(x - r / 3, y - r, x + r / 3, y + r, r / 8, r / 8, Path.Direction.CW);
+                shape.addRoundRect(x - r, y - r / 3, x + r, y + r / 3, r / 8, r / 8, Path.Direction.CW);
+                shape.op(bar, Path.Op.UNION);
+            } else shape.addCircle(x, y, r, Path.Direction.CW);
+            edge.setStrokeWidth(u * 0.010f); edge.setColor(seen(0x60000000)); g.drawPath(shape, edge);
+            edge.setStrokeWidth(u * 0.004f); edge.setColor(seen(0x90FFFFFF)); g.drawPath(shape, edge);
+            if (k.kind == CROSS) { g.drawPath(shape, fill); continue; }
             if (k.kind == STICK) g.drawCircle(x + dx * r, y + dy * r, r * 0.55f, fill); else g.drawCircle(x, y, r, fill);
             label.setTextSize(k.name.length() > 1 ? r * 0.55f : r * 0.9f);
             g.drawText(k.name, x + (k.kind == STICK ? dx * r : 0), y + (k.kind == STICK ? dy * r : 0) + label.getTextSize() * 0.36f, label);

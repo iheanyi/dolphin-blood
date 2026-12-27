@@ -89,6 +89,7 @@ const VKU_EXACT: u32 = 8 // queries count pixels
 const VKU_HEADLESS: u32 = 16 // presents to a surface that shows nothing
 const VKU_ASIDE: u32 = 32 // passes can leave the depths alone
 
+const VK_BACK: u64 = 640 * 1024 * 8 // for reading back, before the room for `glpeek.blood`
 const VK_SLOTS: u64 = 4
 const VKS_SIZE: u64 = 0x800
 const VKS_FENCE: u64 = 0
@@ -613,8 +614,8 @@ fn vk_objects(v: u64, t: u64) -> bool needs { std.Unsafe, Host, Pool } {
         st64(s + VKS_LIST, Host.zeroed(VK_LIST))
         if ld64(s + VKS_LIST) == 0 { return false }
     }
-    if !vk_buffer(v, t, v + VKO_BACK, 640 * 1024 * 8, 2, [14, 10, 6]) { return false }
-    st64(v + VKO_BACK + 24, 640 * 1024 * 8)
+    if !vk_buffer(v, t, v + VKO_BACK, VK_BACK + PK_ROOM, 2, [14, 10, 6]) { return false }
+    st64(v + VKO_BACK + 24, VK_BACK + PK_ROOM)
     // What the driver made of our shaders before, if it is the same driver.
     let old: Vec<u8> = []
     if ld8(v + VKO_DIR) != 0 { old = read_file("${vk_read(v + VKO_DIR)}/vulkan.cache") }

@@ -255,6 +255,17 @@ if sys.platform == 'darwin':
         near_dolphin = sum(got.get(k) in (sw[k], metal[k]) for k in sw)
         report('framebuffer access, ' + r, len(sw) == 236 and not bad and near_dolphin == 222, f"{len(bad)} differ from the software renderer {bad[:6]}, {near_dolphin} are one of Dolphin's answers")
 
+# Reads between draws, copies, clears and writes in random order. Metal and Vulkan ask for squares before the game reads
+# them, which must not show. Fast OpenGL leaves depths to the hardware, whose range from -1 to 1 rounds a fraction of a
+# step to the nearest where the console cuts it off: those (from d8000) may be one higher.
+def reads(how): return bench(run('--fields', 3000, '--renderer', how, dol('peektest.dol')))
+want = reads('software')
+for r in ['gl', 'gl-fast', 'vulkan-fast'] + (['metal', 'metal-fast'] if sys.platform == 'darwin' else []):
+    got = reads(r)
+    above = [k for k in want if r == 'gl-fast' and k >= 'd8000' and got.get(k) == want[k] + 1]
+    bad = [k for k in want if want[k] != got.get(k) and k not in above]
+    report('framebuffer read ahead of time, ' + r, len(want) == 6550 and not bad, f'{len(want)} results, {len(bad)} differ from the software renderer {bad[:6]}, {len(above)} depths are a step higher')
+
 # Every scene of the graphics test drawn by both renderers and compared at each copy, five to a scene. A scene
 # is close if under 1% of the pixels are more than 8 of 255 off, and 256 steps in depth. Bit 0 of the note
 # marks programs using what the pixel drawn before left behind, bit 1 mipmaps after those of one pixel: a GPU
@@ -410,6 +421,8 @@ t = run('--lockstep', 100000, dol('bench.dol'))
 report('translator against interpreter', 'ok' in t.lower() and 'mismatch' not in t.lower(), t.strip().splitlines()[-1][:120])
 t = run('--fuzz', 1000, 7, dol('bench.dol'))
 report('random instructions', 'fuzz ok' in t, t.strip().splitlines()[-1][:120])
+t = run('--fuzz-vertices', 20000, 3, dol('bench.dol'))
+report('random vertices', 'fuzz ok' in t, t.strip().splitlines()[-1][:120])
 t = run('--cheats', dol('pgtest.ini'), '--fuzz', 3000, 7, dol('bench.dol'))
 report('random instructions, FPSCR in full', 'fuzz ok' in t, t.strip().splitlines()[-1][:120])
 t = run('--mmu', '--fuzz', 10000, 5, dol('bench.dol'))

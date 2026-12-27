@@ -145,7 +145,7 @@ fn mtl_open(g: u64, scale: u32, dir: [u8]) -> u32 needs { std.Unsafe, Host, Pool
     // 0x100: nothing here overlaps, so Metal needn't watch for it. 1: the processor only writes.
     st64(m + MT_RING, Pool.mtl_new_buffer(d, MT_RING_SIZE, 0x101))
     st64(m + MT_RINGP, Pool.mtl_contents(mtl_at(m, MT_RING)))
-    st64(m + MT_BACK, Pool.mtl_new_buffer(d, MT_BACK_SIZE, 0))
+    st64(m + MT_BACK, Pool.mtl_new_buffer(d, MT_BACK_SIZE + PK_ROOM, 0))
     st64(m + MT_BACKP, Pool.mtl_contents(mtl_at(m, MT_BACK)))
     st64(m + MT_COUNTS, Pool.mtl_new_buffer(d, MT_COUNT_ROOM.to_u64() * 8, 0))
     st64(m + MT_COUNTSP, Pool.mtl_contents(mtl_at(m, MT_COUNTS)))
@@ -779,8 +779,8 @@ fn mtl_store(g: u64, color: u64, depth: u64, six: u32) needs { std.Unsafe, Pool 
     mtl_cover(m, MTP_LOAD, 7, 0, 0, EFB_W, EFB_H, mtl_floats([ld32(m + MT_SCALE), six, 0, 0, 0, 0, 0, 0], [0.0; 4]), at)
 }
 
-/// Runs kernel `k` on a `w` by `h` grid with textures `t0` and `t1`; it writes to what the GPU hands back.
-fn mtl_compute(m: u64, k: u32, t0: u64, t1: u64, w: u32, h: u32, settings: [u32; 12]) needs { std.Unsafe, Pool } {
+/// Runs kernel `k` on a `w` by `h` grid with textures `t0` and `t1`; it writes to place `at` of what the GPU hands back.
+fn mtl_compute(m: u64, k: u32, t0: u64, t1: u64, w: u32, h: u32, settings: [u32; 12], at: u64) needs { std.Unsafe, Pool } {
     mtl_end(m)
     let b = mtl_buffer(m)
     let pool = Pool.mtl_pool()
@@ -788,25 +788,31 @@ fn mtl_compute(m: u64, k: u32, t0: u64, t1: u64, w: u32, h: u32, settings: [u32;
     Pool.mtl_set_kernel(e, mtl_small(m, k))
     Pool.mtl_kernel_texture(e, t0, 0)
     if t1 != 0 { Pool.mtl_kernel_texture(e, t1, 1) }
-    Pool.mtl_kernel_buffer(e, ld64(m + MT_BACK), 0, 0)
+    Pool.mtl_kernel_buffer(e, ld64(m + MT_BACK), at, 0)
     Pool.mtl_kernel_bytes(e, settings, 48, 2)
     Pool.mtl_dispatch(e, MtlGrid { w: w.to_u64(), h: h.to_u64(), d: 1 }, MtlGrid { w: 16, h: 16, d: 1 })
     Pool.mtl_end_encoding(e)
     Pool.mtl_unpool(pool)
 }
+/// Has the GPU write a rectangle of the framebuffer to place `at` of what it hands back: colours, and depths `gap` further.
+@overflow(wrap)
+fn mtl_ask(m: u64, six: u32, x: i32, y: i32, w: i32, h: i32, at: u64, gap: u64) needs { std.Unsafe, Pool } {
+    // A clear that waits for the next pass has to happen first.
+    if (ld32(m + MT_CLEAR) & 1) != 0 { let _ = mtl_pass(m, false) }
+    mtl_compute(m, MTP_FETCH, ld64(m + MT_COLOR), ld64(m + MT_DEPTH), w.to_u32(), h.to_u32(), mtl_floats([ld32(m + MT_SCALE), six, x.to_u32(), y.to_u32(), w.to_u32(), (gap / 4).to_u32(), 0, 0], [0.0; 4]), at)
+}
+/// Copies such a rectangle at `from` to the array `to`.
+@overflow(wrap)
+fn mtl_take(to: u64, from: u64, x: i32, y: i32, w: i32, h: i32) needs { std.Unsafe } { for j in 0..h.to_u64() { blit(to + ((y.to_u64() + j) * 640 + x.to_u64()) * 4, from + j * w.to_u64() * 4, w.to_u32() * 4) } }
 /// Writes a rectangle of the framebuffer to the arrays. As `gl_fetch`.
 @overflow(wrap)
 fn mtl_fetch(g: u64, color: u64, depth: u64, six: u32, x: i32, y: i32, w: i32, h: i32) needs { std.Unsafe, Pool } {
     let m = ld64(g + GL_METAL)
-    // A clear that waits for the next pass has to happen first.
-    if (ld32(m + MT_CLEAR) & 1) != 0 { let _ = mtl_pass(m, false) }
-    mtl_compute(m, MTP_FETCH, ld64(m + MT_COLOR), ld64(m + MT_DEPTH), w.to_u32(), h.to_u32(), mtl_floats([ld32(m + MT_SCALE), six, x.to_u32(), y.to_u32(), w.to_u32(), (w * h).to_u32(), 0, 0], [0.0; 4]))
+    let gap = (w * h).to_u64() * 4
+    mtl_ask(m, six, x, y, w, h, 0, gap)
     mtl_finish(m)
-    let from = ld64(m + MT_BACKP)
-    for to in [color, depth] {
-        if to != 0 { for j in 0..h.to_u64() { blit(to + ((y.to_u64() + j) * 640 + x.to_u64()) * 4, from + j * w.to_u64() * 4, w.to_u32() * 4) } }
-        from += (w * h).to_u64() * 4
-    }
+    if color != 0 { mtl_take(color, ld64(m + MT_BACKP), x, y, w, h) }
+    if depth != 0 { mtl_take(depth, ld64(m + MT_BACKP) + gap, x, y, w, h) }
 }
 
 // ---- Copies that stay here ------------------------------------------------------------------------------
@@ -859,7 +865,7 @@ fn mtl_grab(g: u64, n: u32, to: u64) needs { std.Unsafe, Pool } {
     let s = ld32(m + MT_SCALE)
     let w = ld32(i + 8) / s
     let h = ld32(i + 12) / s
-    mtl_compute(m, MTP_GRAB, ld64(i), 0, w, h, mtl_floats([s, w, 0, 0, 0, 0, 0, 0], [0.0; 4]))
+    mtl_compute(m, MTP_GRAB, ld64(i), 0, w, h, mtl_floats([s, w, 0, 0, 0, 0, 0, 0], [0.0; 4]), 0)
     mtl_finish(m)
     blit(to, ld64(m + MT_BACKP), w * h * 4)
 }
@@ -906,7 +912,7 @@ fn mtl_box(g: u64, to: u64) needs { std.Unsafe, Pool } {
         let s = ld32(m + MT_SCALE)
         mtl_finish(m)
         for k in 0..4u64 { st32(ld64(m + MT_BACKP) + k * 4, none[k]) }
-        mtl_compute(m, MTP_BOX, ld64(m + MT_MARKS), 0, EFB_W.to_u32() * s, EFB_H.to_u32() * s, mtl_floats([s, 0, 0, 0, 0, 0, 0, 0], [0.0; 4]))
+        mtl_compute(m, MTP_BOX, ld64(m + MT_MARKS), 0, EFB_W.to_u32() * s, EFB_H.to_u32() * s, mtl_floats([s, 0, 0, 0, 0, 0, 0, 0], [0.0; 4]), 0)
         mtl_finish(m)
     }
     for k in 0..4u64 { st32(to + k * 4, if empty { none[k] } else { ld32(ld64(m + MT_BACKP) + k * 4) }) }
