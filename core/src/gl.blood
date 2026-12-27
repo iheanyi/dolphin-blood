@@ -143,6 +143,9 @@ pub fn gl_start(c: Cpu, how: u32, scale: u32, mode: u32, dir: [u8]) -> bool need
     let hard = (caps & GLC_HARD) != 0 && ours
     st32(g + GL_HARD, if hard { 1 } else { 0 })
     log_line("drawing with ${if (mode & 8) != 0 { "Vulkan" } else if mtl_on(g) { "Metal" } else { "OpenGL" }} at ${ld32(g + GL_SCALE)}x, vertices on the ${if hard { "GPU" } else if ours { "processor, since the GPU can't" } else { "processor" }}${if (mode & 8) != 0 && ld64(ld64(g + GL_VK) + VKO_SLOTS + VKS_CLOCK) == 0 { "; this GPU has no clock to time it by" } else { "" }}")
+    stf(g + GL_WIDE_W, 1.0)
+    stf(g + GL_WIDE_H, 1.0)
+    stf(g + GL_WINDOW, 4.0f32 / 3.0f32)
     put64(c, GL_AT, g)
     gx_dirty(c)
     true
@@ -760,6 +763,7 @@ fn gl_copy(c: Cpu, v: u32, left: i32, top: i32, right: i32, bottom: i32, stride:
     let screen = (v >> 14 & 1) != 0
     gl_flush(c)
     let old = ld32(g + GL_BOXING)
+    if screen { gl_wide_frame(c, g) }
     if screen && old != 0 {
         st32(g + GL_BOXING, old - 1)
         if old == 1 { gx_dirty(c) }

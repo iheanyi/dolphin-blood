@@ -7,6 +7,8 @@ const GL_SHARPEST: u64 = 0x330 // the most GLS_SHARP this GPU can do
 
 pub const GLS_FILTER: u32 = 0 // 0 as the game says, 1 nearest, 2 linear
 pub const GLS_SHARP: u32 = 1 // anisotropic filtering: 1, 2, 3 or 4 for up to 2, 4, 8 or 16 samples
+pub const GLS_ASPECT: u32 = 2 // shape of the picture: 0 4:3, 1 what the game seems made for, 2 16:9, 3 the window's
+pub const GLS_WIDE: u32 = 3 // 1 to show more of the world where the picture is wider than the game's, not stretch it
 
 @inline(always) @overflow(wrap) fn gl_setting(g: u64, which: u32) -> u32 needs { std.Unsafe } { ld32(g + GL_SETS + which.to_u64() * 4) }
 
@@ -35,10 +37,17 @@ pub fn gl_option(name: str, value: str) -> Option<(u32, u32)> {
             "16" => 4,
             _ => 0,
         })),
+        "--aspect" => .Some((GLS_ASPECT, match value {
+            "auto" => 1u32,
+            "16:9" => 2,
+            "stretch" => 3,
+            _ => 0,
+        })),
+        "--widescreen-hack" => .Some((GLS_WIDE, if value == "on" { 1 } else { 0 })),
         _ => .None,
     }
 }
-pub const GL_OPTIONS: str = "[--filter game|nearest|linear] [--anisotropy 1|2|4|8|16]"
+pub const GL_OPTIONS: str = "[--filter game|nearest|linear] [--anisotropy 1|2|4|8|16] [--aspect 4:3|auto|16:9|stretch] [--widescreen-hack on|off]"
 
 /// How a unit filters, as in the key: the game's `mode` register changed by the settings. `can` is whether
 /// the hardware does the filtering. From `GetSamplerState` in Dolphin's TextureCacheBase.cpp.

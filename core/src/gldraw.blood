@@ -958,8 +958,8 @@ fn glx_show_start(g: u64, wide: i32, high: i32) -> i32 needs { std.Unsafe, Pool 
         st32(d + GLD_WIN_FBO, glx_new_framebuffer(d, glx_new_texture(d, GLE_RGBA8, w, h, GLE_RGBA, GLE_BYTE), 0))
         glx_forget(d)
     }
-    let ww = if w * 3 > h * 4 { h * 4 / 3 } else { w }
-    let wh = if w * 3 > h * 4 { h } else { w * 3 / 4 }
+    stf(g + GL_WINDOW, w.to_f32() / h.to_f32())
+    let (ww, wh) = gl_frame(ldf(g + GL_SHAPE), w, h)
     for q in [(0u64, (w - ww) / 2), (4, (h - wh) / 2), (8, ww), (12, wh)] { st32(d + GLD_WIN + q.0, q.1.to_u32()) }
     glx_quiet(d)
     glx2(d, GLX_BIND_FRAMEBUFFER, GLE_FRAMEBUFFER, ld32(d + GLD_WIN_FBO))

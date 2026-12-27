@@ -1,4 +1,4 @@
-/// Desktop front end: `desktop [--pal] [--renderer metal-fast|metal|gl-fast|gl|software] [--scale N] [--vertices gpu|cpu] [--filter game|nearest|linear] [--anisotropy 1|2|4|8|16] [--threads N] [--saves DIR] [--no-splash] [--language 0-5] [--component] [--dsp hle|lle] [--import-save FILE.gci]... [--export-saves DIR] [--shot FILE.bmp FIELD] FILE`
+/// Desktop front end: `desktop [--pal] [--renderer metal-fast|metal|gl-fast|gl|software] [--scale N] [--vertices gpu|cpu] [--filter game|nearest|linear] [--anisotropy 1|2|4|8|16] [--aspect 4:3|auto|16:9|stretch] [--widescreen-hack on|off] [--threads N] [--saves DIR] [--no-splash] [--language 0-5] [--component] [--dsp hle|lle] [--import-save FILE.gci]... [--export-saves DIR] [--shot FILE.bmp FIELD] FILE`
 ///
 /// Keys: arrows = stick, X = A, Z = B, S = X, A = Y, Return = Start, Q/W = L/R, D = Z,
 /// I/J/K/L = D-pad. F5 saves the machine's state and F7 goes back to it, F9 presses the console's
@@ -121,7 +121,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     }
     let moves = o.imports.len() != 0 || o.exports != ""
     if o.path == "" && !moves {
-        std.sys.Stdio.eprintln("usage: desktop [--pal] [--renderer metal-fast|metal|gl-fast|gl|software] [--scale N] [--vertices gpu|cpu] [--filter game|nearest|linear] [--anisotropy 1|2|4|8|16] [--threads N] [--saves DIR] [--no-splash] [--language 0-5] [--component] [--dsp hle|lle] [--import-save FILE.gci]... [--export-saves DIR] [--shot FILE.bmp FIELD] FILE")
+        std.sys.Stdio.eprintln("usage: desktop [--pal] [--renderer metal-fast|metal|gl-fast|gl|software] [--scale N] [--vertices gpu|cpu] [--filter game|nearest|linear] [--anisotropy 1|2|4|8|16] [--aspect 4:3|auto|16:9|stretch] [--widescreen-hack on|off] [--threads N] [--saves DIR] [--no-splash] [--language 0-5] [--component] [--dsp hle|lle] [--import-save FILE.gci]... [--export-saves DIR] [--shot FILE.bmp FIELD] FILE")
         return 2
     }
     provide { std.Unsafe } {

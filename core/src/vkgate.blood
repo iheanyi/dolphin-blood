@@ -458,7 +458,8 @@ fn vk_or_show_start(g: u64, w: i32, h: i32) -> i32 needs { std.Unsafe, Pool } {
     if v == 0 { return mtl_via_show_start(g, w, h) }
     if vk_has(v, VKU_HEADLESS) { vk_or_window(g, 1) }
     if ld64(v + VKO_SURFACE) == 0 && (w <= 0 || h <= 0) { return 0 }
-    vk_do_note(v, VKC_START, [std.num.max(w, 0).to_u32(), std.num.max(h, 0).to_u32()])
+    if ldf(v + VKO_ACROSS) > 0.0f32 { stf(g + GL_WINDOW, ldf(v + VKO_ACROSS)) }
+    vk_do_note(v, VKC_START, [std.num.max(w, 0).to_u32(), std.num.max(h, 0).to_u32(), ld32(g + GL_SHAPE)])
     1
 }
 fn vk_or_show(g: u64, n: u32, top: i32, bottom: i32, of: i32) needs { std.Unsafe, Pool } {

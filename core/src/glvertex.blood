@@ -295,6 +295,13 @@ fn gl_collect(c: Cpu, k: u64, to: u64) -> u32 needs { std.Unsafe } {
     let s = gl_slots(k)
     // Projection, then the depth range and the viewport.
     for i in 0..6u32 { st32(to + (i * 4).to_u64(), xf(c, 0x1020 + i)) }
+    if (w & GLV_PERSP) != 0 {
+        let (across, down) = gl_widen(c)
+        for i in 0..2u64 {
+            stf(to + i * 4, ldf(to + i * 4) * across)
+            stf(to + 8 + i * 4, ldf(to + 8 + i * 4) * down)
+        }
+    }
     st32(to + 24, xf(c, 0x101C))
     st32(to + 28, xf(c, 0x101F))
     st64(to + 32, ld64(c.st + G_XF + 0x101A * 4))
@@ -424,6 +431,7 @@ fn gl_window(c: Cpu, n: u64) needs { std.Unsafe } {
 fn gl_vertices(c: Cpu, prim: u32, vat: u32, p: u64, n: u32, size: u32) -> bool needs { std.Unsafe, Pool } {
     let g = get64(c, GL_AT)
     let why = gl_why(c, g, prim, n, size)
+    if gl_wide_asked(g) { gl_wide_count(c, g, prim, n) }
     if why == 0 {
         if ld32(g + GL_FORMED) == 0 { gl_form(c, g, vat) }
         if ld32(g + GL_CROWDED) != 0 { why = 6 }

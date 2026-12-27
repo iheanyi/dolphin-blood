@@ -58,6 +58,7 @@ const VKO_MINE: u64 = 0x180 // pictures compared: where, how many
 const VKO_POSTED: u64 = 0x200 // u64 slots handed over
 const VKO_DONE: u64 = 0x280 // u64 slots recorded
 const VKO_RETIRED: u64 = 0x300 // u64 slots the GPU has finished
+const VKO_ACROSS: u64 = 0x318 // f32: width of the window over its height, once known
 const VKO_SHARPEST: u64 = 0x314 // u32: power of two of samples an anisotropic sampler may take
 const VKO_DIR: u64 = 0x400
 const VKO_REC: u64 = 0x800 // what vkplay.blood remembers

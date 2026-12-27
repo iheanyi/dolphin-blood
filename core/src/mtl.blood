@@ -948,9 +948,8 @@ fn mtl_show_start(g: u64, w: i32, h: i32) -> i32 needs { std.Unsafe, Pool } {
         }
         to = ld64(m + MT_PICTURE)
     }
-    let wide = w * 3 > h * 4
-    let pw = if wide { h * 4 / 3 } else { w }
-    let ph = if wide { h } else { w * 3 / 4 }
+    stf(g + GL_WINDOW, w.to_f32() / h.to_f32())
+    let (pw, ph) = gl_frame(ldf(g + GL_SHAPE), w, h)
     let numbers = [(w - pw) / 2, (h - ph) / 2, pw, ph, w, h]
     for k in 0..6u64 { st32(v + k * 4, numbers[k].to_u32()) }
     mtl_end(m)

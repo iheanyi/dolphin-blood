@@ -1,0 +1,106 @@
+/// The shape of the picture in the window, and showing more of a game's world in a wide one. After Dolphin's
+/// Widescreen.cpp, Present.cpp and VideoInterface.cpp.
+namespace gekko
+
+// In the hardware renderer's block.
+const GL_WIDE_W: u64 = 0x300 // f32: what the widescreen hack multiplies projections by, across and down
+const GL_WIDE_H: u64 = 0x304
+const GL_SHAPE: u64 = 0x308 // f32: width of the picture over its height; 0 for 4:3, less for the window's
+const GL_WINDOW: u64 = 0x30C // f32: that of the window when it last showed something
+const GL_IS_WIDE: u64 = 0x310 // u32: the game's picture is meant for a wide screen
+const GL_WAS_FLAT_WIDE: u64 = 0x314 // u32: and its flat drawings were, in the picture before
+const GL_SEEN: u64 = 0x318 // u32 x 4: vertices drawn for a normal and for a wide screen, in depth and flat
+
+const GLW_STRETCH: u32 = 3
+
+/// Counts a draw of `n` vertices by whether its projection is for a screen of 4:3 or of 16:9 squeezed into that.
+@overflow(wrap)
+fn gl_wide_count(c: Cpu, g: u64, prim: u32, n: u32) needs { std.Unsafe } {
+    let ratio = std.f32.abs(xff(c, 0x1022) / xff(c, 0x1020) / (xff(c, 0x101A) / xff(c, 0x101B)))
+    // PAL and NTSC stray from square pixels by 9%, one to each side.
+    let slop = 0.11f32
+    let wide = std.f32.abs(ratio - 4.0f32 / 3.0f32) < slop
+    if !wide && !(std.f32.abs(ratio - 1.0f32) < slop) { return }
+    let corners = match prim {
+        0 | 1 => n / 4 * 6,
+        2 => n / 3 * 3,
+        3 | 4 => if n < 3 { 0 } else { (n - 2) * 3 },
+        5 => n / 2 * 2,
+        6 => if n < 2 { 0 } else { (n - 1) * 2 },
+        _ => n,
+    }
+    let o = g + GL_SEEN + (if xf(c, 0x1026) != 0 { 8 } else { 0 }) + (if wide { 4 } else { 0 })
+    st32(o, ld32(o) + corners)
+}
+/// Whether something depends on the game's own shape.
+@inline(always) fn gl_wide_asked(g: u64) -> bool needs { std.Unsafe } { gl_setting(g, GLS_ASPECT) == 1 || gl_setting(g, GLS_WIDE) != 0 }
+
+/// Judges the picture that is finished by what was drawn in it, and sets things up for the next one.
+@overflow(wrap)
+fn gl_wide_frame(c: Cpu, g: u64) needs { std.Unsafe } {
+    let aspect = gl_setting(g, GLS_ASPECT)
+    let hack = gl_setting(g, GLS_WIDE) != 0
+    if gl_wide_asked(g) {
+        let n = [ld32(g + GL_SEEN), ld32(g + GL_SEEN + 4), ld32(g + GL_SEEN + 8), ld32(g + GL_SEEN + 12)]
+        // A game seldom changes its shape, so it takes a clear majority.
+        let flat_wide = n[3] > n[2] * 3
+        let deep = n[0] > n[1] * 3
+        if n[1] > n[0] * 3 || flat_wide {
+            st32(g + GL_IS_WIDE, 1)
+        } else if deep || n[2] > n[3] * 3 {
+            // Many wide games draw flat things for 4:3, which then says nothing about the rest.
+            if deep || ld32(g + GL_WAS_FLAT_WIDE) != 0 { st32(g + GL_IS_WIDE, 0) }
+        }
+        st32(g + GL_WAS_FLAT_WIDE, if flat_wide { 1 } else { 0 })
+    }
+    for k in 0..4u64 { st32(g + GL_SEEN + k * 4, 0) }
+    let tv = vi_shape(c)
+    // Without the hack, a shape that was asked for is taken to be the game's.
+    let own = if ld32(g + GL_IS_WIDE) != 0 { tv * 4.0f32 / 3.0f32 } else { tv }
+    let shape = match aspect {
+        0 => 0.0f32,
+        1 => own,
+        2 => tv * 4.0f32 / 3.0f32,
+        _ => -1.0f32,
+    }
+    stf(g + GL_SHAPE, shape)
+    let across = 1.0f32
+    let down = 1.0f32
+    if hack && aspect != 0 {
+        let adjust = own / (if shape < 0.0f32 { ldf(g + GL_WINDOW) } else { shape })
+        if adjust > 1.0f32 { down = 1.0f32 / adjust } else if adjust > 0.0f32 { across = adjust }
+    }
+    if across != ldf(g + GL_WIDE_W) || down != ldf(g + GL_WIDE_H) {
+        stf(g + GL_WIDE_W, across)
+        stf(g + GL_WIDE_H, down)
+        st32(g + GL_MOVED, 1)
+        gx_dirty(c)
+    }
+}
+/// What to multiply projections in depth by, across and down.
+@inline(always)
+fn gl_widen(c: Cpu) -> (f32, f32) needs { std.Unsafe } {
+    let g = get64(c, GL_AT)
+    if g == 0 { (1.0f32, 1.0f32) } else { (ldf(g + GL_WIDE_W), ldf(g + GL_WIDE_H)) }
+}
+
+/// Size of the picture in a window of `w` by `h` pixels, for GL_SHAPE's number.
+@overflow(wrap)
+fn gl_frame(shape: f32, w: i32, h: i32) -> (i32, i32) {
+    if shape < 0.0f32 { return (w, h) }
+    if shape == 0.0f32 { return if w * 3 > h * 4 { (h * 4 / 3, h) } else { (w, w * 3 / 4) } }
+    let across = (h.to_f32() * shape + 0.5f32).to_i32()
+    if across <= w { (across, h) } else { (w, std.num.min((w.to_f32() / shape + 0.5f32).to_i32(), h)) }
+}
+
+/// Width over height of what the console sends to a 4:3 television, which it never fills entirely.
+@overflow(wrap)
+fn vi_shape(c: Cpu) -> f32 needs { std.Unsafe } {
+    let line = (r32(c, 0x2004) & 0x3FF).to_f32()
+    let h = r32(c, 0x2008)
+    let across = (line + (h >> 17 & 0x3FF).to_f32() - (h >> 7 & 0x3FF).to_f32()) / (line * 2.0f32)
+    let down = (r16(c, 0x2000) >> 4 & 0x3FF).to_f32() * 2.0f32 / even_lines(c).to_f32()
+    let pal = (r16(c, 0x2002) >> 8 & 3) == 1
+    let ratio = across * (if pal { 64.0f32 / 52.0f32 } else { 63.555555f32 / 52.655555f32 }) / (down * (if pal { 625.0f32 / 576.0f32 } else { 525.0f32 / 486.0f32 }))
+    if ratio > 0.1f32 && ratio < 10.0f32 { ratio * 4.0f32 / 3.0f32 } else { 4.0f32 / 3.0f32 }
+}

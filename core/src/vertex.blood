@@ -436,8 +436,9 @@ fn sp_place(c: Cpu, o: u64, p: u64, lo: u32, a: SpAttr) -> bool needs { std.Unsa
     let p4 = xff(c, 0x1024)
     let p5 = xff(c, 0x1025)
     if xf(c, 0x1026) == 0 {
-        stf(o + V_PJ, fma(p0, mv.x, p1 * mv.z))
-        stf(o + V_PJ + 4, fma(p2, mv.y, p3 * mv.z))
+        let (across, down) = gl_widen(c)
+        stf(o + V_PJ, fma(p0 * across, mv.x, p1 * across * mv.z))
+        stf(o + V_PJ + 4, fma(p2 * down, mv.y, p3 * down * mv.z))
         stf(o + V_PJ + 8, fma(p4, mv.z, p5) * (1.0f32 - 0.0000001f32))
         stf(o + V_PJ + 12, 0.0f32 - mv.z)
     } else {

@@ -3,6 +3,8 @@
 //   1 the same slopes, all as `--filter nearest` should make them
 //   2 the same slopes, all as `--filter linear` should make them
 //   3 a floor to the horizon, for anisotropic filtering
+//   4 a floor and a flat sign, made for a screen of 4:3
+//   5 the same made for 16:9
 #include <gccore.h>
 #include <malloc.h>
 #include <string.h>
@@ -52,15 +54,22 @@ static void use(int min, int mag) {
   GX_LoadTexObj(&t, GX_TEXMAP0);
 }
 // A plane that goes from the bottom near the viewer to the horizon.
-static void slope(int x, int y, int w, int h, float turn, float far, float times) {
+static void slope(int x, int y, int w, int h, float shape, float turn, float far, float times) {
   GX_SetViewport(x, y, w, h, 0, 1); GX_SetScissor(x, y, w, h);
-  Mtx44 p; guPerspective(p, 60, (float)w / h, 0.5f, 200); GX_LoadProjectionMtx(p, GX_PERSPECTIVE);
+  Mtx44 p; guPerspective(p, 60, shape, 0.5f, 200); GX_LoadProjectionMtx(p, GX_PERSPECTIVE);
   Mtx m, r; guMtxRotDeg(r, 'z', turn); guMtxTrans(m, 0, -1, 0); guMtxConcat(r, m, m); GX_LoadPosMtxImm(m, GX_PNMTX0);
   GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
   GX_Position3f32(-far, 0, -far); GX_TexCoord2f32(-times, times);
   GX_Position3f32(far, 0, -far); GX_TexCoord2f32(times, times);
   GX_Position3f32(far, 0, -0.6f); GX_TexCoord2f32(times, 0);
   GX_Position3f32(-far, 0, -0.6f); GX_TexCoord2f32(-times, 0);
+  GX_End();
+}
+static void sign(void) {
+  Mtx44 p; guOrtho(p, 0, 480, 0, 640, 0, 10); GX_LoadProjectionMtx(p, GX_ORTHOGRAPHIC);
+  Mtx m; guMtxIdentity(m); GX_LoadPosMtxImm(m, GX_PNMTX0);
+  GX_Begin(GX_QUADS, GX_VTXFMT0, 4);
+  for (int k = 0; k < 4; k++) { int r = k == 1 || k == 2, b = k > 1; GX_Position3f32(40 + r * 96, 40 + b * 96, -1); GX_TexCoord2f32(r, b); }
   GX_End();
 }
 
@@ -83,7 +92,7 @@ int main(void) {
   image = memalign(32, SIZE * SIZE * 6);
   paint();
   GX_CopyDisp(fb, GX_TRUE);
-  for (int field = 0; field < 160; field++) {
+  for (int field = 0; field < 240; field++) {
     int scene = field / 40;
     if (scene < 3) {
       for (int k = 0; k < 12; k++) {
@@ -91,11 +100,12 @@ int main(void) {
         if (scene == 1) min = mips ? GX_NEAR_MIP_NEAR : GX_NEAR, mag = GX_NEAR;
         if (scene == 2) min = mips ? GX_LIN_MIP_LIN : GX_LINEAR, mag = GX_LINEAR;
         use(min, mag);
-        slope(k % 4 * 160, k / 4 * 160, 160, 160, k * 9 - 50, 20, 8);
+        slope(k % 4 * 160, k / 4 * 160, 160, 160, 1, k * 9 - 50, 20, 8);
       }
     } else {
       use(GX_LIN_MIP_LIN, GX_LINEAR);
-      slope(0, 0, 640, 480, 20, 60, 24);
+      slope(0, 0, 640, 480, scene == 5 ? 16 / 9.f : 4 / 3.f, 20, 60, 24);
+      if (scene > 3) sign();
     }
     GX_DrawDone();
     GX_CopyDisp(fb, GX_TRUE); GX_DrawDone();

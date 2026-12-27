@@ -274,7 +274,8 @@ else:
         report('graphics, ' + name, len(s) >= 2500 and len(bad) <= known and len(far) <= most and not said, f'{len(s) - len(far)} of {len(s)} scenes close; {len(bad)} others can\'t be excused ({known} known) {bad[:6]}; {how}, {len(said)} complaints {said[:1]}')
 
 # Settings that make pictures nicer. The first scene filters in every way the console has, the next two as forced
-# filtering should make it, and the last is a floor that anisotropic filtering makes sharper.
+# filtering should make it, and the fourth is a floor that anisotropic filtering makes sharper. The fifth is made for
+# 4:3 and the last is the same for 16:9, so showing more of the one's world has to give the other.
 def scene(r, k, *how):
     run('--renderer', r, *how, '--shot', os.path.join(tmp, 'nice'), 40 * k + 30, '--fields', 40 * k + 30, dol('nicetest.dol'))
     p = os.path.join(tmp, f'nice{40 * k + 30}.bmp')
@@ -290,6 +291,10 @@ for r in ['gl'] + ['metal'] * (sys.platform == 'darwin') + ['vulkan'] * (scene('
     own = [scene(r + '-fast', k) for k in (1, 3)]
     sharp = [scene(r + '-fast', k, '--anisotropy', 16) for k in (1, 3)]
     report('anisotropic filtering, ' + r, None not in own and own[0] == sharp[0] and own[1] != sharp[1], 'changes the floor and leaves unfiltered textures alone')
+    wide = [scene(r + '-fast', k, '--aspect', '16:9') for k in (4, 5)]
+    auto = [scene(r + '-fast', k, '--aspect', 'auto') for k in (4, 5)]
+    more = scene(r + '-fast', 4, '--aspect', '16:9', '--widescreen-hack', 'on')
+    report('wide pictures, ' + r, None not in wide and wide[0] != wide[1] == more == auto[1] and auto[0] != wide[0], 'found by themselves, and made from narrow ones')
 
 for n in 'mp3player', 'oggplayer', 'modplay':
     wav = os.path.join(tmp, n + '.wav')
