@@ -208,6 +208,32 @@ def graphics(name, how, known, most):
 graphics('OpenGL', 'both', 27, 220)
 if sys.platform == 'darwin': graphics('Metal', 'metal-both', 14, 189)
 
+# The general program has to draw every scene exactly as the special ones do, also while those are made by other
+# threads and change places with it. Then a list of programs that was cut short and one with a damaged entry:
+# neither may change anything, and what is left of them has to be as before.
+for r in ['gl-fast'] + ['metal-fast'] * (sys.platform == 'darwin'):
+    want = lines(run('--renderer', r, dol('gxtest.dol')))
+    for mode in 'general', 'background':
+        got = lines(run('--renderer', r, '--shaders', mode, dol('gxtest.dol')))
+        bad = [k for k in want if want[k] != got.get(k)]
+        report(f'{mode} programs, {r}', len(want) == 12500 and not bad, f'{len(want)} hashes, {len(bad)} differ from those of special ones {bad[:6]}')
+    folder = tempfile.mkdtemp()
+    def listed():
+        t = run('--renderer', r, '--shaders', 'background', '--warm', '--programs', folder, '--fields', 900, dol('gltest.dol'))
+        names = [n for n in os.listdir(folder) if n.endswith('.list')]
+        return bench(t), os.path.join(folder, names[0]) if len(names) == 1 else None
+    first, name = listed()
+    # Which general ones were needed, 8 in the third word, depends on how quick the others were.
+    def entries(b): return {b[i:i + 512] for i in range(0, len(b), 512) if b[i + 8:i + 12] != b'\x08\0\0\0'}
+    whole = open(name, 'rb').read() if name else b''
+    good = len(first) == 236 and len(entries(whole)) > 20 and len(whole) % 512 == 0
+    for harm in whole[:512 * 9 + 100], whole[:512 * 5 + 40] + b'\xff' * 4 + whole[512 * 5 + 44:]:
+        open(name or os.devnull, 'wb').write(harm)
+        again, _ = listed()
+        now = open(name, 'rb').read() if name else b''
+        good = good and again == first and len(now) % 512 == 0 and entries(now) == entries(whole)
+    report('list of programs, ' + r, good, f'{len(entries(whole))} programs, the same after damage')
+
 for n in 'mp3player', 'oggplayer', 'modplay':
     wav = os.path.join(tmp, n + '.wav')
     run('--fields', 480, '--wav', wav, dol(f'snd_{n}.dol'))
