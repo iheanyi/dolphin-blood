@@ -194,6 +194,8 @@ fn on_shaders(g: u64, mem: u64, index: u32, count: u32) {
 @overflow(wrap)
 fn ub_context(g: u64, u: u64) -> bool needs { std.Unsafe, Host, Pool } {
     let d = ld64(g + GL_GLX)
+    // ANGLE on Metal reads pictures before they are done if two contexts are at work, and stops in Metal's checks.
+    if glx_text(Pool.glx_1s(ld64(d + GLX_GET_STRING), GLE_RENDERER)).contains("ANGLE Metal") { return false }
     let own = Host.zeroed(GL_REC)
     let e = Host.zeroed(GLD_SIZE)
     if own == 0 || e == 0 || !ub_share(d, e) { return false }

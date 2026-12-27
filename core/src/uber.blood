@@ -331,7 +331,7 @@ fn ub_send(g: u64, u: u64, id: u32) -> bool needs { std.Unsafe, Pool } {
         blit(ld64(u + UB_BUFFERP) + (id - 1).to_u64() * UB_KEY, from, UB_WORDS.to_u32() * 4)
         return true
     } }
-    // Each has its own buffer: ANGLE loses what is written without waiting to one that is in use.
+    // Each has its own buffer, so none is written while it is in use.
     let d = ld64(g + GL_GLX)
     let b = glx_make(d, GLX_GEN_BUFFERS)
     st32(ub_job(u, id) + UBJ_BUFFER, b)
