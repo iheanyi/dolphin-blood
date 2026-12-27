@@ -195,7 +195,7 @@ fn find_image(c: Cpu, u: u64, levels: u32) -> u64 needs { std.Unsafe, Pool } {
     st64(spot + 48, age)
     decode_image(u, to, levels)
     pg_image(c, u, to)
-    if gl_on(c) { mtl_via_image(get64(c, GL_AT), ld32(u + T_IMAGE), w, h, levels, to) }
+    if gl_on(c) { vk_or_image(get64(c, GL_AT), ld32(u + T_IMAGE), w, h, levels, to) }
     to
 }
 
