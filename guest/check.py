@@ -102,6 +102,15 @@ for part in ref('games.txt.gz').split('game ')[1:]:
     b = bytearray(open(dol('pgtest.iso'), 'rb').read()); b[:6] = code.encode(); open(disc, 'wb').write(b)
     compare(f'settings of {code}' + (" and the player's" if own == '1' else ''), part, run('--fields', 150, *(['--cheats', dol('pgtest.ini')] if own == '1' else []), disc),
             known=half if own == '1' or code == 'GM2E8P' else ())
+# Settings about graphics: at a higher resolution, too, the game has to find what the console gives. The last four
+# results of the mipmaps are of a picture that may be sharper, and the very last is the colour that pgdraw.ini gives.
+want = ref('draw.txt.gz')
+compare('pictures', want, run('--fields', 120, dol('pgdraw.dol')))
+for how, scale in [('gl-fast', 2)] + ([('metal-fast', 2), ('metal-fast', 3)] if sys.platform == 'darwin' else []):
+    draw = ['--fields', 120, '--renderer', how, '--scale', scale, dol('pgdraw.dol')]
+    a, got, off = bench(want), bench(run('--cheats', dol('pgdraw.ini'), *draw)), bench(run(*draw))
+    bad, without = ({k for k in a if o.get(k) != a[k]} for o in (got, off))
+    report(f'pictures, {how} at {scale}', bad == {'d0212', 'd0213', 'd0214', 'd0215', 'd0300'} and got['d0300'] == 0xFF123456 and len(without) > 50, f'{len(a) - len(bad)} of {len(a)} as at the size of the console, {len(a) - len(without)} without the settings')
 # All of the table at once. gamescheck.py compares it with Dolphin's files, which aren't here.
 names = sorted(set(re.findall(r'(?m)^\s*\("([0-9A-Z]{1,6})(?:r\d+)?"', open(os.path.join(here, '..', 'core', 'src', 'pgdata.blood'), encoding='utf-8').read())))
 t = run(*(x for n in names for x in ('--game', n.ljust(6, '0'))))

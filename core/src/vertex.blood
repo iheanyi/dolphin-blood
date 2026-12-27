@@ -231,8 +231,8 @@ fn sp_defaults(c: Cpu) needs { std.Unsafe } {
     put(c, I_POS + 8, 0)
     // Normals repeat the last vertex that had them.
     for k in 0..9u64 { put(c, I_NRM + k * 4, get(c, G_NCACHE + k * 4)) }
-    put(c, I_COL, 0xFFFF_FFFF)
-    put(c, I_COL + 4, 0xFFFF_FFFF)
+    put(c, I_COL, pg_get(c, PG_NO_COLOR))
+    put(c, I_COL + 4, pg_get(c, PG_NO_COLOR))
     for k in 0..8u64 { put64(c, I_TEX + k * 8, 0) }
 }
 
@@ -833,6 +833,7 @@ fn divide(c: Cpu, v: u64) needs { std.Unsafe } {
     stf(v + V_SC, fma(ldf(v + V_PJ) * inv, xff(c, 0x101A), xff(c, 0x101D)))
     stf(v + V_SC + 4, fma(ldf(v + V_PJ + 4) * inv, xff(c, 0x101B), xff(c, 0x101E)))
     stf(v + V_SC + 8, fma(ldf(v + V_PJ + 8) * inv, xff(c, 0x101C), xff(c, 0x101F)))
+    if pg_on(c, PG_ROUND) { pg_round(c, v) }
 }
 
 /// `divide`, once for a vertex in several triangles.
