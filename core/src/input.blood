@@ -1,0 +1,281 @@
+/// Settings: one list for both apps and `gekko --set`, kept as text that can be read and edited, with Dolphin's names
+/// where Dolphin has the setting.
+///
+/// A value comes from the first of these that has it: this run (the command line), the player's file for the game
+/// (`SAVES/<game code>.ini`, which holds its cheats too), what is known about the game, and `SAVES/settings.ini`.
+namespace gekko
+
+/// `name` is the section and key in the files. `values` are the choices, separated by "|": `value=what to call it`, or
+/// numbers `from..to/step unit`; "switch" is True or False and "text" anything. `when` says when a change counts.
+pub struct InSetting { page: str, name: str, values: str, start: str, when: u32, app: u32, title: str, help: str }
+pub const IN_NOW: u32 = 0
+pub const IN_START: u32 = 1 // from the next start of a game
+pub const IN_HIDDEN: u32 = 2 // kept here, but changed in a screen of its own
+const IN_BOTH: u32 = 0
+pub const IN_MAC: u32 = 1
+pub const IN_ANDROID: u32 = 2
+
+fn in_row(page: str, name: str, values: str, start: str, when: u32, app: u32, title: str, help: str) -> InSetting {
+    InSetting { page: page.clone(), name: name.clone(), values: values.clone(), start: start.clone(), when, app, title: title.clone(), help: help.clone() }
+}
+
+/// Every setting. To add one, add its line here, and use `in_on`, `in_number` or `in_text` where it matters, or
+/// `in_apply` below if it is something the machine has to be told. Both apps show it on their own.
+pub fn in_settings() -> Vec<InSetting> { [
+    in_row("Graphics", "App.Renderer", "fast=GPU, fast|exact=GPU, exact but slower|software=No GPU", "fast", IN_START, IN_BOTH, "Drawing", "Exact also filters textures as the console does"),
+    in_row("Graphics", "Core.GFXBackend", "Vulkan=Vulkan|OGL=OpenGL", "Vulkan", IN_START, IN_ANDROID, "Drawing through", "The other one is for when something looks wrong"),
+    in_row("Graphics", "Video_Settings.InternalResolution", "1=1x, as the console|2=2x|3=3x|4=4x", "2", IN_START, IN_BOTH, "Resolution", "More is sharper and slower"),
+    in_row("Graphics", "Video_Settings.AspectRatio", "2=4:3|0=As the game is made for|1=16:9|3=All of the screen", "2", IN_NOW, IN_BOTH, "Shape of the picture", "Most games are made for 4:3 and get wider only by stretching"),
+    in_row("Graphics", "Video_Settings.wideScreenHack", "switch", "False", IN_NOW, IN_BOTH, "Widescreen hack", "Where the picture is wider than the game's, show more of the world instead of stretching it. Things may be missing at the sides"),
+    in_row("Graphics", "Video_Enhancements.MaxAnisotropy", "0=Off|1=2x|2=4x|3=8x|4=16x", "0", IN_NOW, IN_BOTH, "Anisotropic filtering", "Keeps floors and walls sharp that are seen at an angle"),
+    in_row("Graphics", "Video_Enhancements.ForceTextureFiltering", "0=As the game says|1=Nearest|2=Linear", "0", IN_NOW, IN_BOTH, "Texture filtering", "Nearest shows every texel, linear blurs them all"),
+    in_row("Graphics", "App.CpuVertices", "False=GPU|True=Processor", "False", IN_START, IN_BOTH, "Vertices", "Who moves them, unless drawing is exact"),
+    // Phones may be slow with the general programs. Vulkan has its own way and heeds neither of the two.
+    in_row("Graphics", "Video_Settings.ShaderCompilationMode", "0=Wait for it|1=Always use a general one|2=Use a general one meanwhile|3=Leave out what needs it", if std.os.target() is .MacOs { "2" } else { "0" }, IN_START, IN_BOTH, "When a new shader is needed", "Waiting makes games stop for a moment. Vulkan has a way of its own"),
+    in_row("Graphics", "Video_Settings.WaitForShadersBeforeStarting", "switch", "False", IN_START, IN_BOTH, "Make known shaders first", "Those of earlier times are ready before the game starts. Not with Vulkan"),
+    in_row("Sound", "Core.DSPHLE", "True=High level, fast|False=Interpreted, exact but slow", "True", IN_START, IN_BOTH, "Sound processor", ""),
+    in_row("System", "Core.SelectedLanguage", "0=English|1=German|2=French|3=Spanish|4=Italian|5=Dutch", "0", IN_START, IN_BOTH, "Language", "Only European games ask for it"),
+    in_row("System", "Display.ProgressiveScan", "switch", "False", IN_START, IN_BOTH, "Component cable", "Lets games offer progressive scan"),
+    in_row("System", "Core.FallbackRegion", "1=America|2=Europe", "1", IN_START, IN_BOTH, "Region of programs", "Discs say their own"),
+    in_row("Speed", "App.Speed", "10..300/10 %|0=No limit", "100", IN_NOW, IN_BOTH, "Speed", ""),
+    in_row("Speed", "App.FastSpeed", "0=No limit|150..500/50 %", "0", IN_NOW, IN_BOTH, "Speed of fast forward", ""),
+    in_row("States", "App.StateOnExit", "switch", "False", IN_NOW, IN_BOTH, "Save the state when leaving", ""),
+    in_row("States", "App.ResumeOnStart", "switch", "False", IN_NOW, IN_BOTH, "Resume when opening", "From the state saved when leaving"),
+    in_row("Touch", "App.TouchControls", "switch", "True", IN_NOW, IN_ANDROID, "Touch controls", "They hide when a gamepad is used"),
+    in_row("Touch", "App.TouchOpacity", "10..100/10 %", "60", IN_NOW, IN_ANDROID, "How visible they are", ""),
+    in_row("Touch", "App.TouchLayout", "text", "", IN_HIDDEN, IN_ANDROID, "Where they are", ""),
+] }
+
+/// Tells the machine every setting it has to know, before the game runs. What nobody set is left alone.
+pub fn in_apply(c: Cpu, cf: InConfig) needs { std.Unsafe, Host, Pool } {
+    if in_given(cf, "Core.SelectedLanguage") is .Some(_) { rt_set_language(c, in_number(cf, "Core.SelectedLanguage").to_u32()) }
+    if in_given(cf, "Display.ProgressiveScan") is .Some(_) { rt_set_component(c, in_on(cf, "Display.ProgressiveScan")) }
+    if in_given(cf, "Core.DSPHLE") is .Some(_) && !in_on(cf, "Core.DSPHLE") { hle_choose(c, false) }
+}
+
+// ---- Text files of settings, as Dolphin's ---------------------------------------------------------------
+
+fn in_same(a: view str, b: view str) -> bool {
+    let x = std.bytes.of_str(a)
+    let y = std.bytes.of_str(b)
+    if x.len() != y.len() { return false }
+    for k in 0..x.len() {
+        let p = x[k]
+        let q = y[k]
+        if p >= 65 && p <= 90 { p |= 32 }
+        if q >= 65 && q <= 90 { q |= 32 }
+        if p != q { return false }
+    }
+    true
+}
+/// Where the key of a line `key = value` ends, if it is one.
+fn in_equals(l: str) -> Option<u64> {
+    let b = std.bytes.of_str(l)
+    if b.len() == 0 || b[0] == 36 || b[0] == 42 || b[0] == 35 || b[0] == 43 || b[0] == 59 { return .None }
+    for k in 0..b.len() { if b[k] == 61 { return .Some(k) } }
+    .None
+}
+
+/// The last value of `key` in a section, as Dolphin reads files.
+pub fn in_ini(text: str, section: str, key: str) -> Option<str> {
+    let here = false
+    let found: Option<str> = .None
+    for raw in text.split("\n") {
+        let l = raw.trim()
+        if l.starts_with("[") { here = in_same(l, "[$section]") } else if here {
+            if in_equals(l) is .Some(e) { if in_same(l[..e].trim(), key) {
+                let v = l[e + 1..].trim()
+                if v.len() >= 2 && v.starts_with("\"") && v.ends_with("\"") { v = v[1..v.len() - 1].clone() }
+                found = .Some(v)
+            } }
+        }
+    }
+    found
+}
+
+/// `text` with `key` of a section set, or taken out if there is no value. Everything else stays as it was.
+pub fn in_ini_set(text: str, section: str, key: str, value: Option<str>) -> str {
+    let out: Vec<str> = []
+    let line = if value is .Some(v) { "$key = $v" } else { "" }
+    let done = value is .None
+    let here = false
+    // Where a new line of the section goes: after its last one that isn't blank.
+    let after: Option<u64> = .None
+    if text.trim() != "" { for raw in text.trim_end().split("\n") {
+        let l = raw.trim()
+        if l.starts_with("[") { here = in_same(l, "[$section]") } else if here {
+            if in_equals(l) is .Some(e) { if in_same(l[..e].trim(), key) {
+                if !done || value is .Some(_) && line != "" {
+                    out.push(line.clone())
+                    after = .Some(out.len())
+                    line = ""
+                }
+                done = true
+                continue
+            } }
+        }
+        out.push(raw.clone())
+        if here && l != "" { after = .Some(out.len()) }
+    } }
+    if !done {
+        if after is .Some(at) { out.insert(at, line) catch { _ => () } } else {
+            if out.len() != 0 { out.push("") }
+            out.push("[$section]")
+            out.push(line)
+        }
+    }
+    let whole = ""
+    for l in out { whole.push("$l\n") }
+    whole
+}
+
+fn in_split(name: str) -> (str, str) {
+    let b = std.bytes.of_str(name)
+    for k in 0..b.len() { if b[k] == 46 { return (name[..k].clone(), name[k + 1..].clone()) } }
+    ("App", name.clone())
+}
+
+// ---- What is set ----------------------------------------------------------------------------------------
+
+/// The texts that settings come from, first the one that wins. `known` is for what is known about the game.
+pub struct InConfig { dir: str, id: str, run: str, game: str, known: str, all: str }
+
+/// The settings kept in `dir` for the game with the code `id`, "" for none; `run` is what this run was told.
+pub fn in_open(dir: str, id: str, run: str) -> InConfig needs { std.Unsafe, Host } {
+    InConfig { dir: dir.clone(), id: id.clone(), run: run.clone(), game: if id == "" { "" } else { in_file("$dir/$id.ini") }, known: "", all: in_file("$dir/settings.ini") }
+}
+fn in_file(path: str) -> str needs { std.Unsafe, Host } { std.text.from_utf8_lossy(read_file(path)) }
+
+/// Settings from a command line alone.
+pub fn in_run(run: str) -> InConfig { InConfig { dir: "", id: "", run: run.clone(), game: "", known: "", all: "" } }
+
+pub fn in_find(name: str) -> Option<InSetting> {
+    for s in in_settings() { if in_same(s.name, name) { return .Some(s.clone()) } }
+    .None
+}
+
+/// What was set, if it is one of the choices.
+fn in_given(cf: InConfig, name: str) -> Option<str> {
+    let Some(s) = in_find(name) else { return .None }
+    let (section, key) = in_split(name)
+    for text in [cf.run.clone(), cf.game.clone(), cf.known.clone(), cf.all.clone()] {
+        if in_ini(text, section, key) is .Some(v) { if in_choice(s, v) is .Some(w) { return .Some(w) } }
+    }
+    .None
+}
+pub fn in_text(cf: InConfig, name: str) -> str {
+    if in_given(cf, name) is .Some(v) { return v }
+    if in_find(name) is .Some(s) { s.start } else { "" }
+}
+pub fn in_number(cf: InConfig, name: str) -> i32 { (std.text.parse_i64(in_text(cf, name)) ?? 0).to_i32() }
+pub fn in_on(cf: InConfig, name: str) -> bool { in_text(cf, name) == "True" }
+
+/// Sets a value for the game being played or for all, and writes it to its file; no value means whatever else says. False if that
+/// failed. What this run was told no longer counts.
+pub fn in_keep(mut cf: InConfig, name: str, value: Option<str>, game: bool) -> bool needs { std.Unsafe, Host } {
+    let (section, key) = in_split(name)
+    cf.run = in_ini_set(cf.run, section, key, .None)
+    let file = if game { "${cf.dir}/${cf.id}.ini" } else { "${cf.dir}/settings.ini" }
+    if game && cf.id == "" { return false }
+    // Someone else may have written to the file since: cheats are kept in it, too.
+    let text = in_ini_set(in_file(file), section, key, value)
+    let ok = Host.file_write(std.bytes.of_str(file), std.bytes.of_str(text)) != 0
+    if game { cf.game = text } else { cf.all = text }
+    ok
+}
+
+/// The choices of a setting: the value and what to call it.
+pub fn in_choices(s: InSetting) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if s.values == "text" { return out }
+    if s.values == "switch" { return [("True", "On"), ("False", "Off")] }
+    for part in s.values.split("|") {
+        if in_range(part) is .Some((from, to, step, unit)) {
+            let v = from
+            while v <= to {
+                out.push(("$v", if unit == "%" { "$v%" } else if unit == "" { "$v" } else { "$v $unit" }))
+                v += step
+            }
+        } else if in_equals(part) is .Some(e) { out.push((part[..e].clone(), part[e + 1..].clone())) } else { out.push((part.clone(), part.clone())) }
+    }
+    out
+}
+/// `from..to/step unit`, where the step may be left out.
+fn in_range(part: str) -> Option<(i64, i64, i64, str)> {
+    let halves = part.split("..")
+    if halves.len() != 2 { return .None }
+    let rest = halves[1].trim().split(" ")
+    let ends = rest[0].split("/")
+    let from = std.text.parse_i64(halves[0].trim()) catch { _ => return .None }
+    let to = std.text.parse_i64(ends[0]) catch { _ => return .None }
+    let step = if ends.len() > 1 { std.text.parse_i64(ends[1]) ?? 1 } else { 1 }
+    .Some((from, to, std.num.max(step, 1), if rest.len() > 1 { rest[1].clone() } else { "" }))
+}
+/// The value as the list of choices has it, if it is one. Numbers in a range need not be a whole number of steps.
+fn in_choice(s: InSetting, v: str) -> Option<str> {
+    if s.values == "text" { return .Some(v.clone()) }
+    if s.values == "switch" {
+        if in_same(v, "True") || v == "1" { return .Some("True") }
+        if in_same(v, "False") || v == "0" { return .Some("False") }
+        return .None
+    }
+    for part in s.values.split("|") {
+        if in_range(part) is .Some((from, to, _, _)) {
+            let n = std.text.parse_i64(v) catch { _ => continue }
+            if n >= from && n <= to { return .Some("$n") }
+        } else {
+            let own = if in_equals(part) is .Some(e) { part[..e].clone() } else { part.clone() }
+            if in_same(own, v) { return .Some(own) }
+        }
+    }
+    .None
+}
+/// What to call the value a setting has now.
+pub fn in_label(cf: InConfig, s: InSetting) -> str {
+    let v = in_text(cf, s.name)
+    for q in in_choices(s) { if q.0 == v { return q.1.clone() } }
+    if in_range(s.values.split("|")[0]) is .Some((_, _, _, "%")) { "$v%" } else { v }
+}
+
+/// Whether the game has a value of its own.
+pub fn in_own(cf: InConfig, name: str) -> bool {
+    let (section, key) = in_split(name)
+    in_ini(cf.game, section, key) is .Some(_)
+}
+
+/// Adds `NAME=VALUE`, as given on a command line, to the text of settings for this run. "" or what is wrong with it.
+pub fn in_told(mut run: str, what: str) -> str {
+    let Some(e) = in_equals(what) else { return "$what is not NAME=VALUE" }
+    let name = what[..e].trim()
+    let Some(s) = in_find(name) else { return "there is no setting $name" }
+    let Some(v) = in_choice(s, what[e + 1..].trim()) else { return "$name can be ${s.values}" }
+    let (section, key) = in_split(s.name)
+    run = in_ini_set(run, section, key, .Some(v))
+    ""
+}
+
+/// The player's own settings in the file `old` of a game added to `fresh`, a file of cheats that will replace it.
+pub fn in_carry(old: str, fresh: str) -> str {
+    let out = fresh.clone()
+    let names: Vec<str> = []
+    for s in in_settings() { names.push(s.name.clone()) }
+    for k in 1..=4u32 { names.push("Controls.PadProfile$k") }
+    for n in names {
+        let (section, key) = in_split(n)
+        if in_ini(old, section, key) is .Some(v) { out = in_ini_set(out, section, key, .Some(v)) }
+    }
+    out
+}
+
+/// Every setting as a table for `gekko --list-settings` and for Java: page, name, when, app, title, help, value now, what
+/// to call it, whether the game has its own, then the choices in pairs; separated by tabs.
+pub fn in_table(cf: InConfig) -> str {
+    let out = ""
+    for s in in_settings() {
+        let own = in_own(cf, s.name)
+        out.push("${s.page}\t${s.name}\t${s.when}\t${s.app}\t${s.title}\t${s.help}\t${in_text(cf, s.name)}\t${in_label(cf, s)}\t${if own { "1" } else { "0" }}")
+        for q in in_choices(s) { out.push("\t${q.0}\t${q.1}") }
+        out.push("\n")
+    }
+    out
+}

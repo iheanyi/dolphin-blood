@@ -3,54 +3,77 @@ package org.dolphinblood;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.ContentValues;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.graphics.Color;
+import android.hardware.input.InputManager;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.ParcelFileDescriptor;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
+import android.provider.MediaStore;
 import android.view.Gravity;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
+import android.view.PixelCopy;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.widget.ArrayAdapter;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.TextView;
 import android.widget.Toast;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
+import java.util.Locale;
 import java.util.function.IntConsumer;
 
 /** One running game. */
 public class GameActivity extends Activity implements SurfaceHolder.Callback {
     static { System.loadLibrary("gekko"); }
 
-    /** Settings for `start`, which comes after. `language` is 0 to 5. */
-    native void options(int language, boolean component, boolean interpretedSound, boolean cpuVertices);
-    native void start(String path, String saves, String name, boolean pal, int renderer, int scale);
+    native void start(String path, String saves, String name);
     native void stop();
     native void surface(Surface s);
+    /** The surface is this big now. */
+    native void resized(int w, int h);
     native void pad(int port, boolean there, int hi, int lo);
-    native void ask(int what);
+    /** Hotkeys pressed, with what else is asked for, and those that are down: bits by the numbers in input_pad.blood. */
+    native void keys(long pressed, long held);
     native void pause(boolean on);
-    native void fast(boolean on);
     /** A key of a keyboard, by its number in Linux. */
     native void key(int scan, boolean down);
     /** Changes to the disc image open as `fd`. */
     native void disc(int fd);
 
-    static final int SAVE = 2, LOAD = 4, RESET = 8, CHEATS = 32;
+    private static final int MENU = 0, PAUSE = 1, SHOT = 3, RESET = 4, EXIT = 5, SLOWER = 6, FASTER = 7, FAST = 9, MIC = 39, ADVANCE = 10, UNDO_LOAD = 17, UNDO_SAVE = 18, LOAD_SLOT = 19, SAVE_SLOT = 29,
+        CHEATS = 57, SETTINGS = 59, LEAVE = 60, OLD_STATE = 62;
     private static final int PICK_DISC = 1, PICK_CHEATS = 2;
     private PadView touch;
+    private SurfaceView picture;
+    /** Width of the picture over its height; 0 for 4:3, less for all of the screen. */
+    private float across;
     /** Open files, kept because one that is garbage closes. */
     private final ArrayList<ParcelFileDescriptor> files = new ArrayList<>();
     /** The game's six-character code, "" for a program, and its discs: a digit, 0 for the first, then the address. */
@@ -59,11 +82,15 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     /** The game runs while the app is in front and no dialog is open. */
     private boolean front;
     private int dialogs;
-    private boolean fast;
-    /** Device ids of the gamepads on ports 1 to 4, and what each holds. */
-    private final int[] devices = {-1, -1, -1, -1};
-    private final int[] buttons = new int[4];
-    private final float[][] axes = new float[4][6];
+    /** Gamepads and keyboards. */
+    private Inputs in;
+    /** The ports that rumble now. */
+    private final boolean[] shaking = new boolean[4];
+    /** What the names of the game's states start with, and the only one there was before there were slots. */
+    private String states;
+    private File oldState;
+    /** Whether the game that runs has a microphone; the setting is for the next one. */
+    private boolean speaking;
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -71,11 +98,16 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         getWindow().getAttributes().layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
         FrameLayout box = new FrameLayout(this);
         box.setBackgroundColor(Color.BLACK);
-        // The picture is 4:3 whatever its size in pixels.
-        SurfaceView picture = new SurfaceView(this) {
+        // The picture's shape has nothing to do with its size in pixels. Sizes are as in `gl_frame`.
+        picture = new SurfaceView(this) {
             @Override protected void onMeasure(int w, int h) {
                 int mw = MeasureSpec.getSize(w), mh = MeasureSpec.getSize(h);
-                if (mw * 3 > mh * 4) mw = mh * 4 / 3; else mh = mw * 3 / 4;
+                if (across == 0) {
+                    if (mw * 3 > mh * 4) mw = mh * 4 / 3; else mh = mw * 3 / 4;
+                } else if (across > 0) {
+                    int w1 = (int) (mh * across + 0.5f);
+                    if (w1 <= mw) mw = w1; else mh = Math.min((int) (mw / across + 0.5f), mh);
+                }
                 setMeasuredDimension(mw, mh);
             }
         };
@@ -83,7 +115,6 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         box.addView(picture, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
         touch = new PadView(this);
         box.addView(touch, new FrameLayout.LayoutParams(-1, -1));
-        showTouch(getPreferences(MODE_PRIVATE).getBoolean("touch", true));
         setContentView(box);
         int file = open(getIntent().getData());
         if (file < 0) {
@@ -91,7 +122,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             finish();
             return;
         }
-        String name = getIntent().getStringExtra("name");
+        String name = getIntent().getStringExtra("name").replace('/', '_');
         game = getIntent().getStringExtra("game");
         if (getIntent().getStringArrayListExtra("discs") != null) discs.addAll(getIntent().getStringArrayListExtra("discs"));
         for (int n = 0; n < 2; n++) {
@@ -99,11 +130,22 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             String uri = getPreferences(MODE_PRIVATE).getString("disc" + n + game, null);
             if (uri != null && !game.isEmpty() && !discs.contains(n + uri)) discs.add(n + uri);
         }
-        if ((Core.device(this, "slot-a") + " " + Core.device(this, "slot-b")).contains("mic") && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+        states = Core.folder(this) + "/" + (game.isEmpty() ? name : game);
+        oldState = new File(Core.folder(this), name + ".state");
+        Settings.migrate(this);
+        in = new Inputs(this);
+        speaking = microphone();
+        controls();
+        String wrong = Core.mapWrong(this, game);
+        if (!wrong.isEmpty()) say("Not understood in the controls: " + wrong.split("\n")[0]);
+        ((InputManager) getSystemService(INPUT_SERVICE)).registerInputDeviceListener(new InputManager.InputDeviceListener() {
+            @Override public void onInputDeviceAdded(int id) {}
+            @Override public void onInputDeviceChanged(int id) {}
+            @Override public void onInputDeviceRemoved(int id) { in.assign(); step(); }
+        }, null);
+        if (microphone() && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, 0);
-        options(language(), option("component"), option("interpretedSound"), option("cpuVertices"));
-        start("fd:" + file, getFilesDir() + "/saves", name.replace('/', '_'), false,
-              GRAPHICS[graphics()][0], GRAPHICS[graphics()][1]);
+        start("fd:" + file, Core.folder(this), name);
     }
 
     @Override public void onWindowFocusChanged(boolean has) {
@@ -119,68 +161,92 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     @Override protected void onResume() { super.onResume(); front = true; hold(); }
-    @Override protected void onPause() { front = false; hold(); super.onPause(); }
+    @Override protected void onPause() {
+        front = false;
+        letGo();
+        // Whoever leaves may not come back.
+        ask(LEAVE);
+        hold();
+        super.onPause();
+    }
     @Override protected void onDestroy() {
         super.onDestroy();
         stop();
         android.os.Process.killProcess(android.os.Process.myPid());
     }
     @Override public void surfaceCreated(SurfaceHolder h) { surface(h.getSurface()); }
-    @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int hh) {}
+    @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int hh) { resized(w, hh); }
     @Override public void surfaceDestroyed(SurfaceHolder h) { surface(null); }
 
     /** Called from the machine's thread. */
     void say(String text) { runOnUiThread(() -> Toast.makeText(this, text, Toast.LENGTH_SHORT).show()); }
+    void shape(float to) {
+        runOnUiThread(() -> {
+            across = to;
+            picture.requestLayout();
+        });
+    }
     void rumble(int port, boolean on) {
-        InputDevice d = devices[port] >= 0 ? InputDevice.getDevice(devices[port]) : null;
-        Vibrator v = d != null ? d.getVibrator() : port == 0 ? (Vibrator) getSystemService(VIBRATOR_SERVICE) : null;
+        shaking[port] = on;
+        runOnUiThread(() -> shake(port));
+    }
+    private void shake(int port) {
+        InputDevice d = in.on(port);
+        Vibrator v = d == null ? null : d.getVibrator();
+        // A handheld's own controls have none, but the handheld does.
+        if ((v == null || !v.hasVibrator()) && port == 0) v = (Vibrator) getSystemService(VIBRATOR_SERVICE);
         if (v == null || !v.hasVibrator()) return;
-        if (on) v.vibrate(VibrationEffect.createOneShot(1000, VibrationEffect.DEFAULT_AMPLITUDE)); else v.cancel();
+        int much = Math.min(255, in.now[port][3] * 255 / 100);
+        if (!shaking[port] || much == 0 || held()) v.cancel();
+        else v.vibrate(VibrationEffect.createWaveform(new long[] {1000}, new int[] {v.hasAmplitudeControl() ? much : VibrationEffect.DEFAULT_AMPLITUDE}, 0));
     }
-
-    /** What the graphics setting offers: how to draw (0 without the GPU, 1 with it, 2 with it and faster, 3 and 4 the same with Vulkan) and at how many times the resolution. */
-    private static final int[][] GRAPHICS = {{2, 1}, {2, 2}, {2, 3}, {2, 4}, {1, 2}, {0, 1}, {4, 1}, {4, 2}, {4, 3}, {3, 1}, {3, 2}};
-    private static final String[] GRAPHICS_NAMES = {"GPU, 1x resolution", "GPU, 2x resolution", "GPU, 3x resolution", "GPU, 4x resolution", "GPU, 2x, slower but more exact", "No GPU",
-        "Vulkan, 1x resolution", "Vulkan, 2x resolution", "Vulkan, 3x resolution", "Vulkan, 1x, more exact", "Vulkan, 2x, more exact"};
-    private int graphics() { return Math.max(0, Math.min(GRAPHICS.length - 1, getPreferences(MODE_PRIVATE).getInt("graphics", 7))); }
-    private void chooseGraphics() {
-        show(new AlertDialog.Builder(this).setTitle("Graphics, from the next start of a game").setSingleChoiceItems(GRAPHICS_NAMES, graphics(), (d, i) -> {
-            getPreferences(MODE_PRIVATE).edit().putInt("graphics", i).apply();
-            d.dismiss();
-        }));
-    }
-
-    private void showTouch(boolean on) { touch.setVisibility(on ? View.VISIBLE : View.GONE); }
 
     // ---- Menus ----
 
-    private void hold() { pause(!front || dialogs > 0); }
-    private void show(AlertDialog.Builder b) {
+    private void ask(int what) { keys(1L << what, 0); }
+    private boolean held() { return !front || dialogs > 0; }
+    private void hold() {
+        pause(held());
+        for (int k = 0; k < 4; k++) if (shaking[k]) shake(k);
+    }
+    /** Whatever is held now is let go of where the game doesn't see it. */
+    private void letGo() {
+        in.clear();
+        touch.rest(touch.quiet());
+        step();
+    }
+    private void opened() {
+        if (dialogs == 0) letGo();
         dialogs++;
         hold();
-        // Whatever is held now is let go of where the game doesn't see it.
-        for (int k = 0; k < 4; k++) {
-            buttons[k] = 0;
-            java.util.Arrays.fill(axes[k], 0);
-            if (devices[k] >= 0) send(k);
-        }
+    }
+    private void closed() { dialogs--; hold(); }
+    private AlertDialog show(AlertDialog.Builder b) {
+        opened();
         // A choice that opens another dialog has done so by the time this one reports its end.
-        Ui.show(b.setOnDismissListener(d -> { dialogs--; hold(); }));
+        return Ui.show(b.setOnDismissListener(d -> closed()));
     }
     private void choose(String title, String[] items, IntConsumer pick) {
         show(new AlertDialog.Builder(this).setTitle(title).setItems(items, (d, i) -> pick.accept(i)));
     }
 
-    void menu() {
-        if (dialogs > 0) return;
-        choose(null, new String[] {"Save state", "Load state", fast ? "Normal speed" : "Full speed", "Disc, cheats and reset", "Settings", "Close game"}, i -> {
-            if (i == 0) ask(SAVE);
-            if (i == 1) ask(LOAD);
-            if (i == 2) fast(fast = !fast);
+    void menu() { if (dialogs == 0) openMenu(); }
+    private void openMenu() {
+        choose(null, new String[] {"Save state", "Load state", "Speed and pause", "Disc, cheats and reset", "Settings and controls", "Take a picture", "Share the log", "Close game"}, i -> {
+            if (i == 0) saveState();
+            if (i == 1) loadState();
+            if (i == 2) speed();
             if (i == 3) console();
             if (i == 4) settings();
-            if (i == 5) finish();
+            if (i == 5) shot();
+            if (i == 6) Log.share(this);
+            if (i == 7) finish();
         });
+    }
+
+    private void speed() {
+        int[] what = {FAST, PAUSE, ADVANCE, SLOWER, FASTER};
+        choose("Speed and pause", new String[] {"Fast forward, on or off", "Pause, or go on", "Pause, or go one frame on", "Slower", "Faster"}, i -> ask(what[i]));
     }
 
     private void console() {
@@ -192,35 +258,105 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         });
     }
 
-    private static final String[] LANGUAGES = {"English", "German", "French", "Spanish", "Italian", "Dutch"};
-    private int language() { return Math.max(0, Math.min(5, getPreferences(MODE_PRIVATE).getInt("language", 0))); }
-    private boolean option(String name) { return getPreferences(MODE_PRIVATE).getBoolean(name, false); }
-    private void flip(String name) { getPreferences(MODE_PRIVATE).edit().putBoolean(name, !option(name)).apply(); }
+    // ---- States ----
+
+    private void saveState() { states("Save state", new ArrayList<>(), i -> ask(SAVE_SLOT + i)); }
+    private void loadState() {
+        ArrayList<String> more = new ArrayList<>();
+        ArrayList<Integer> what = new ArrayList<>();
+        more.add("Back to before the last load");
+        what.add(UNDO_LOAD);
+        if (new File(states + ".undo").exists()) { more.add("The state that was last saved over"); what.add(UNDO_SAVE); }
+        if (oldState.exists()) { more.add("The state from before there were slots"); what.add(OLD_STATE); }
+        states("Load state", more, i -> ask(i < 10 ? LOAD_SLOT + i : what.get(i - 10)));
+    }
+    /** The ten slots with their pictures, then `more`. */
+    private void states(String title, ArrayList<String> more, IntConsumer pick) {
+        String[][] slots = Core.slots(states);
+        ArrayList<String> items = new ArrayList<>();
+        for (int i = 0; i < slots.length; i++) items.add("Slot " + (i + 1) + ": " + slots[i][1]);
+        items.addAll(more);
+        float dp = getResources().getDisplayMetrics().density;
+        ArrayAdapter<String> list = new ArrayAdapter<String>(this, android.R.layout.activity_list_item, android.R.id.text1, items) {
+            @Override public View getView(int i, View old, ViewGroup parent) {
+                View v = super.getView(i, old, parent);
+                ImageView small = v.findViewById(android.R.id.icon);
+                small.setLayoutParams(new LinearLayout.LayoutParams(Math.round(80 * dp), Math.round((i < slots.length ? 60 : 40) * dp)));
+                small.setImageBitmap(i < slots.length && slots[i][0].equals("1") ? BitmapFactory.decodeFile(slots[i][2]) : null);
+                TextView text = v.findViewById(android.R.id.text1);
+                text.setTextSize(17);
+                text.setGravity(Gravity.CENTER_VERTICAL);
+                text.setPadding(Math.round(12 * dp), 0, 0, 0);
+                return v;
+            }
+        };
+        show(new AlertDialog.Builder(this).setTitle(title).setAdapter(list, (d, i) -> pick.accept(i)));
+    }
+
+    // ---- Pictures ----
+
+    private void shot() {
+        if (picture.getWidth() == 0 || !picture.getHolder().getSurface().isValid()) return;
+        Bitmap b = Bitmap.createBitmap(picture.getWidth(), picture.getHeight(), Bitmap.Config.ARGB_8888);
+        PixelCopy.request(picture, b, r -> {
+            if (r != PixelCopy.SUCCESS) say("The picture could not be taken."); else new Thread(() -> say(keep(b))).start();
+        }, new Handler(Looper.getMainLooper()));
+    }
+    /** Puts a picture where the device keeps them, or before Android 10, which wants a permission for that, with the app's files. */
+    private String keep(Bitmap b) {
+        String name = (game.isEmpty() ? "program" : game) + "-" + new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(new Date()) + ".png";
+        try {
+            File at = new File(getExternalFilesDir(Environment.DIRECTORY_PICTURES), name);
+            Uri uri = null;
+            if (Build.VERSION.SDK_INT >= 29) {
+                ContentValues v = new ContentValues();
+                v.put(MediaStore.Images.Media.DISPLAY_NAME, name);
+                v.put(MediaStore.Images.Media.MIME_TYPE, "image/png");
+                v.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/dolphin-blood");
+                uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, v);
+                if (uri == null) throw new IOException("no place");
+            }
+            try (OutputStream out = uri == null ? new FileOutputStream(at) : getContentResolver().openOutputStream(uri)) { b.compress(Bitmap.CompressFormat.PNG, 100, out); }
+            return "Picture saved: " + (uri == null ? at.getPath() : "Pictures/dolphin-blood/" + name);
+        } catch (IOException | RuntimeException e) {
+            return "The picture could not be saved.";
+        }
+    }
+
+    // ---- Settings ----
 
     private void settings() {
-        boolean shown = touch.getVisibility() == View.VISIBLE;
-        String[] items = {"Touch controls: " + (shown ? "shown" : "hidden"), "Graphics*: " + GRAPHICS_NAMES[graphics()],
-            "Sound*: " + (option("interpretedSound") ? "interpreted, exact but slow" : "high level, fast"),
-            "Language of European games*: " + LANGUAGES[language()], "Component cable, for progressive scan*: " + (option("component") ? "in" : "out"),
-            "Vertices*: " + (option("cpuVertices") ? "processor" : "GPU, if not drawing more exactly"), "Share the log"};
-        choose("Settings (* from the next start of a game)", items, i -> {
-            if (i == 0) {
-                showTouch(!shown);
-                getPreferences(MODE_PRIVATE).edit().putBoolean("touch", !shown).apply();
-                if (shown) say("Back or Select opens the menu.");
+        new Settings(this, new Settings.Host() {
+            @Override public AlertDialog show(AlertDialog.Builder b) { return GameActivity.this.show(b); }
+            @Override public void show(Press p) {
+                opened();
+                p.setOnDismissListener(d -> closed());
+                p.show();
             }
-            if (i == 1) chooseGraphics();
-            if (i == 2) flip("interpretedSound");
-            if (i == 3) show(new AlertDialog.Builder(this).setTitle("Language of European games").setSingleChoiceItems(LANGUAGES, language(), (d, k) -> {
-                getPreferences(MODE_PRIVATE).edit().putInt("language", k).apply();
-                d.dismiss();
-            }));
-            if (i == 4) flip("component");
-            if (i == 5) flip("cpuVertices");
-            // With what changed.
-            if (i == 2 || i == 4 || i == 5) settings();
-            if (i == 6) Log.share(this);
-        });
+            @Override public void changed() {
+                controls();
+                ask(SETTINGS);
+            }
+            @Override public void layout() {
+                touch.setVisibility(View.VISIBLE);
+                opened();
+                touch.edit(GameActivity.this::arranged);
+            }
+        }, game).open(this::openMenu);
+    }
+    private void arranged() {
+        if (!Core.set(this, "", "App.TouchLayout", touch.edited(), false)) say("The file could not be written.");
+        controls();
+        closed();
+    }
+    private boolean microphone() { return (Core.device(this, "slot-a") + " " + Core.device(this, "slot-b")).contains("mic"); }
+    /** Reads the controls and what else is Java's of the settings. */
+    private void controls() {
+        in.read(game);
+        touch.microphone(speaking);
+        touch.set(Core.setting(this, game, "App.TouchLayout"), Core.setting(this, game, "App.TouchOpacity"));
+        touch.setVisibility(Core.setting(this, game, "App.TouchControls").equals("True") ? View.VISIBLE : View.GONE);
+        step();
     }
 
     private void pick(int what) {
@@ -319,7 +455,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     private void pickedCheats(Uri uri) {
         File to = cheatFile(), fresh = new File(to.getPath() + ".new");
         try {
-            byte[] b = Ui.read(this, uri);
+            byte[] b = Ui.read(this, uri), whole = Core.carry(to, b);
             fresh.getParentFile().mkdirs();
             try (FileOutputStream out = new FileOutputStream(fresh)) { out.write(b); }
             if (Core.cheats(fresh).length == 0) {
@@ -327,6 +463,8 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
                 say("There are no Action Replay or Gecko codes in this file.");
                 return;
             }
+            // The game's own settings are in the same file.
+            if (whole != null) try (FileOutputStream out = new FileOutputStream(fresh)) { out.write(whole); }
             if (!fresh.renameTo(to)) throw new IOException("rename");
         } catch (IOException | RuntimeException e) {
             say("This file can't be read.");
@@ -338,73 +476,35 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
 
     // ---- Gamepads ----
 
-    private int port(int device) {
-        for (int k = 0; k < 4; k++) if (devices[k] == device) return k;
+    /** Works out what everything held now means, and tells the machine. */
+    void step() {
+        in.step();
         for (int k = 0; k < 4; k++) {
-            if (devices[k] < 0 || InputDevice.getDevice(devices[k]) == null) {
-                devices[k] = device;
-                if (k == 0) showTouch(false);
-                return k;
-            }
+            int[] n = in.now[k], both = k == 0 ? touch.add(n[1], n[2]) : new int[] {n[1], n[2]};
+            pad(k, n[0] != 0, both[0], both[1]);
         }
-        return -1;
-    }
-
-    private void send(int k) {
-        float[] a = axes[k];
-        int b = 0x80 | buttons[k];
-        if (a[4] > 0.8f) b |= 0x40;
-        if (a[5] > 0.8f) b |= 0x20;
-        pad(k, true, b << 16 | stick(a[0]) << 8 | stick(-a[1]), stick(a[2]) << 24 | stick(-a[3]) << 16 | (int) (a[4] * 255) << 8 | (int) (a[5] * 255));
-    }
-    static int stick(float v) { return 128 + Math.round(Math.max(-1, Math.min(1, v)) * 100); }
-
-    /** By position: A south, B west, X east, Y north, Z right shoulder. */
-    private static int button(int key) {
-        switch (key) {
-            case KeyEvent.KEYCODE_BUTTON_A: return 0x100;
-            case KeyEvent.KEYCODE_BUTTON_X: return 0x200;
-            case KeyEvent.KEYCODE_BUTTON_B: return 0x400;
-            case KeyEvent.KEYCODE_BUTTON_Y: return 0x800;
-            case KeyEvent.KEYCODE_BUTTON_START: return 0x1000;
-            case KeyEvent.KEYCODE_BUTTON_R1: return 0x10;
-            case KeyEvent.KEYCODE_BUTTON_L2: return 0x40;
-            case KeyEvent.KEYCODE_BUTTON_R2: return 0x20;
-            case KeyEvent.KEYCODE_DPAD_LEFT: return 1;
-            case KeyEvent.KEYCODE_DPAD_RIGHT: return 2;
-            case KeyEvent.KEYCODE_DPAD_DOWN: return 4;
-            case KeyEvent.KEYCODE_DPAD_UP: return 8;
-            default: return 0;
-        }
+        long pressed = in.pressed, mine = 1L << MENU | 1L << SHOT | 1L << EXIT;
+        keys(pressed & ~mine, in.down | (touch.speaks() ? 1L << MIC : 0));
+        if ((pressed & 1L << SHOT) != 0) shot();
+        if ((pressed & 1L << EXIT) != 0) finish(); else if ((pressed & 1L << MENU) != 0) menu();
     }
     @Override public boolean dispatchKeyEvent(KeyEvent e) {
-        if (e.getKeyCode() == KeyEvent.KEYCODE_BACK || e.getKeyCode() == KeyEvent.KEYCODE_BUTTON_MODE || e.getKeyCode() == KeyEvent.KEYCODE_BUTTON_SELECT) {
-            if (e.getAction() == KeyEvent.ACTION_UP) menu();
+        if (in == null) return super.dispatchKeyEvent(e);
+        if (e.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+            if (e.getAction() == KeyEvent.ACTION_UP) if (touch.editing()) arranged(); else menu();
             return true;
         }
-        if (!e.isFromSource(InputDevice.SOURCE_GAMEPAD)) key(e.getScanCode(), e.getAction() == KeyEvent.ACTION_DOWN);
-        int b = button(e.getKeyCode());
-        if (b == 0 || !e.isFromSource(InputDevice.SOURCE_GAMEPAD) && !e.isFromSource(InputDevice.SOURCE_DPAD)) return super.dispatchKeyEvent(e);
-        int k = port(e.getDeviceId());
-        if (k < 0) return true;
-        if (e.getAction() == KeyEvent.ACTION_DOWN) buttons[k] |= b; else buttons[k] &= ~b;
-        send(k);
+        if (dialogs == 0 && !e.isFromSource(InputDevice.SOURCE_GAMEPAD)) key(e.getScanCode(), e.getAction() == KeyEvent.ACTION_DOWN);
+        if (dialogs > 0 || !in.key(e)) return super.dispatchKeyEvent(e);
+        if (!in.ids.isEmpty()) touch.rest(true);
+        step();
         return true;
     }
     @Override public boolean dispatchGenericMotionEvent(MotionEvent e) {
-        if (!e.isFromSource(InputDevice.SOURCE_JOYSTICK)) return super.dispatchGenericMotionEvent(e);
-        int k = port(e.getDeviceId());
-        if (k < 0) return true;
-        float[] a = axes[k];
-        a[0] = e.getAxisValue(MotionEvent.AXIS_X);
-        a[1] = e.getAxisValue(MotionEvent.AXIS_Y);
-        a[2] = e.getAxisValue(MotionEvent.AXIS_Z);
-        a[3] = e.getAxisValue(MotionEvent.AXIS_RZ);
-        a[4] = Math.max(e.getAxisValue(MotionEvent.AXIS_LTRIGGER), e.getAxisValue(MotionEvent.AXIS_BRAKE));
-        a[5] = Math.max(e.getAxisValue(MotionEvent.AXIS_RTRIGGER), e.getAxisValue(MotionEvent.AXIS_GAS));
-        float hx = e.getAxisValue(MotionEvent.AXIS_HAT_X), hy = e.getAxisValue(MotionEvent.AXIS_HAT_Y);
-        buttons[k] = buttons[k] & ~15 | (hx < -0.5f ? 1 : 0) | (hx > 0.5f ? 2 : 0) | (hy > 0.5f ? 4 : 0) | (hy < -0.5f ? 8 : 0);
-        send(k);
+        if (in == null || dialogs > 0 || !in.motion(e)) return super.dispatchGenericMotionEvent(e);
+        // A stick at rest may still tremble.
+        if (in.used()) touch.rest(true);
+        step();
         return true;
     }
 }

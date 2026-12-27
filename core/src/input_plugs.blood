@@ -1,0 +1,62 @@
+/// What can be plugged into the console, for the apps' screens: what `pe_set` in pe.blood knows, in words.
+namespace gekko
+
+/// `name` as in `devices.txt`. `choices` are values and what to call them, the first being what is there without a setting;
+/// one that ends with " FILE" needs a file.
+pub struct InPlug { name: str, title: str, help: str, choices: Vec<(str, str)> }
+
+pub fn in_plugs() -> Vec<InPlug> {
+    let out: Vec<InPlug> = []
+    for k in 1..=4u32 {
+        out.push(InPlug { name: "port$k", title: "Controller port $k", help: "", choices: [
+            ("pad", "Controller"), ("keyboard", "Keyboard"), ("wheel", "Steering wheel"), ("mat", "Dance mat"), ("bongos", "Bongos"),
+            ("gba", "Game Boy Advance: an emulator on this device"), ("gba-far", "Game Boy Advance: an emulator on the network"),
+        ] })
+    }
+    for s in ["a", "b"] {
+        out.push(InPlug { name: "slot-$s", title: "Card slot ${if s == "a" { "A" } else { "B" }}", help: "A folder begins with what is on the card", choices: [
+            ("card", "Memory card"), ("folder", "Memory card as a folder of saves"), ("mic", "Microphone"), ("mic 10", "Microphone, louder"), ("mic 20", "Microphone, much louder"),
+            ("cartridge FILE", "Game Boy Advance cartridge"), ("sd FILE", "SD card"), ("none", "Nothing"),
+        ] })
+    }
+    out.push(InPlug { name: "serial1", title: "Serial port 1", help: "", choices: [
+        ("none", "Nothing"), ("network", "Broadband adapter, kept to this device"), ("network auto", "Broadband adapter, on the network"),
+    ] })
+    out.push(InPlug { name: "serial2", title: "Serial port 2", help: "Games never look there, homebrew does", choices: [("none", "Nothing"), ("sd FILE", "SD card")] })
+    out
+}
+/// Which of the choices `value` is, or None for one that was written in the file by hand.
+pub fn in_plug_now(p: InPlug, value: str) -> Option<u64> {
+    if value == "" { return .Some(0) }
+    for k in 0..p.choices.len() {
+        let v = p.choices[k].0.clone()
+        if v == value || v.ends_with(" FILE") && value.starts_with(v[..v.len() - 4]) { return .Some(k) }
+    }
+    .None
+}
+/// What to call `value`, with the name of its file.
+pub fn in_plug_label(p: InPlug, value: str) -> str {
+    let Some(k) = in_plug_now(p, value) else { return value.clone() }
+    let v = p.choices[k].0.clone()
+    if !v.ends_with(" FILE") { return p.choices[k].1.clone() }
+    let file = value[v.len() - 4..].clone()
+    let parts = file.split("/")
+    "${p.choices[k].1}: ${parts[parts.len() - 1]}"
+}
+/// All of them as a table for Java: name, title, help, value now, what to call it, then the choices in pairs, without those
+/// that need a file, and without the ports that then have no choice.
+fn in_plug_table(saves: str) -> str needs { std.Unsafe, Host } {
+    let out = ""
+    for p in in_plugs() {
+        let now = pe_chosen(saves, p.name)
+        let more = ""
+        let n: u32 = 0
+        for q in p.choices { if !q.0.ends_with(" FILE") {
+            more.push("\t${q.0}\t${q.1}")
+            n += 1
+        } }
+        if n < 2 { continue }
+        out.push("${p.name}\t${p.title}\t${p.help}\t$now\t${in_plug_label(p, now)}$more\n")
+    }
+    out
+}

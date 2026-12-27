@@ -86,7 +86,7 @@ const GLK_ALPHA: u64 = 76 // functions and logic + 1 << 8, or 0
 const GLK_FOG: u64 = 77 // type, projection << 3, range << 4
 const GLK_ZTEX: u64 = 78
 const GLK_BLEND: u64 = 79
-const GLK_UNIT: u64 = 80 // wrap s, t << 2, linear when near << 4, far << 5, mipmaps << 6, diagonal << 8, fast << 9, flat << 10
+const GLK_UNIT: u64 = 80 // wrap s, t << 2, linear when near << 4, far << 5, mipmaps << 6, diagonal << 8, fast << 9, flat << 10, used << 12, anisotropic << 13
 const GLF_ES: u32 = 1
 const GLF_SCALED: u32 = 2
 const GLF_DEPTH: u32 = 4 // the program works the depth out
@@ -145,6 +145,9 @@ pub fn gl_start(c: Cpu, how: u32, scale: u32, mode: u32, dir: [u8]) -> bool need
     let hard = (caps & GLC_HARD) != 0 && ours
     st32(g + GL_HARD, if hard { 1 } else { 0 })
     log_line("drawing with ${if (mode & 8) != 0 { "Vulkan" } else if mtl_on(g) { "Metal" } else { "OpenGL" }} at ${ld32(g + GL_SCALE)}x, vertices on the ${if hard { "GPU" } else if ours { "processor, since the GPU can't" } else { "processor" }}${if (mode & 8) != 0 && ld64(ld64(g + GL_VK) + VKO_SLOTS + VKS_CLOCK) == 0 { "; this GPU has no clock to time it by" } else { "" }}")
+    stf(g + GL_WIDE_W, 1.0)
+    stf(g + GL_WIDE_H, 1.0)
+    stf(g + GL_WINDOW, 4.0f32 / 3.0f32)
     put64(c, GL_AT, g)
     ub_run(g)
     gx_dirty(c)
@@ -280,7 +283,7 @@ fn gl_key(c: Cpu, k: u64) needs { std.Unsafe } {
     if ld64(g + GL_VK) != 0 { f |= GLF_ZERO }
     if (caps & GLC_METAL) != 0 { f |= GLF_METAL | ld32(g + GL_SCALE) << 8 | (if ld32(g + GL_BOXING) != 0 { GLF_BOX } else { 0 }) }
     if early { f |= GLF_EARLY }
-    if (zm & 1) != 0 && ((zt >> 2 & 3) != 0 && !early || (caps & GLC_CLAMP) == 0 || ld32(g + GL_FAST) == 0) { f |= GLF_DEPTH }
+    if (zm & 1) != 0 && ((zt >> 2 & 3) != 0 && !early || (caps & GLC_CLAMP) == 0 || ld32(g + GL_FAST) == 0 || !pg_on(c, PG_FAST_DEPTH)) { f |= GLF_DEPTH }
     if (caps & GLC_CLAMP) == 0 { f |= GLF_LEVEL }
     gl_put(k, GLK_FLAGS, f)
     for i in 0..8u32 {
@@ -294,11 +297,10 @@ fn gl_key(c: Cpu, k: u64) needs { std.Unsafe } {
         let mip = m >> 5 & 3
         // A copy still on the GPU may be larger than it was, so only sampling by proportion will do.
         let kept = ld32(u + T_IMAGE) >= C_WAYS.to_u32()
-        let v = m & 15 | (m >> 4 & 1) << 4 | (m >> 7 & 1) << 5 | mip << 6 | (m >> 8 & 1) << 8 | ld32(u + T_FLAT) << 10 | 0x1000
         // Hardware can only do sizes and wraps that it agrees with the console about.
         let odd = odd_w && ((m & 3) == 1 || (m & 3) == 2) || odd_h && ((m >> 2 & 3) == 1 || (m >> 2 & 3) == 2) || (odd_w || odd_h) && mip != 0
-        if ld32(g + GL_FAST) != 0 && !odd || kept { v |= 0x200 }
-        gl_put(k, GLK_UNIT + i.to_u64(), v)
+        let fast = ld32(g + GL_FAST) != 0 && !odd && pg_on(c, PG_FAST_SAMPLING) || kept
+        gl_put(k, GLK_UNIT + i.to_u64(), m & 15 | (m >> 8 & 1) << 8 | gl_filter(c, g, u, fast) | (if fast { 0x1200 } else { 0x1000 }))
     }
 }
 
@@ -324,7 +326,14 @@ fn gl_fixed(c: Cpu, g: u64, k: u64, n: u64) needs { std.Unsafe } {
             2 => 2,
             _ => 1,
         }
-        gl_put(n, o + 1, if (v & 0x200) != 0 { v & 63 | mips << 6 | 255 << 16 } else { 1 << 31 })
+        // An anisotropic sampler works the level of detail out itself, so it has to know the limits.
+        let lim: u32 = 0xFF00
+        if (v & 0x2000) != 0 {
+            let t = ld32(tex_unit(c, i) + T_LODS)
+            if mips != 0 { lim = std.num.min(t & 255, t >> 8 & 255) | t & 0xFF00 }
+            lim |= gl_sharp(g) << 16
+        }
+        gl_put(n, o + 1, if (v & 0x200) != 0 { v & 63 | mips << 6 | lim << 8 } else { 1 << 31 })
     }
 
     let bm = bp(c, 0x41)
@@ -499,7 +508,7 @@ fn gl_numbers(c: Cpu, k: u64, u: u64) needs { std.Unsafe } {
         }
         if (v >> 10 & 3) == 0 {
             let lim = ld32(t + T_LODS)
-            gl_put(u, o + 2, (sbits(ld32(t + T_MODE), 9, 8) >> 1).to_u32())
+            gl_put(u, o + 2, (sbits(ld32(t + T_MODE), 9, 8) >> 1).to_u32() + pg_lod(t, ld32(get64(c, GL_AT) + GL_SCALE)))
             let most = std.num.max(lim & 255, lim >> 8 & 255) / 16 + 1
             let end = gl_last(ld32(t + T_W), ld32(t + T_H), most)
             gl_put(u, o + 3, lim & 0xFFFF | end << 16)
@@ -764,6 +773,7 @@ fn gl_copy(c: Cpu, v: u32, left: i32, top: i32, right: i32, bottom: i32, stride:
     let screen = (v >> 14 & 1) != 0
     gl_flush(c)
     let old = ld32(g + GL_BOXING)
+    if screen { gl_wide_frame(c, g) }
     if screen && old != 0 {
         st32(g + GL_BOXING, old - 1)
         if old == 1 { gx_dirty(c) }
@@ -778,7 +788,11 @@ fn gl_copy(c: Cpu, v: u32, left: i32, top: i32, right: i32, bottom: i32, stride:
     if stride == 0 { return false }
     if ld32(g + GL_KEEP) != 0 {
         gl_ready(c, six)
-        if if screen { gl_keep_screen(c, v, left, top, right, bottom, stride) } else { gl_keep_texture(c, v, left, top, stride) } { return true }
+        if if screen { gl_keep_screen(c, v, left, top, right, bottom, stride) } else { gl_keep_texture(c, v, left, top, stride) } {
+            // The game looks at it with the processor.
+            if !pg_on(c, if screen { PG_XFB_TEXTURE } else { PG_EFB_TEXTURE }) { gl_write(c, bp(c, 0x4B) << 5, 32) }
+            return true
+        }
     }
     gl_forget(c, bp(c, 0x4B) << 5 & 0x01FF_FFFF, stride * (bottom - top).to_u32() * 2)
     if ld32(g + GL_OWNER) != 1 { return false }

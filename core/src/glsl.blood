@@ -109,14 +109,19 @@ fn gl_wrap(mode: u32) -> str {
     }
 }
 
-/// Functions that sample unit `u`: `xU(coordinate in 1/128 texels, derivatives)`.
-fn gl_sampler(mut b: std.bytes.Bytes, u: u32, v: u32) {
+/// Functions that sample unit `u`: `xU(coordinate in 1/128 texels, derivatives)`. The derivatives have signs
+/// if any unit is anisotropic.
+fn gl_sampler(mut b: std.bytes.Bytes, u: u32, v: u32, signs: bool) {
     let mip = v >> 6 & 3
     let flat = v >> 10 & 3
     let fast = (v >> 9 & 1) != 0
     let near = v >> 4 & 1
     let far = v >> 5 & 1
     b.push_str("uniform sampler2D s$u;\n")
+    if (v >> 13 & 1) != 0 {
+        b.push_str("ivec4 x$u(ivec2 c,vec4 d){vec2 z=vec2(T[$u].xy+1);float k=exp2(float(T[$u].z)/16.0);return ivec4(textureGrad(s$u,vec2(c)/(128.0*z),d.xy*k/z,d.zw*k/z)*255.0+0.5);}\n")
+        return
+    }
     if !fast {
         b.push_str("ivec4 g$u(int x,int y,int l){return ivec4(texelFetch(s$u,ivec2(x,y),l)*255.0+0.5);}\n")
         b.push_str("int h$u(int v,int n){return ${gl_wrap(v & 3)};}\nint k$u(int v,int n){return ${gl_wrap(v >> 2 & 3)};}\n")
@@ -132,6 +137,7 @@ fn gl_sampler(mut b: std.bytes.Bytes, u: u32, v: u32) {
         return
     }
     // The coordinates' change across the block, as a level of detail in sixteenths.
+    if signs { b.push_str("d=abs(d);") }
     b.push_str(if (v >> 8 & 1) != 0 { "vec2 e=d.xy+d.zw;" } else { "vec2 e=max(d.xy,d.zw);" })
     b.push_str("int l=floatBitsToInt(max(e.x,e.y));l=((l&0x7F800000)>>19)-2032+((l&0x7FFFFF)>>19)+T[$u].z;\n")
     b.push_str("bool f=l>0?${far == 1}:${near == 1};int lo=T[$u].w&255,hi=T[$u].w>>8&255;l=l>hi?hi:l<lo?lo:l;\n")
@@ -444,10 +450,12 @@ fn gl_fragment(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
     let metal = (flags & GLF_METAL) != 0
     if metal { mtl_begin(mut b, k) } else { gl_inputs(mut b, k) }
     let lods = false
+    let signs = false
+    for u in 0..8u64 { if (gl_get(k, GLK_UNIT + u) >> 13 & 1) != 0 { signs = true } }
     for u in 0..8u32 {
         let v = gl_get(k, GLK_UNIT + u.to_u64())
         if v == 0 || ntex == 0 { continue }
-        gl_sampler(mut b, u, v)
+        gl_sampler(mut b, u, v, signs)
         if (v >> 10 & 3) == 0 { lods = true }
     }
     if ntex != 0 {
@@ -456,7 +464,7 @@ fn gl_fragment(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
     }
     if lods {
         // Change to the right and downwards from the first pixel of the block of four.
-        b.push_str("vec4 dd(vec3 v){vec3 x=dFdx(v),y=dFdy(v);vec2 p=vec2(ivec2(gl_FragCoord.xy)&1);v-=x*p.x+y*p.y;x+=v;y+=v;vec2 a=v.xy/v.z;return abs(vec4(a-x.xy/x.z,a-y.xy/y.z));}\n")
+        b.push_str("vec4 dd(vec3 v){vec3 x=dFdx(v),y=dFdy(v);vec2 p=vec2(ivec2(gl_FragCoord.xy)&1);v-=x*p.x+y*p.y;x+=v;y+=v;vec2 a=v.xy/v.z;return ${if signs { "" } else { "abs" }}(vec4(a-x.xy/x.z,a-y.xy/y.z));}\n")
     }
     // With a texture barrier in place of framebuffer fetch, the pixel goes in and out by hand.
     let by_hand = (w & GLB_FETCH) != 0 && (flags & GLF_ES) == 0

@@ -15,7 +15,7 @@ const VKC_MARKS: u32 = 8
 const VKC_COPY: u32 = 9 // image, x, y, w, h, how
 const VKC_SCREEN: u32 = 10 // image, x, y, w, h, lines, weights, first, last, ratio, power
 const VKC_GRAB: u32 = 11 // image, w, h
-const VKC_START: u32 = 12 // w, h
+const VKC_START: u32 = 12 // w, h, GL_SHAPE
 const VKC_SHOW: u32 = 13 // image, top, bottom, of, lines of texels or 0 if not YUYV, their width
 const VKC_PRESENT: u32 = 14
 const VKC_READ: u32 = 15
@@ -322,16 +322,22 @@ fn vk_enter_efb(v: u64, t: u64, p: u64, end: u64) needs { std.Unsafe, Pool } {
     if ld32(r + VKR_IN) == VKD_EFB + 1 { return }
     vk_leave_pass(v)
     let a = vk_put32(t + 0x100, [640, 528, 0, 0])
+    let deep: u64 = 0 // depths are 1 read, 2 written
     let o = p
     while o < end {
         let k = ld32(o)
         if k == VKC_DRAW {
             if o != p && (ld32(o + 12) != 0 || vk_apart(v)) { break }
+            let how = ld32(o + 36)
+            if (how & 1) != 0 { deep = std.num.max(deep, if (how >> 8 & 1) != 0 { 2 } else if (how >> 4 & 7) != 7 { 1 } else { 0 }) }
             for q in 0..ld32(o + 8 + 32).to_u64() {
                 let w = o + 8 + 112 + q * 24
                 vk_widen(a, ld32(w + 8).to_i32(), ld32(w + 12).to_i32(), ld32(w + 16).to_i32() - ld32(w + 8).to_i32(), ld32(w + 20).to_i32() - ld32(w + 12).to_i32())
             }
-        } else if k == VKC_CLEAR { vk_widen(a, ld32(o + 8).to_i32(), ld32(o + 12).to_i32(), ld32(o + 16).to_i32(), ld32(o + 20).to_i32()) } else if k != VKC_IMAGE { break }
+        } else if k == VKC_CLEAR {
+            vk_widen(a, ld32(o + 8).to_i32(), ld32(o + 12).to_i32(), ld32(o + 16).to_i32(), ld32(o + 20).to_i32())
+            if (ld32(o + 32) & 4) != 0 { deep = 2 }
+        } else if k != VKC_IMAGE { break }
         o += ld32(o + 4).to_u64() * 8
     }
     let c = r + VKR_WAIT_C
@@ -363,6 +369,7 @@ fn vk_enter_efb(v: u64, t: u64, p: u64, end: u64) needs { std.Unsafe, Pool } {
     }
     let s = ld32(v + VKO_SCALE)
     let pass = (if start && ld32(c) != 0 { 1u64 } else { 0 }) + (if start && ld32(z) != 0 { 3 } else { 0 }) + (if drop && !vk_apart(v) { 9 } else { 0 })
+    if vk_has(v, VKU_ASIDE) && deep < 2 && ld32(z) == 0 { pass = VKP_ASIDE + pass % 3 + deep * 3 }
     vk_enter(v, t, pass, ld64(r + VKR_FB + ld32(r + VKR_HALF).to_u64() * 8), ld32(a) * s, ld32(a + 4) * s, (ld32(a + 8) - ld32(a)) * s, (ld32(a + 12) - ld32(a + 4)) * s, 640 * s, 528 * s, ld32(c + 20), ld32(z + 20))
     st32(r + VKR_IN, VKD_EFB + 1)
     if !start {
@@ -385,6 +392,7 @@ fn vk_wipe(v: u64, t: u64, q: u64, what: u32, color: u32, z: u32) needs { std.Un
         let _ = vk_put32(t + n * 24, [2, 0, vk_deep(z), 0, 0, 0])
         n += 1
     }
+    if n == 0 { return }
     let rect = vk_put32(t + 0x40, [ld32(q) * s, ld32(q + 4) * s, ld32(q + 8) * s, ld32(q + 12) * s, 0, 1])
     vk_cmd(v, VKF_CMD_CLEAR, n, t, 1, rect)
 }
@@ -771,7 +779,7 @@ fn vk_play(v: u64, t: u64, n: u64) needs { std.Unsafe, Pool } {
                     st32(r + VKR_HALF, 1 - half)
                     st32(r + VKR_SAME, 0)
                     st32(r + VKR_UNI, NONE)
-                    vk_enter(v, t, 2, ld64(r + VKR_FB + (1 - half).to_u64() * 8), 0, 0, wide, high, wide, high, 0, 0)
+                    vk_enter(v, t, if vk_has(v, VKU_ASIDE) { VKP_ASIDE + 2 } else { 2 }, ld64(r + VKR_FB + (1 - half).to_u64() * 8), 0, 0, wide, high, wide, high, 0, 0)
                     st32(r + VKR_IN, VKD_EFB + 1)
                     vk_test(v, 0)
                     vk_say_push(v, [six, 0, 0, 0])
@@ -816,7 +824,7 @@ fn vk_play(v: u64, t: u64, n: u64) needs { std.Unsafe, Pool } {
                 vk_settle(v, t)
                 vk_bring_small(v, t, 0, ld32(o).to_u64(), 0, 0, 0, x, y)
             }
-            VKC_START => vk_start_show(v, t, ld32(o), x),
+            VKC_START => vk_start_show(v, t, ld32(o), x, ldf(o + 8)),
             VKC_SHOW => vk_play_show(v, t, o),
             VKC_PRESENT => st32(r + VKR_ASKED, 1),
             VKC_READ => {
@@ -969,9 +977,9 @@ fn vk_chain(v: u64, t: u64) -> bool needs { std.Unsafe, Pool } {
     vk_tell("vulkan: window of $w x $h, $n images, format ${ld32(v + VKO_FORMAT)}, mode $mode, turned $turn")
     true
 }
-/// Starts a picture for the window, or for its stand-in of w by h: black, with room for 4:3 in the middle.
+/// Starts a picture for the window, or for its stand-in of w by h: black, with the picture in the middle.
 @overflow(wrap)
-fn vk_start_show(v: u64, t: u64, wide: u32, high: u32) needs { std.Unsafe, Pool } {
+fn vk_start_show(v: u64, t: u64, wide: u32, high: u32, shape: f32) needs { std.Unsafe, Pool } {
     let w = wide
     let h = high
     let r = v + VKO_REC
@@ -1006,10 +1014,10 @@ fn vk_start_show(v: u64, t: u64, wide: u32, high: u32) needs { std.Unsafe, Pool 
         vk_enter(v, t, VKP_SHOW, ld64(e + VKE_TARGET), 0, 0, w, h, w, h, 255, 0)
         st32(r + VKR_SHOWING, 2)
     }
+    stf(v + VKO_ACROSS, w.to_f32() / h.to_f32())
     st32(r + VKR_IN, VKD_WINDOW + 1)
-    let pw = if w * 3 > h * 4 { h * 4 / 3 } else { w }
-    let ph = if w * 3 > h * 4 { h } else { w * 3 / 4 }
-    let _ = vk_put32(r + VKR_AT, [(w - pw) / 2, (h - ph) / 2, pw, ph])
+    let (pw, ph) = gl_frame(shape, w.to_i32(), h.to_i32())
+    let _ = vk_put32(r + VKR_AT, [(w - pw.to_u32()) / 2, (h - ph.to_u32()) / 2, pw.to_u32(), ph.to_u32()])
 }
 @overflow(wrap)
 fn vk_play_show(v: u64, t: u64, o: u64) needs { std.Unsafe, Pool } {

@@ -1,0 +1,182 @@
+/// Two settings about floating point that few games need, from Dolphin's Interpreter_FPUtils.h.
+///
+/// PG_FPRF: FPSCR says what kind of number the last result was. That is worked out only when a program reads FPSCR;
+/// until then the result itself is kept here, which costs translated code little.
+/// PG_DIV_ZERO: dividing and the estimates 1/x and 1/sqrt(x) set the exception bits, and raise the exception if the
+/// program wants it. As in Dolphin's translator no other instruction does.
+namespace gekko
+
+const PG_LAST: u64 = O_HW + 0x18100 // the last result, a double. This and the next are part of the machine
+const PG_LAST_KIND: u64 = PG_LAST + 8 // u8: 0 for none, 1 double, 2 single
+const PG_LAST_CMP: u64 = PG_LAST + 9 // u8: the host's flags after a later comparison, or 0
+
+/// Does what the settings ask for around instruction `i`, whose opcode is 4, 59 or 63, and runs it.
+fn pg_exec_fp(c: Cpu, i: u32) needs { std.Unsafe, Pool } {
+    let fprf = pg_on(c, PG_FPRF)
+    if fprf && !pg_sets_fprf(i) { pg_settle(c) }
+    let raises = false
+    if pg_divides(c, i) {
+        let (write, trap) = pg_divide(c, i)
+        raises = trap
+        if !write {
+            rec1(c, i)
+            if raises { raise(c, 0x700, get(c, O_PC), 0x10_0000) }
+            return
+        }
+    }
+    match i >> 26 {
+        4 => exec4(c, i),
+        59 => exec59(c, i),
+        _ => exec63(c, i),
+    }
+    if fprf && pg_sets_fprf(i) {
+        put64(c, PG_LAST, if pg_second(i) { ps1b(c, rd(i)) } else { ps0b(c, rd(i)) })
+        put(c, PG_LAST_KIND, if i >> 26 == 63 && (i >> 1 & 0x3FF) != 12 { 1 } else { 2 })
+    }
+    if raises { raise(c, 0x700, get(c, O_PC), 0x10_0000) }
+}
+/// Whether `i` is arithmetic, whose result FPSCR describes. (Comparisons are, too, but on their own.)
+fn pg_sets_fprf(i: u32) -> bool {
+    let x = i >> 1 & 31
+    match i >> 26 {
+        4 => x >= 10 && x != 16 && x != 23 && x != 22 && x != 19 && x != 17,
+        59 => true,
+        63 => x >= 18 && x != 23 || (i >> 1 & 0x3FF) == 12,
+        _ => false,
+    }
+}
+/// ps_sum1 is judged by its second half.
+fn pg_second(i: u32) -> bool { i >> 26 == 4 && (i >> 1 & 31) == 11 }
+/// Whether PG_DIV_ZERO is on and is about `i`. Dolphin's translator leaves ps_div out.
+fn pg_divides(c: Cpu, i: u32) -> bool needs { std.Unsafe } {
+    let op = i >> 26
+    let x = i >> 1 & 31
+    let kind = x == 18 && op != 4 || x == 24 && op != 63 || x == 26 && op != 59
+    (op == 4 || op == 59 || op == 63) && kind && pg_on(c, PG_DIV_ZERO)
+}
+
+/// Brings FPSCR up to date.
+fn pg_settle(c: Cpu) needs { std.Unsafe } {
+    let kind = get(c, PG_LAST_KIND)
+    if kind == 0 { return }
+    let v = get(c, O_FPSCR)
+    if (kind & 255) != 0 { v = v & ~0x1_F000u32 | pg_class(get64(c, PG_LAST), (kind & 255) == 2) << 12 }
+    if kind >> 8 != 0 {
+        // Less, equal, greater, unordered.
+        let r = match kind >> 8 {
+            8 => 8u32,
+            6 => 2,
+            2 => 4,
+            _ => 1,
+        }
+        v = v & ~0xF000u32 | r << 12
+    }
+    put(c, O_FPSCR, v)
+    put(c, PG_LAST_KIND, 0)
+}
+/// The five bits for number `b`; a single is given as a double.
+fn pg_class(b: u64, single: bool) -> u32 {
+    let minus = b >> 63 != 0
+    let size = b & ~SIGN
+    if size > EXPM { return 0x11 }
+    if size == EXPM { return if minus { 9 } else { 5 } }
+    if size == 0 { return if minus { 0x12 } else { 2 } }
+    let least = if single { 0x3810_0000_0000_0000u64 } else { 0x0010_0000_0000_0000 }
+    if size < least { return if minus { 0x18 } else { 0x14 } }
+    if minus { 8 } else { 4 }
+}
+
+const PG_ZX: u32 = 0x0400_0000
+const PG_VX: u32 = 0x01F8_0700 // all kinds of invalid operation
+fn pg_snan(b: u64) -> bool { nan(b) && (b & 0x0008_0000_0000_0000) == 0 }
+/// What dividing `a` by `b` sets in FPSCR, and whether it leaves the bits about rounding alone.
+fn pg_quotient(a: f64, b: f64) -> (u32, bool) {
+    let r = a / b
+    if r != r {
+        let bad: u32 = if pg_snan(a.to_bits()) || pg_snan(b.to_bits()) { 0x0100_0000 } else { 0 }
+        if a == a && b == b { bad = if b == 0.0 { 0x0020_0000 } else { 0x0040_0000 } }
+        return (bad, false)
+    }
+    (if b == 0.0 && (r.to_bits() & ~SIGN) == EXPM { PG_ZX } else { 0 }, true)
+}
+/// The same for an estimate of 1/v or, if `root`, 1/sqrt(v).
+fn pg_estimate(v: f64, root: bool) -> (u32, bool) {
+    let b = v.to_bits()
+    if v == 0.0 { return (PG_ZX, false) }
+    if root && v < 0.0 { return (0x200, false) }
+    if pg_snan(b) { return (0x0100_0000, false) }
+    (0, (b & ~SIGN) < EXPM)
+}
+/// Sets the exception bits for `i`. Returns whether its result is to be written and whether it raises the exception.
+fn pg_divide(c: Cpu, i: u32) -> (bool, bool) needs { std.Unsafe } {
+    let v = get(c, O_FPSCR)
+    let pair = i >> 26 == 4
+    let x = i >> 1 & 31
+    let bad: u32 = 0
+    for k in 0..(if pair { 2u32 } else { 1 }) {
+        let b = if k == 0 { ps0(c, rb(i)) } else { ps1(c, rb(i)) }
+        let (more, keep) = if x == 18 { pg_quotient(ps0(c, ra(i)), b) } else { pg_estimate(b, x == 26) }
+        bad |= more
+        if !keep { v &= ~0x6_0000u32 }
+    }
+    if (bad & ~v) != 0 { v |= 0x8000_0000 }
+    v = pg_summary(v | bad)
+    put(c, O_FPSCR, v)
+    let stops = (v & 0x10) != 0 && (bad & PG_ZX) != 0 || (v & 0x80) != 0 && (bad & PG_VX) != 0
+    (pair || !stops, bad != 0 && (v & 0x4000_0000) != 0 && (get(c, O_MSR) & 0x900) != 0)
+}
+/// `v` with the two bits that sum up the others.
+fn pg_summary(v: u32) -> u32 {
+    let r = v & 0x9FFF_FFFF
+    if (r & PG_VX) != 0 { r |= 0x2000_0000 }
+    if (r >> 22 & r & 0xF8) != 0 { r |= 0x4000_0000 }
+    r
+}
+
+/// For the comparisons of translator and interpreter: whether FPSCR differs in what the settings are about.
+fn pg_differs(a: Cpu, b: Cpu) -> bool needs { std.Unsafe, std.sys.Stdio } {
+    let mask: u32 = 0
+    if pg_on(a, PG_FPRF) { mask |= 0x1_F000 }
+    if pg_on(a, PG_DIV_ZERO) { mask |= PG_ZX | PG_VX | 0xE000_0000 }
+    if mask == 0 { return false }
+    pg_settle(a)
+    pg_settle(b)
+    let x = get(a, O_FPSCR) & mask
+    let y = get(b, O_FPSCR) & mask
+    if x != y { std.sys.Stdio.eprintln("fpscr jit ${hex(x.to_u64())} interp ${hex(y.to_u64())}") }
+    x != y
+}
+fn pg_fresh(c: Cpu) needs { std.Unsafe } {
+    put(c, O_FPSCR, 0)
+    put(c, PG_LAST_KIND, 0)
+}
+
+// ---- Translated code ------------------------------------------------------------------------------------
+
+/// After code for `i` that isn't the interpreter: keeps what `pg_settle` will want.
+fn pg_note(mut j: Jit, i: u32) needs { std.Unsafe } {
+    if !pg_on(j.c, PG_FPRF) { return }
+    let x = i >> 1 & 0x3FF
+    let compares = i >> 26 == 63 && (x == 0 || x == 32)
+    if !compares && !pg_sets_fprf(i) { return }
+    let at = PG_LAST & 0xFFF
+    if compares {
+        // The comparison's flags are still there, and stay for a branch after it.
+        e(mut j, 0xD53B_4201) // mrs x1, nzcv
+        e(mut j, 0x531C_7C21) // lsr w1, w1, #28
+        e(mut j, a64.sh12(a64.ADDI | a64.X, 2, ST, (PG_LAST >> 12).to_u32()))
+        e(mut j, 0x3900_0041 | (at + 9).to_u32() << 10) // strb w1, [x2, #at + 9]
+        return
+    }
+    let d = i >> 21 & 31
+    let v: u32 = 0
+    if !pg_second(i) { v = dsrc(mut j, d, 0) }
+    e(mut j, a64.sh12(a64.ADDI | a64.X, 2, ST, (PG_LAST >> 12).to_u32()))
+    if pg_second(i) {
+        e(mut j, 0x5E18_0400 | sp_qsrc(mut j, d, 0) << 5) // mov d0, v.d[1]
+        v = 0
+    }
+    e(mut j, a64.str_d(v, 2, at))
+    e(mut j, a64.movz(0, if i >> 26 == 63 && x != 12 { 1 } else { 2 }))
+    e(mut j, a64.str(0, 2, at + 8))
+}

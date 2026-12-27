@@ -21,6 +21,7 @@ It is not a complete port of Dolphin: Dolphin is about 500,000 lines and this is
 | Sound, low level (`--dsp lle`) | DSP instruction interpreter | 60,000 random programs, no differences; three music players, same samples |
 | Discs | ISO/GCM, CISO, GCZ, WIA, RVZ, also trimmed or purged; a second disc with `--disc2` | 349 results equal; 301 of 320 timings within 10 ticks; two discs: 355 equal |
 | Start of a game, graphics FIFO timing | as Dolphin leaves and times them; `--language`, `--component` | 6 kinds of start, no differences; FIFO: 930 results equal |
+| Settings for each game | made from Dolphin's own files: settings, patches and codes; `<game code>.ini` beside the saves wins over them. Not all settings have something to set yet | 2,179 games in 4 revisions read alike; 978 processor and 111 picture results. No game that needs one has been run |
 | Cheats, saves | Action Replay and Gecko codes (`--cheats FILE.ini`), `.gci` import and export | codes: 780 results equal |
 | Video, serial, expansion interfaces, memory cards | yes; a card can be a folder of `.gci` files, as in Dolphin | 879 of 882 results equal, the other three hash the time of day; folders: 486 results and 131 files equal |
 | Controller ports | bongos, steering wheel, keyboard, dance mat, or a Game Boy Advance emulator over TCP | 260 results for each and 811 for the link, no differences; the link only with a scripted Game Boy |
@@ -30,7 +31,7 @@ It is not a complete port of Dolphin: Dolphin is about 500,000 lines and this is
 | GPU renderer, Vulkan (the Android app's default) | Vulkan 1.1, written in Blood, including its SPIR-V compiler. `--renderer vulkan` and `vulkan-fast` in `gekko`; on a Mac that needs `brew install molten-vk vulkan-loader` | 14 of 2,501 random scenes differ for no known excuse when it can read the framebuffer, 59 on this Mac's driver, which lacks logic operations; with vertices on the GPU, as in `vulkan-fast`, 77 and 115; both games' openings on the Android emulator |
 | GPU renderer, OpenGL | OpenGL and OpenGL ES, at 1 to 4 times the resolution. `--renderer gl` is the exact one, `gl-fast` keeps framebuffer copies and vertices on the GPU | 2,289 of 2,501 random scenes close to the software renderer, 27 differ for no known excuse; with vertices on the GPU 2,184 and 90; Metroid Prime to its first gameplay, at most 1.4% of pixels visibly off |
 | Mac app | window, sound, four gamepads, keyboard, loading screen (`--no-splash` skips it) | - |
-| Android app | touch controls, gamepads, sound, save states, GPU drawing, loading screen | on the emulator: Metroid Prime's opening; changing discs, cheats, settings, and moving saves with test discs |
+| Android app | touch controls, gamepads, sound, save states, GPU drawing, loading screen | on the emulator: Metroid Prime's opening; changing discs, cheats, settings, and moving saves with test discs; 16:9 with the widescreen hack in Twilight Princess, kept after a restart |
 
 ## What does not
 
@@ -39,7 +40,7 @@ It is not a complete port of Dolphin: Dolphin is about 500,000 lines and this is
 - **Two-disc games**: only tried with test discs, not with a real game
 - **Wii**: nothing at all; GameCube comes first
 - **Devices on Android**: only a folder as a memory card has been tried there. The app has no screen for them: they are set in `devices.txt`
-- Per-game fixes, Dolphin's built-in Game Boy Advance, netplay, debugger, x86-64
+- Dolphin's built-in Game Boy Advance, netplay, debugger, x86-64
 
 ## Speed
 
@@ -68,7 +69,16 @@ Android app needs a JDK and the Android SDK with its build tools, platform 36 an
 
     out/desktop [--renderer metal-fast|metal|gl-fast|gl|software] [--scale N] [--pal] [--threads N] [--saves DIR]
                 [--language 0-5] [--component] [--dsp hle|lle] FILE
+    out/gekko --game GZ2E01                   # the settings, patches and codes a game gets
     out/desktop --import-save FILE.gci --export-saves DIR   # moves saves, with or without a game
+
+`--filter nearest|linear` forces how textures are filtered and `--anisotropy 2` to `16` keeps slanted ones sharp, both
+in the fast renderers only; `--vertices cpu` keeps vertices off the GPU.
+
+`--aspect 4:3|auto|16:9|stretch` sets the picture's shape. `--widescreen-hack on` shows more of the world in a wider one
+instead of stretching it. It has the faults it has in Dolphin: things may be missing at the sides, and what a game draws
+from a copy of its own picture is narrowed twice, such as the sun in Twilight Princess. The apps have both in their
+graphics settings.
 
 `FILE` is a disc image or a DOL. Saves go to `~/.dolphin-blood`. F5 saves the state, F7 loads it, F9 resets,
 F11 is fullscreen, Tab runs at full speed and Esc quits. F1, or a gamepad's back button, opens a menu
@@ -94,6 +104,11 @@ itself is not needed. The test disc and devkitPro's sample programs are not in t
 
 Known differences from the interpreter, which Dolphin's ARM64 JIT shares: denormals stored by `psq_st` are
 not flushed, denormal double multiplicands are rounded as normals, and NaN payloads differ.
+
+## Credits
+
+Ported from [Dolphin](https://dolphin-emu.org) (GPL-2.0-or-later). `core/src/pgdata.blood` is made from its
+`Data/Sys/GameSettings` by `guest/mkgames.py`.
 
 ## Layout
 
