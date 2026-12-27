@@ -28,3 +28,24 @@ test "one list of games that need the MMU" {
     assert pg_value_of("GJXP51", 0, PG_MMU) != 0
     for id in ["GM8E01", "GJXE51", "GLME01", ""] { assert pg_value_of(id, 0, PG_MMU) == 0 }
 }
+
+// GLEE08 has one patch, on from the start. The menu writes only what the player changed, and that wins.
+test "a game's own patches, and the player's word on them" {
+    let game = pg_text("GLEE08", 0)
+    let list = pg_codes(game, "").list
+    assert list[0].name == "Fix audio issues" && list[0].on && list[0].patch
+    assert list[0].lines == [(0x8015_0E94, 4), (0x6000_0000, 0)]
+    let off = app_cheats_switch(game, "", 0, false)
+    assert !pg_codes(game, off).list[0].on
+    assert pg_codes(game, app_cheats_switch(game, off, 0, true)).list[0].on
+}
+test "lines of patches" {
+    let one = pg_codes("", "[OnFrame]\n$$a\n0x80400004:word:0x1234:0x0707\n0x80400008:byte:12\n0x8040000C=dword:5\n0x80400010:float:1\n").list[0]
+    assert one.lines == [(0x8040_0004, 2 | 256), (0x1234, 0x0707), (0x8040_0008, 1), (12, 0)]
+}
+test "later files win, and one for a revision comes last" {
+    assert pg_value_of("GM8E01", 0, PG_ASPECT) == 2
+    assert pg_value_of("GQPE78", 0, PG_ROUND) == 1
+    assert pg_value_of("GB3E51", 0, PG_PROGRESSIVE) == 0
+    assert pg_value_of("XXXE01", 0, PG_EFB_TEXTURE) == 1
+}
