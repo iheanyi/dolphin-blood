@@ -125,12 +125,13 @@ const GLB_CLIP: u32 = 1 << 20 // only for `gl_head`
 pub fn gl_start(c: Cpu, how: u32, scale: u32, mode: u32, dir: [u8]) -> bool needs { std.Unsafe, Host, Pool, PoolSym } {
     let g = Host.zeroed(GL_SIZE)
     if g == 0 { return false }
+    // First, since programs from earlier runs are compiled at once.
+    st32(g + GL_FAST, mode >> 1 & 1)
     let caps = if (mode & 8) != 0 { vk_open(g, scale, (mode & 2) != 0, dir) } else { mtl_via_open(g, (mode & 16) != 0, how, scale, dir) }
     if caps == 0 { return false }
     st32(g + GL_CAPS, caps)
     st32(g + GL_SCALE, if (mode & 8) != 0 { ld32(ld64(g + GL_VK) + VKO_SCALE) } else if mtl_on(g) { mtl_scale(g) } else { glx_scale(g) })
     st32(g + GL_CHECK, mode & 1)
-    st32(g + GL_FAST, mode >> 1 & 1)
     st32(g + GL_KEEP, mode >> 2 & 1)
     // The exact renderers leave transforming and lighting to `vertex.blood`, which the software one uses too.
     // GEKKO_VERTICES=cpu or gpu decides for all.
