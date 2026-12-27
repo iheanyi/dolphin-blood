@@ -209,7 +209,7 @@ def graphics(name, how, known, most, **env):
 # leave the screen are cut by the GPU as well: colours vary over the whole triangle and not over each piece, and
 # everything beyond the far plane goes, both as in Dolphin's hardware renderers and not its software one.
 graphics('OpenGL', 'both', 27, 220, GEKKO_VERTICES='cpu')
-graphics('OpenGL, vertices too', 'both', 96, 328)
+graphics('OpenGL, vertices too', 'both', 90, 317)
 if sys.platform == 'darwin':
     graphics('Metal', 'metal-both', 14, 189, GEKKO_VERTICES='cpu')
     graphics('Metal, vertices too', 'metal-both', 78, 295)
