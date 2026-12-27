@@ -76,6 +76,7 @@ fn mtl_finish_text(mut b: std.bytes.Bytes, k: u64) needs { std.Unsafe } {
     let boxed = (flags & GLF_BOX) != 0
     b.push_str("};\nstruct Out{vec4 o [[color(0)]];${if boxed { "float mark [[color(1)]];" } else { "" }}${if depth { "float z [[depth(any)]];" } else { "" }}};\n")
     b.push_str("fragment Out f(V i [[stage_in]],vec4 o [[color(0)]],${if boxed { "float mark [[color(1)]]," } else { "" }}constant U& u [[buffer(0)]]")
+    if gl_get(k, GLK_UBER) != 0 { b.push_str(",constant ivec4* y [[buffer(1)]]") }
     let set = gl_text()
     for n in 0..8u32 {
         let v = gl_get(k, GLK_UNIT + n.to_u64())
@@ -90,6 +91,7 @@ fn mtl_finish_text(mut b: std.bytes.Bytes, k: u64) needs { std.Unsafe } {
     for n in 0..gen >> 4 & 15 { b.push_str("p.C$n=i.C$n;") }
     for n in 0..gen & 15 { b.push_str("p.V$n=i.V$n;") }
     b.push_bytes(set.view_of())
+    if gl_get(k, GLK_UBER) != 0 { b.push_str("p.Y=y;") }
     b.push_str("p.go();\nOut r;r.o=p.o;${if boxed { "r.mark=p.mark;" } else { "" }}${if depth { "r.z=p.gl_FragDepth;" } else { "" }}return r;}\n")
 }
 

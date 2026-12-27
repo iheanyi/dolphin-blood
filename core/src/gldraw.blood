@@ -242,6 +242,8 @@ fn glx_program(g: u64, vertex: [u8], fragment: [u8]) -> u32 needs { std.Unsafe, 
     for k in 0..9u32 { glx_unit(d, p, k) }
     let block = Pool.glx_1pu(ld64(d + GLX_GET_BLOCK), p, glx_name(d, "U"))
     if block != NONE { glx3(d, GLX_BLOCK_BINDING, p, block, 0) }
+    let more = Pool.glx_1pu(ld64(d + GLX_GET_BLOCK), p, glx_name(d, "W"))
+    if more != NONE { glx3(d, GLX_BLOCK_BINDING, p, more, 1) }
     let e = d + GLD_PROGRAMS + n.to_u64() * 8
     st32(e, p)
     st32(e + 4, glx_uniform(d, p, "at"))
@@ -579,6 +581,7 @@ fn glx_draw(g: u64, r: u64, vertices: u64, n: u32, uniform_bytes: u32) needs { s
     let first = (at / stride).to_u32()
     let un = glx_stream(d, GLE_NUMBERS, GLD_UBO, GLD_UBO_AT, GL_UBO_SIZE, ld32(d + GLD_ALIGN).to_u64(), r + GLR_UNI * 4, uniform_bytes.to_u64())
     Pool.glx_range(ld64(d + GLX_BIND_BUFFER_RANGE), GLE_NUMBERS, 0, ld32(d + GLD_UBO), un.to_i64(), uniform_bytes.to_i64())
+    ub_bind(g, r)
     glx_layout(d, l)
     for k in 0..8u32 {
         let t = gl_get(r, GLR_TEX + (k * 2).to_u64())

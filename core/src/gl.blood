@@ -118,6 +118,7 @@ const GLB_RAW: u32 = 1 << 19 // the source factor is OpenGL's
 pub fn gl_start(c: Cpu, how: u32, scale: u32, mode: u32, dir: [u8]) -> bool needs { std.Unsafe, Host, Pool } {
     let g = Host.zeroed(GL_SIZE)
     if g == 0 { return false }
+    ub_open(c, g)
     let caps = mtl_via_open(g, (mode & 16) != 0, how, scale, dir)
     if caps == 0 { return false }
     st32(g + GL_CAPS, caps)
@@ -126,6 +127,7 @@ pub fn gl_start(c: Cpu, how: u32, scale: u32, mode: u32, dir: [u8]) -> bool need
     st32(g + GL_FAST, mode >> 1 & 1)
     st32(g + GL_KEEP, mode >> 2 & 1)
     put64(c, GL_AT, g)
+    ub_run(g)
     gx_dirty(c)
     true
 }
@@ -143,11 +145,11 @@ fn gl_begin(c: Cpu) needs { std.Unsafe, Pool } {
     gl_key(c, k)
     gl_fixed(c, g, k, n)
     gl_numbers(c, k, n + GLR_UNI * 4)
-    gl_put(n, GLR_PROG, gl_program(g, k))
+    gl_put(n, GLR_PROG, ub_program(g, k, n))
     if ld32(g + GL_BOXING) != 0 && !mtl_on(g) {
         gl_put(k, GLK_FLAGS, gl_get(k, GLK_FLAGS) & ~GLF_EARLY | GLF_MARK)
         gl_put(k, GLK_BLEND, 0)
-        gl_put(n, GLR_BOX, gl_program(g, k))
+        gl_put(n, GLR_BOX, ub_program(g, k, n))
     }
     if get(c, R_ORDER) != 0 { st32(g + GL_ODD, ld32(g + GL_ODD) | 1) }
     if ld32(g + GL_CHECK) != 0 { for i in 0..4u32 { gl_put(k, GLK_WORDS - 4 + i.to_u64(), bp(c, 0x40 + i)) } }
@@ -181,7 +183,10 @@ fn gl_program(g: u64, k: u64) -> u32 needs { std.Unsafe, Pool } {
                 st32(g + GL_PROGS, ld32(g + GL_PROGS) + 1)
                 st64(e, h)
             }
+            ub_layout(g, k)
+            let from = std.perf.now_ns()
             let p = mtl_via_program(g, k)
+            ub_waited(g, UBK_PROGRAM, from)
             st32(e + 8, p)
             return p
         }
@@ -498,7 +503,10 @@ pub fn gl_flush(c: Cpu) needs { std.Unsafe, Pool } {
     st32(g + GL_COUNT, 0)
     let r = g + GL_REC
     gl_ready(c, gl_get(r, GLR_SIX))
+    let first = ub_first(g, r)
+    let from = if first { std.perf.now_ns() } else { 0 }
     mtl_via_draw(g, r, g + GL_VERTS, n, GLU_WORDS.to_u32() * 4)
+    if first { ub_waited(g, UBK_DRAW, from) }
     st32(g + GL_OWNER, 1)
     st32(g + GL_BOXED, 1)
 }

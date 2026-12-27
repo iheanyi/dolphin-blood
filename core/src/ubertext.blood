@@ -1,0 +1,226 @@
+/// The general pixel program: does what any program of `glsl.blood` does, reading the key that one would be
+/// made from as numbers. After Dolphin's UberShaderPixel. Every sum here is the same as there, so that a
+/// picture doesn't change when a special program takes over; whoever changes one has to change the other,
+/// and `guest/check.py` compares them.
+namespace gekko
+
+/// A tree of comparisons that ends in one of `cases` for `v` from `from` on. Drivers get `switch` wrong or
+/// make slow code of it, says Dolphin.
+@overflow(wrap)
+fn ub_tree(mut b: std.bytes.Bytes, v: str, from: u64, cases: [str]) {
+    let n = cases.len()
+    if n == 1 {
+        b.push_str(cases[0])
+        return
+    }
+    let half = (n + 1) / 2
+    b.push_str("if($v<${from + half}){")
+    ub_tree(mut b, v, from, cases[0..half])
+    b.push_str("}else{")
+    ub_tree(mut b, v, from + half, cases[half..n])
+    b.push_str("}")
+}
+
+/// The key, four words to a vector: Y[0] coordinates and flags, Y[1] to Y[16] stages, Y[17] swap tables, Y[18]
+/// indirect stages, Y[19] alpha test, fog, depth texture and blending, Y[20] and Y[21] texture units.
+const UBT_NAMES: str = "ivec4 R[4],a,b,c,d,tex,ras,raw;ivec3 kc,J[4];ivec2 UV[8];vec4 E[8];int ka;\n";
+
+const UBT_TEXTURE: str = r#"
+int wrap(int v,int n,int how){return how==1?v&n:how==2?((v&(n+1))!=0?~v:v)&n:clamp(v,0,n);}
+ivec4 near(int u,int v,ivec4 t,ivec2 c,int l,bool f){
+l=min(l,t.w>>16);ivec2 z=t.xy>>l;c>>=l;
+if(!f){c>>=7;return texel(u,ivec2(wrap(c.x,z.x,v&3),wrap(c.y,z.y,v>>2&3)),l);}
+c-=64;ivec2 r=c&127;c>>=7;ivec2 p=ivec2(wrap(c.x,z.x,v&3),wrap(c.y,z.y,v>>2&3)),q=ivec2(wrap(c.x+1,z.x,v&3),wrap(c.y+1,z.y,v>>2&3));
+return (texel(u,p,l)*((128-r.x)*(128-r.y))+texel(u,ivec2(q.x,p.y),l)*(r.x*(128-r.y))+texel(u,ivec2(p.x,q.y),l)*((128-r.x)*r.y)+texel(u,q,l)*(r.x*r.y))>>14;}
+ivec4 look(int u,ivec2 c,vec4 e){
+int v=Y[20+(u>>2)][u&3],mip=v>>6&3,l=0;ivec4 t=T[u];bool one=(v>>10&3)!=0,f=(v>>10&3)==2;
+if(!one){
+vec2 g=(v>>8&1)!=0?e.xy+e.zw:max(e.xy,e.zw);
+l=floatBitsToInt(max(g.x,g.y));l=((l&0x7F800000)>>19)-2032+((l&0x7FFFFF)>>19)+t.z;
+f=l>0?(v>>5&1)!=0:(v>>4&1)!=0;int lo=t.w&255,hi=t.w>>8&255;l=l>hi?hi:l<lo?lo:l;}
+if((v&0x200)!=0){
+float n=0.0;
+if(l>0)n=mip==0?0.001:mip==1?max(float((l+8)>>4),0.001):mip==2?float(l)/16.0:max(float(l>>4),0.001);
+return smooth_texel(u,vec2(c)/(128.0*vec2(t.xy+1)),n);}
+if(mip==0||l<0)l=0;
+int r=mip==2?l&15:0;l=mip==1?(l+8)>>4:l>>4;
+ivec4 p=near(u,v,t,c,l,f);
+if(r!=0)p=(p*(16-r)+near(u,v,t,c,l+1,f)*r)>>4;
+return p;}
+ivec2 uv(vec3 v){vec2 p=v.xy/v.z*128.0;p+=sign(p)*(abs(p)*3e-7+0.01);return ivec2(clamp(p,-2147483520.0,2147483520.0))<<8>>8;}
+vec4 dd(vec3 v){vec3 x=dFdx(v),y=dFdy(v);vec2 p=vec2(ivec2(gl_FragCoord.xy)&1);v-=x*p.x+y*p.y;x+=v;y+=v;vec2 a=v.xy/v.z;return abs(vec4(a-x.xy/x.z,a-y.xy/y.z));}
+"#;
+
+const UBT_STAGE: str = r#"
+ivec4 swizzle(ivec4 v,int t){return ivec4(v[t&3],v[t>>2&3],v[t>>4&3],v[t>>6&3]);}
+int part(int s){return s<8?((8-s)<<5)-(s<4?1:0):0;}
+ivec3 color(int n){
+if(n<8){ivec4 r=R[n>>1];return (n&1)!=0?r.aaa:r.rgb;}
+if(n<12){ivec4 r=n<10?tex:ras;return (n&1)!=0?r.aaa:r.rgb;}
+return n==12?ivec3(255):n==13?ivec3(128):n==14?kc:ivec3(0);}
+int alpha(int n){return n<4?R[n].a:n==4?tex.a:n==5?ras.a:n==6?ka:0;}
+bool wide(int how,bool eq){
+int p=a.r,q=b.r;
+if(how>0){p|=a.g<<8;q|=b.g<<8;}
+if(how>1){p|=a.b<<16;q|=b.b<<16;}
+return eq?p==q:p>q;}
+bool test(int f,int v,int r){bool y=(f&1)!=0&&v<r||(f&2)!=0&&v==r||(f&4)!=0&&v>r;return y;}
+"#;
+
+/// One stage, for `y` = its four words. As `gl_stage` and `gl_indirect`.
+const UBT_LOOP: str = r#"
+int q=y.z>>3&7;if(q>=NT)q=0;
+ivec2 u=UV[q];
+if(y.w==0){tc=u;bump=0;}else{
+ivec3 s=J[y.w&3];int fmt=y.w>>2&3,drop=fmt==0?0:fmt+2,from=y.w>>7&3,mi=y.w>>9&3,how=y.w>>11&3;
+bump=from==0?0:s[from-1];bump=fmt==0?bump&0xF8:bump<<(8-drop)&255;
+if(mi==0||how!=3){
+ivec2 dt=ivec2(0);
+if(mi!=0){
+int bias=fmt==0?-128:1;ivec3 n=(s>>drop)+ivec3((y.w>>4&1)*bias,(y.w>>5&1)*bias,(y.w>>6&1)*bias);
+ivec4 m=M[mi*2-2],w=M[mi*2-1];
+dt=how==0?ivec2(m.x*n.x+m.y*n.y+m.z*n.z,w.x*n.x+w.y*n.y+w.z*n.z)>>3:u*(how==1?n.x:n.y)/256;
+dt=m.w>=0?dt>>m.w:dt<<-m.w;}
+int g=y.w>>13&7,h=y.w>>16&7;
+dt.x+=g==0?u.x:g<6?u.x&((0x8000>>(g-1))-1):0;
+dt.y+=h==0?u.y:h<6?u.y&((0x8000>>(h-1))-1):0;
+if((y.w>>20&1)!=0)dt+=tc;
+tc=dt<<8>>8;}}
+if((y.z>>6&1)!=0){raw=LOOK;tex=swizzle(raw,Y[17][y.y>>2&3]);}
+int chan=y.z>>7&7;
+ras=chan<2?(chan<(Y[0].x>>4&15)?swizzle(chan==0?O0:O1,Y[17][y.y&3]):ivec4(0)):chan==5?ivec4(bump):chan==6?ivec4(bump|bump>>5):ivec4(0);
+int ks=y.z>>10&31;
+kc=ks<12?ivec3(part(ks)):ks<16?K[ks-12].rgb:ivec3(K[ks&3][ks>>2&3]);
+ks=y.z>>15&31;
+ka=ks<16?part(ks):K[ks&3][ks>>2&3];
+a=ivec4(color(y.x>>12&15),alpha(y.y>>13&7))&255;b=ivec4(color(y.x>>8&15),alpha(y.y>>10&7))&255;
+c=ivec4(color(y.x>>4&15),alpha(y.y>>7&7))&255;d=ivec4(color(y.x&15),alpha(y.y>>4&7));
+ivec3 e;int f,g=y.x>>16&3,up=y.x>>20&3;bool sub=(y.x>>18&1)!=0;
+if(g!=3){
+int sh=up==3?0:up;ivec3 w=c.rgb+(c.rgb>>7),m=((a.rgb*(256-w)+b.rgb*w)<<sh)+(up==3?0:sub?127:128);
+m=sub?-(m>>8):m>>8;
+e=(((d.rgb+(g==1?128:g==2?-128:0))<<sh)+m)>>(up==3?1:0);
+}else if(up==3)e=d.rgb+ivec3(sub?a.r==b.r?c.r:0:a.r>b.r?c.r:0,sub?a.g==b.g?c.g:0:a.g>b.g?c.g:0,sub?a.b==b.b?c.b:0:a.b>b.b?c.b:0);
+else e=d.rgb+(wide(up,sub)?c.rgb:ivec3(0));
+g=y.y>>16&3;up=y.y>>20&3;sub=(y.y>>18&1)!=0;
+if(g!=3){
+int sh=up==3?0:up,w=c.a+(c.a>>7),m=((a.a*(256-w)+b.a*w)<<sh)+(up==3?0:sub?127:128);
+m=sub?-m>>8:m>>8;
+f=(((d.a+(g==1?128:g==2?-128:0))<<sh)+m)>>(up==3?1:0);
+}else f=d.a+((up==3?(sub?a.a==b.a:a.a>b.a):wide(up,sub))?c.a:0);
+R[y.x>>22&3].rgb=(y.x>>19&1)!=0?clamp(e,0,255):clamp(e,-1024,1023);
+R[y.y>>22&3].a=(y.y>>19&1)!=0?clamp(f,0,255):clamp(f,-1024,1023);
+"#;
+
+/// As `gl_fog`.
+const UBT_FOG: str = r#"
+if(y.y!=0){
+float e;
+if((y.y>>3&1)==0){int q=N.x-(z>>N.y);e=q!=0?F.x*16777215.0/float(q):F.x*1e30;}else e=F.x*(float(z)/16777215.0);
+if(y.y>>4!=0){
+float X=(Y[0].y&2)!=0?gl_FragCoord.x*at.z-0.5:floor(gl_FragCoord.x);
+float w=(X-float(N.z))/F.z,i=clamp(9.0-abs(w)*9.0,0.0,9.0);int j=int(i);float r=float(j+1)-i;
+float y=Q[j>>2][j&3]*r+(j<9?Q[(j+1)>>2][(j+1)&3]:0.0)*(1.0-r);e*=sqrt(w*w+y*y)/y;}
+e=clamp(e-F.y,0.0,1.0);
+int t=y.y&7;
+if(t==4)e=1.0-exp2(-8.0*e);else if(t==5)e=1.0-exp2(-8.0*e*e);else if(t==6)e=exp2(-8.0*(1.0-e));else if(t==7)e=exp2(-8.0*(1.0-e)*(1.0-e));
+int g=int(e*256.0);v.rgb=(v.rgb*(256-g)+G.rgb*g)>>8;}
+"#;
+
+/// A blend factor as `gl_factor`: `own` is what 2 and 3 take, and `D` the framebuffer.
+const UBT_FACTOR: str = "ivec4 factor(int n,ivec4 own,int va,int da){int m=n<2?0:n<4?-1:n<6?va:da;ivec4 r=m<0?own:ivec4(m);return (n&1)!=0?255-r:r;}\n";
+
+/// Blending where programs read the framebuffer. What isn't to be written goes back as it was.
+fn ub_blend(mut b: std.bytes.Bytes) {
+    b.push_str("ivec4 D=ivec4(o*255.0+0.5);if(!six)D.a=255;\nif((w&${GLB_ON})!=0){if((w&${GLB_SUB})!=0)v=max(D-v,0);else{")
+    b.push_str("ivec4 S=factor(w&7,D,v.a,D.a),B=factor(w>>3&7,v,v.a,D.a);v=min((v*(S+(S>>7))+D*(B+(B>>7)))>>8,255);}}\n")
+    b.push_str("if((w&${GLB_LOGIC})!=0){int n=w>>15&15;")
+    ub_tree(mut b, "n", 0, ["v=ivec4(0);", "v&=D;", "v&=~D;", "", "v=~v&D;", "v=D;", "v^=D;", "v|=D;", "v=~(v|D)&255;", "v=~(v^D)&255;", "v=~D&255;", "v|=~D&255;", "v=~v&255;", "v=~v&255|D;", "v=~(v&D)&255;", "v=ivec4(255);"])
+    b.push_str("}\nif((w&${GLB_CONST})!=0)v.a=L.w;\n")
+    ub_round(mut b)
+    b.push_str("vec4 r=vec4(v)/255.0;if((Y[0].z&1)!=0)o.rgb=r.rgb;if((Y[0].z&2)!=0)o.a=r.a;")
+}
+fn ub_round(mut b: std.bytes.Bytes) {
+    b.push_str("if((w&${GLB_DITHER})!=0){ivec2 H=ivec2(gl_FragCoord.xy)&1;v.rgb=(v.rgb-(v.rgb>>6)+(H.y==0?H.x*2:3-H.x*2))&0xFC;}else if(six)v&=0xFC;\nif(six)v|=v>>6;\n")
+}
+/// Blending left to the GPU, which gets a second colour if it takes one: programs that need none ignore it.
+fn ub_hand_over(mut b: std.bytes.Bytes, dual: bool) {
+    b.push_str("if((w&${GLB_LOGIC})!=0){int n=w>>15&15;if(n==0)v=ivec4(0);else if(n==15||n==10)v=ivec4(255);else if(n==4||n==8||n==9||n>=12&&n<15)v=255-v;}\n")
+    if dual {
+        b.push_str("bool two=(w&${GLB_DUAL})!=0;ivec4 S=(w&${GLB_RAW})!=0?ivec4(255):factor(w&7,v,v.a,255),B=six&&(w>>3&7)>=6?ivec4(0):factor(w>>3&7,v,v.a,255);\n")
+    }
+    b.push_str("if((w&${GLB_CONST})!=0)v.a=L.w;\nif((w&${GLB_SUB})!=0){if(six)v=min(v+2,255);if((w&${GLB_KEEP})!=0&&!pass)v=ivec4(0);}\n")
+    if !dual {
+        ub_round(mut b)
+        b.push_str("o=vec4(v)/255.0;")
+        return
+    }
+    b.push_str("if(!two){\n")
+    ub_round(mut b)
+    b.push_str("o=vec4(v)/255.0;o1=vec4(0.0);}else{\n")
+    b.push_str("if((w&${GLB_DITHER})!=0){ivec2 H=ivec2(gl_FragCoord.xy)&1;v.rgb=(v.rgb-(v.rgb>>6)+(H.y==0?H.x*2:3-H.x*2))&0xFC;}\n")
+    b.push_str("if((w&${GLB_KEEP})!=0&&!pass){v=ivec4(0);B=ivec4(255);}\nvec4 A=vec4(v*(S+(S>>7)))/256.0,P=vec4(B+(B>>7))/256.0;\nif((w&${GLB_CONST})!=0)A.a=float(L.w);\n")
+    b.push_str("if((w&${GLB_RAW})==0){vec4 H=vec4(notEqual(B+(B>>7),ivec4(256)))*0.49;P-=max(H-A,0.0)*step(0.01,P)/255.0;A=max(A-0.49,0.0);if((w&${GLB_CONST})!=0)A.a=float(L.w);}\no=A/255.0;o1=P;}")
+}
+
+/// The text for general key `k`, see `ub_key`.
+@overflow(wrap)
+fn ub_fragment(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
+    let b = gl_text()
+    let ntex = gl_get(k, GLK_GEN) & 15
+    let flags = gl_get(k, GLK_FLAGS)
+    let w = gl_get(k, GLK_BLEND)
+    let mark = (flags & GLF_MARK) != 0
+    let metal = (flags & GLF_METAL) != 0
+    let fetch = (w & GLB_FETCH) != 0
+    if metal {
+        mtl_begin(mut b, k)
+        b.push_str("constant ivec4 *Y;")
+    } else {
+        gl_inputs(mut b, k)
+        b.push_str("layout(std140) uniform W{ivec4 Y[22];};\n")
+    }
+    b.push_str(UBT_NAMES)
+    if ntex != 0 {
+        for u in 0..8u32 { b.push_str("uniform sampler2D s$u;") }
+        let exact: Vec<str> = []
+        let smooth: Vec<str> = []
+        for u in 0..8u32 {
+            exact.push("return ivec4(texelFetch(s$u,p,l)*255.0+0.5);")
+            smooth.push("return ivec4(textureLod(s$u,p,l)*255.0+0.5);")
+        }
+        b.push_str("\nivec4 texel(int u,ivec2 p,int l){")
+        ub_tree(mut b, "u", 0, exact)
+        b.push_str("}\nivec4 smooth_texel(int u,vec2 p,float l){")
+        ub_tree(mut b, "u", 0, smooth)
+        b.push_str("}")
+        b.push_str(UBT_TEXTURE)
+    }
+    b.push_str(UBT_STAGE)
+    b.push_str(UBT_FACTOR)
+    let by_hand = fetch && (flags & GLF_ES) == 0
+    b.push_str(if by_hand { "void go(){\n" } else { "void main(){\n" })
+    b.push_str("for(int i=0;i<4;i++){R[i]=I[i];J[i]=ivec3(0);}\nfor(int i=0;i<8;i++){UV[i]=ivec2(0);E[i]=vec4(0.0);}\n")
+    b.push_str("tex=ivec4(0);raw=ivec4(0);ivec2 tc=ivec2(0);int bump=0,last=Y[0].x>>12&15;\n")
+    for i in 0..2u32 { b.push_str("ivec4 O$i=ivec4(clamp(C$i+0.004,0.0,255.0));") }
+    for i in 0..ntex { b.push_str("UV[$i]=uv(V$i);E[$i]=dd(V$i);") }
+    if ntex != 0 { b.push_str("\nfor(int i=0;i<(Y[0].x>>8&15);i++){int s=Y[18][i];J[i]=look(s&15,UV[s>>4&7]>>ivec2(s>>12&15,s>>16&15),E[s>>4&7]).abg;}") }
+    b.push_str("\nfor(int i=0;i<=last;i++){ivec4 y=Y[1+i];")
+    b.push_str(UBT_LOOP.replace("NT", "$ntex").replace("LOOK", if ntex == 0 { "ivec4(0)" } else { "look(y.z&7,tc,E[q])" }))
+    b.push_str("}\nivec4 y=Y[19];int w=y.w;ivec4 v=ivec4(R[Y[1+last].x>>22&3].rgb,R[Y[1+last].y>>22&3].a)&255;bool pass=true,six=(w&${GLB_SIX})!=0;\n")
+    b.push_str("int z=int(clamp(vz,0.0,16777215.0)),first=z;\n")
+    b.push_str("if(y.z!=0){int t=y.z&3;t=L.z+(t==0?raw.a:t==1?raw.a<<8|raw.r:raw.r<<16|raw.g<<8|raw.b);if((y.z>>2&3)==1)t+=z;z=t&0xFFFFFF;}\n")
+    if (flags & GLF_DEPTH) != 0 { b.push_str(if mark { "gl_FragDepth=float(z)/16777216.0;\n" } else { "gl_FragDepth=float((Y[0].y&${GLF_EARLY})!=0?first:z)/16777216.0;\n" }) }
+    b.push_str("if(y.x!=0){bool p=test(y.x&7,v.a,L.x),q=test(y.x>>3&7,v.a,L.y);int j=y.x>>6&3;pass=j==0?p&&q:j==1?p||q:j==2?p!=q:p==q;}\n")
+    if mark {
+        b.push_str("if(!pass)discard;\no=vec4(1.0);}\n")
+        return b
+    }
+    b.push_str(if fetch { "if(!pass){if((w&${GLB_KEEP})!=0)return;discard;}\n" } else { "if(!pass&&(w&${GLB_KEEP})==0)discard;\n" })
+    b.push_str(UBT_FOG)
+    if fetch { ub_blend(mut b) } else { ub_hand_over(mut b, (w & GLB_DUAL) != 0) }
+    if (flags & GLF_BOX) != 0 { b.push_str("mark=1.0;") }
+    b.push_str("}\n")
+    if metal { mtl_finish_text(mut b, k) } else if by_hand { b.push_str("void main(){o=texelFetch(s8,ivec2(gl_FragCoord.xy),0);go();oo=o;}\n") }
+    b
+}

@@ -1,0 +1,251 @@
+/// What the hardware renderer does about programs that aren't there yet, after Dolphin's ShaderCache. A
+/// general program, see `ubertext.blood`, can stand in for any special one: it reads the key the special one
+/// is made from as numbers. Also measures how long the machine's thread waits for programs to be made.
+namespace gekko
+
+const GL_UB: u64 = 0xF8 // in the hardware renderer's block: host address of the block below
+const UB_SIZE: u64 = 0x24_0000
+
+const UB_FIELDS: u64 = 0 // host address of the console's count of fields
+const UB_RUNNING: u64 = 8 // u32, the game has started, so waiting shows
+const UB_WATCHING: u64 = 12 // u32, first draws are looked for too
+const UB_LAYOUTS: u64 = 16 // bit for each vertex program, see `ub_layout`
+const UB_FIELD: u64 = 24 // u32, the field that waited last
+const UB_HELD: u64 = 28 // u32, fields that waited at all
+const UB_LONG: u64 = 32 // u32, and those that waited longer than a field lasts
+const UB_SUM: u64 = 40 // u64 ns, waited in that field
+const UB_WORST: u64 = 48 // u64 ns, most in any field
+const UB_INNER: u64 = 56 // u64 ns, waited for a pipeline during the draw being timed
+const UB_MODE: u64 = 64 // u32, UBM_...
+const UB_COUNT: u64 = 68 // u32, keys in UB_KEYS
+const UB_BUFFER: u64 = 72 // u64, the GPU's copy of UB_KEYS
+const UB_BUFFERP: u64 = 80 // u64, where that is in memory, with Metal
+const UB_BOUND: u64 = 88 // u32, the key OpenGL is set to
+const UB_KINDS: u64 = 0x80 // for each kind: how many, total and longest u64 ns
+const UB_STATIC: u64 = 0x400 // key of the general program being asked for
+const UB_IDS: u64 = 0x4000 // hash u64 of a key and what it writes, its number from 1 u32
+const UB_SLOTS: u64 = 0x1000
+const UB_DRAWN: u64 = 0x1_4000 // hash u64 of each program and state that has been drawn with
+const UB_ROOM: u64 = 0x2000
+const UB_KEYS: u64 = 0x4_0000 // keys that general programs draw with
+const UB_KEY: u64 = 0x200 // bytes from one to the next, which every OpenGL takes as a place to read from
+const UB_MOST: u32 = 0xC00
+const UB_WORDS: u64 = 88 // the part of a key a pixel depends on
+
+const GLK_UBER: u64 = 2 // in the key of a general program 1; in one that it reads, what is written, as GLR_MASK
+const GLR_UBER: u64 = 95 // number of the key a general program reads, or 0
+
+const UBM_WAIT: u32 = 0 // Dolphin's names: Synchronous
+const UBM_GENERAL: u32 = 1 // Synchronous (Ubershaders)
+
+const UBK_PROGRAM: u64 = 0 // text, compiled and with OpenGL linked
+const UBK_PIPELINE: u64 = 1 // Metal's, for a program and what it writes
+const UBK_DRAW: u64 = 2 // the first draw with a program and state, where OpenGL leaves some of the work until then
+
+fn ub_open(c: Cpu, g: u64) needs { std.Unsafe, Host } {
+    let u = Host.zeroed(UB_SIZE)
+    if u == 0 { return }
+    st64(u + UB_FIELDS, c.st + H_FRAMES)
+    st32(u + UB_FIELD, NONE)
+    st64(g + GL_UB, u)
+}
+/// The game starts; what is made from here on holds it up.
+fn ub_run(g: u64) needs { std.Unsafe } { if ld64(g + GL_UB) != 0 { st32(ld64(g + GL_UB) + UB_RUNNING, 1) } }
+/// Times first draws as well, for `ub_report`.
+pub fn ub_watch(c: Cpu) needs { std.Unsafe } {
+    let g = get64(c, GL_AT)
+    if g != 0 && ld64(g + GL_UB) != 0 { st32(ld64(g + GL_UB) + UB_WATCHING, 1) }
+}
+
+/// Counts a wait of kind `k` that began at `from`.
+@overflow(wrap)
+fn ub_waited(g: u64, k: u64, from: u64) needs { std.Unsafe } {
+    let u = ld64(g + GL_UB)
+    if u == 0 || ld32(u + UB_RUNNING) == 0 { return }
+    let ns = std.perf.now_ns() - from
+    if k == UBK_DRAW { ns -= std.num.min(ld64(u + UB_INNER), ns) } else { st64(u + UB_INNER, ld64(u + UB_INNER) + ns) }
+    let e = u + UB_KINDS + k * 24
+    st64(e, ld64(e) + 1)
+    st64(e + 8, ld64(e + 8) + ns)
+    st64(e + 16, std.num.max(ld64(e + 16), ns))
+    let field = ld32(ld64(u + UB_FIELDS))
+    if field != ld32(u + UB_FIELD) {
+        st32(u + UB_FIELD, field)
+        st32(u + UB_HELD, ld32(u + UB_HELD) + 1)
+        st64(u + UB_SUM, 0)
+    }
+    let before = ld64(u + UB_SUM)
+    st64(u + UB_SUM, before + ns)
+    if before <= 16_683_333 && before + ns > 16_683_333 { st32(u + UB_LONG, ld32(u + UB_LONG) + 1) }
+    st64(u + UB_WORST, std.num.max(ld64(u + UB_WORST), before + ns))
+}
+/// Notes which vertex program key `k` needs.
+@overflow(wrap)
+fn ub_layout(g: u64, k: u64) needs { std.Unsafe } {
+    let u = ld64(g + GL_UB)
+    if u == 0 { return }
+    let gen = gl_get(k, GLK_GEN)
+    let n = ((gen & 15) * 3 + (gen >> 4 & 3)) * 2 + (gl_get(k, GLK_FLAGS) >> 2 & 1)
+    st64(u + UB_LAYOUTS, ld64(u + UB_LAYOUTS) | 1u64 << n)
+}
+/// Whether record `r` is the first with its program and state, if anyone wants to know.
+@overflow(wrap)
+fn ub_first(g: u64, r: u64) -> bool needs { std.Unsafe } {
+    let u = ld64(g + GL_UB)
+    if u == 0 || ld32(u + UB_WATCHING) == 0 { return false }
+    st64(u + UB_INNER, 0)
+    // Programs, layout, blending, what is written and the logic operation; how depths are tested costs nothing.
+    let h: u64 = 1
+    for i in 0..4u64 { h = stir(h, ld64(r + i * 8)) }
+    for i in [GLR_MASK, GLR_LOGIC, GLR_BOX, GLR_EQA] { h = stir(h, gl_get(r, i).to_u64()) }
+    h |= 1
+    let at = h >> 8
+    for n in 0..UB_ROOM {
+        let e = u + UB_DRAWN + (at + n) % UB_ROOM * 8
+        if ld64(e) == h { return false }
+        if ld64(e) == 0 {
+            st64(e, h)
+            return true
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+fn ub_ms(ns: u64) -> str { "${ns / 1_000_000}.${ns / 100_000 % 10} ms" }
+/// What waiting for programs came to since the game started.
+@overflow(wrap)
+pub fn ub_report(c: Cpu) -> str needs { std.Unsafe } {
+    let g = get64(c, GL_AT)
+    if g == 0 || ld64(g + GL_UB) == 0 { return "" }
+    let u = ld64(g + GL_UB)
+    let out = std.bytes.Bytes.with_capacity(512)
+    let all: u64 = 0
+    let names = ["programs", "pipelines", "first draws"]
+    for k in 0..3u64 {
+        let e = u + UB_KINDS + k * 24
+        all += ld64(e + 8)
+        if ld64(e) != 0 { out.push_str("stalls: ${ld64(e)} ${names[k]}, ${ub_ms(ld64(e + 8))}, longest ${ub_ms(ld64(e + 16))}\n") }
+    }
+    let layouts: u32 = 0
+    for i in 0..64u32 { if (ld64(u + UB_LAYOUTS) >> i & 1) != 0 { layouts += 1 } }
+    out.push_str("stalls: ${ub_ms(all)} in ${ld32(u + UB_HELD)} fields, ${ld32(u + UB_LONG)} of them held up longer than they last, worst ${ub_ms(ld64(u + UB_WORST))}; $layouts vertex programs\n")
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ---- General programs -------------------------------------------------------------------------------
+
+/// Chooses how to do without special programs, see UBM_....
+pub fn ub_choose(c: Cpu, mode: u32) needs { std.Unsafe } {
+    let g = get64(c, GL_AT)
+    if g != 0 && ld64(g + GL_UB) != 0 { st32(ld64(g + GL_UB) + UB_MODE, mode) }
+    gx_dirty(c)
+}
+
+/// The program to draw record `n` of key `k` with. A general one changes the record to suit it.
+fn ub_program(g: u64, k: u64, n: u64) -> u32 needs { std.Unsafe, Pool } {
+    let u = ld64(g + GL_UB)
+    if u == 0 || ld32(u + UB_MODE) == UBM_WAIT { return gl_program(g, k) }
+    ub_general(g, u, k, n)
+}
+@overflow(wrap)
+fn ub_general(g: u64, u: u64, k: u64, n: u64) -> u32 needs { std.Unsafe, Pool } {
+    let caps = ld32(g + GL_CAPS)
+    let flags = gl_get(k, GLK_FLAGS)
+    let ntex = gl_get(k, GLK_GEN) & 15
+    let s = u + UB_STATIC
+    if (flags & GLF_MARK) == 0 {
+        let id = ub_key(g, u, k, gl_get(n, GLR_MASK))
+        if id == 0 { return gl_program(g, k) }
+        gl_put(n, GLR_UBER, id)
+        // It puts back what isn't to be written by itself.
+        if (caps & GLC_FETCH) != 0 { gl_put(n, GLR_MASK, 3) }
+        // And always takes both colours. One the vertices don't have, it ignores.
+        gl_put(n, GLR_LAYOUT, gl_get(n, GLR_LAYOUT) & ~15u32 | 2)
+        gl_put(s, GLK_BLEND, if (caps & GLC_FETCH) != 0 { GLB_FETCH } else if (caps & GLC_DUAL) != 0 { GLB_DUAL } else { 0 })
+    } else {
+        gl_put(s, GLK_BLEND, 0)
+    }
+    gl_put(s, GLK_UBER, 1)
+    gl_put(s, GLK_GEN, ntex | 2 << 4)
+    gl_put(s, GLK_FLAGS, flags & ~(GLF_SCALED | GLF_EARLY))
+    // Metal's text declares the units its key has.
+    for i in 0..8u64 { gl_put(s, GLK_UNIT + i, if ntex != 0 && (caps & GLC_METAL) != 0 { 0x200 } else { 0 }) }
+    let i: u64 = 96
+    while i < GLK_WORDS {
+        gl_put(s, i, gl_get(k, i))
+        i += 1
+    }
+    gl_program(g, s)
+}
+
+/// Number of key `k` for writing `mask`, put where the GPU can read it if it is new. 0 if there is no room.
+@overflow(wrap)
+fn ub_key(g: u64, u: u64, k: u64, mask: u32) -> u32 needs { std.Unsafe, Pool } {
+    let h = mask.to_u64() + 1
+    for i in 0..UB_WORDS / 2 { h = stir(h, ld64(k + i * 8)) }
+    h |= 1
+    let at = h >> 8
+    while true {
+        let e = u + UB_IDS + at % UB_SLOTS * 16
+        if ld64(e) == h { return ld32(e + 8) }
+        if ld64(e) == 0 {
+            let id = ld32(u + UB_COUNT) + 1
+            if id > UB_MOST { return 0 }
+            let from = u + UB_KEYS + (id - 1).to_u64() * UB_KEY
+            blit(from, k, UB_WORDS.to_u32() * 4)
+            gl_put(from, GLK_UBER, mask)
+            if !ub_send(g, u, from, (id - 1).to_u64() * UB_KEY) { return 0 }
+            st32(u + UB_COUNT, id)
+            st64(e, h)
+            st32(e + 8, id)
+            return id
+        }
+        at += 1
+    }
+    0
+}
+/// Puts a key at `at` in the GPU's buffer. Nothing there is ever changed, so nobody has to wait.
+fn ub_send(g: u64, u: u64, from: u64, at: u64) -> bool needs { std.Unsafe, Pool } {
+    if std.os.target() is .MacOs { if mtl_on(g) {
+        if ld64(u + UB_BUFFER) == 0 {
+            st64(u + UB_BUFFER, Pool.mtl_new_buffer(mtl_at(ld64(g + GL_METAL), MT_DEVICE), UB_MOST.to_u64() * UB_KEY, 0x101))
+            if ld64(u + UB_BUFFER) == 0 { return false }
+            st64(u + UB_BUFFERP, Pool.mtl_contents(mtl_at(u, UB_BUFFER)))
+        }
+        blit(ld64(u + UB_BUFFERP) + at, from, UB_WORDS.to_u32() * 4)
+        return true
+    } }
+    let d = ld64(g + GL_GLX)
+    if ld64(u + UB_BUFFER) == 0 {
+        st64(u + UB_BUFFER, glx_make(d, GLX_GEN_BUFFERS).to_u64())
+        glx2(d, GLX_BIND_BUFFER, GLE_NUMBERS, ld32(u + UB_BUFFER))
+        glx_buffer_new(d, GLE_NUMBERS, UB_MOST.to_u64() * UB_KEY)
+    }
+    glx2(d, GLX_BIND_BUFFER, GLE_NUMBERS, ld32(u + UB_BUFFER))
+    // For writing, without waiting.
+    let q = Pool.glx_map(ld64(d + GLX_MAP_BUFFER), GLE_NUMBERS, at.to_i64(), (UB_WORDS * 4).to_i64(), 0x22)
+    if q == 0 { return false }
+    let _ = Pool.glx_copy(q, from, UB_WORDS * 4)
+    let _ = Pool.glx_1b(ld64(d + GLX_UNMAP_BUFFER), GLE_NUMBERS)
+    true
+}
+/// Has the general program of record `r`, if it is one, read its key.
+@overflow(wrap)
+fn ub_bind(g: u64, r: u64) needs { std.Unsafe, Pool } {
+    let id = gl_get(r, GLR_UBER)
+    let u = ld64(g + GL_UB)
+    if id == 0 || ld32(u + UB_BOUND) == id { return }
+    st32(u + UB_BOUND, id)
+    let d = ld64(g + GL_GLX)
+    Pool.glx_range(ld64(d + GLX_BIND_BUFFER_RANGE), GLE_NUMBERS, 1, ld32(u + UB_BUFFER), ((id - 1).to_u64() * UB_KEY).to_i64(), (UB_WORDS * 4).to_i64())
+}
+@overflow(wrap)
+fn ub_bind_metal(g: u64, m: u64, e: MtlId, r: u64) needs { std.Unsafe, Pool } {
+    let id = gl_get(r, GLR_UBER)
+    if id == 0 || ld32(m + MT_UBER) == id { return }
+    let u = ld64(g + GL_UB)
+    if ld32(m + MT_UBER) == 0 { Pool.mtl_fragment_buffer(e, ld64(u + UB_BUFFER), 0, 1) }
+    st32(m + MT_UBER, id)
+    Pool.mtl_fragment_offset(e, (id - 1).to_u64() * UB_KEY, 1)
+}

@@ -178,6 +178,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let renderer = "software"
     let scale: u32 = 1
     let programs = ""
+    let stalls = false
+    let shaders: u32 = 0
     let fields: u32 = 0
     let shot = ""
     let splash = ""
@@ -273,6 +275,20 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             k += 2
             continue
         }
+        if args[k] == "--shaders" && k + 1 < args.len() {
+            shaders = match args[k + 1] {
+                "wait" => 0,
+                "general" => 1,
+                _ => 9,
+            }
+            k += 2
+            continue
+        }
+        if args[k] == "--stalls" {
+            stalls = true
+            k += 1
+            continue
+        }
         if args[k] == "--hash" {
             hash = true
             k += 1
@@ -358,8 +374,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         }
         return 0
     }
-    if path == "" {
-        std.sys.Stdio.eprintln("usage: gekko [--interp] [--mmu] [--pal] [--component] [--language 0-5] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--sram FILE] [--import-save FILE.gci]... [--export-saves PREFIX] [--disc2 FILE] [--cheats FILE.ini] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--renderer software|gl|gl-fast|both|metal|metal-fast|metal-both|metal-both-fast] [--scale N] [--programs DIR] [--hash] [--dsp hle|lle] [--about] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
+    if path == "" || shaders == 9 {
+        std.sys.Stdio.eprintln("usage: gekko [--interp] [--mmu] [--pal] [--component] [--language 0-5] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--sram FILE] [--import-save FILE.gci]... [--export-saves PREFIX] [--disc2 FILE] [--cheats FILE.ini] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--renderer software|gl|gl-fast|both|metal|metal-fast|metal-both|metal-both-fast] [--scale N] [--programs DIR] [--shaders wait|general] [--stalls] [--hash] [--dsp hle|lle] [--about] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
         return 2
     }
     if about {
@@ -404,6 +420,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                     return 1
                 }
             }
+            ub_choose(c, shaders)
+            if stalls { ub_watch(c) }
             if (threads ?? 1) != 0 && !gl_alone(c) { gpu_threads(c, threads ?? 0) }
             if sram != "" { load_sram(c, std.sys.Fs.read(sram) catch { _ => std.bytes.of_str("") }) }
             if clock != 0 { rt_set_clock(c, clock) }
@@ -501,6 +519,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                 if gci.len() != 0 { std.sys.Fs.write("$exports$f.gci", gci) catch { _ => std.sys.Stdio.eprintln("could not write $exports$f.gci") } }
             } }
             gpu_finish(c)
+            if stalls { std.sys.Stdio.eprintln(ub_report(c)) }
             if hash { std.sys.Stdio.eprintln("gpu draws ${get(c, G_DRAWS)} pixels ${get(c, G_PERF + 16)}") }
             if hash { std.sys.Stdio.eprintln("state ${state_hash(c)}") }
             let ms = (std.perf.now_ns() - t0) / 1_000_000

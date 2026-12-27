@@ -53,6 +53,7 @@ const MT_GROUP: u64 = 0x150
 const MT_BOXED: u64 = 0x154 // the pass has marks
 const MT_RECT: u64 = 0x158 // i32 x 4: scissor
 const MT_SHIFT: u64 = 0x168 // f32 x 2: added to positions
+const MT_UBER: u64 = 0x17C // u32, the key the general program reads, see `ub_bind_metal`
 const MT_TEXS: u64 = 0x180 // u64 x 8
 const MT_SAMPS: u64 = 0x1C0
 const MT_UNIFORMS: u64 = 0x200 // the last block sent, its first word is MT_SENT
@@ -422,11 +423,12 @@ fn mtl_draw(g: u64, r: u64, vertices: u64, n: u32, bytes: u32) needs { std.Unsaf
     blit(ld64(m + MT_RINGP) + at, vertices, size.to_u32())
     let boxed = ld32(g + GL_BOXING) != 0
     let e = mtl_pass(m, boxed)
-    let pipe = mtl_pipeline(m, prog, gl_get(r, GLR_MASK) & 3 | ld32(m + MT_BOXED) << 2)
+    let pipe = mtl_pipeline(g, prog, gl_get(r, GLR_MASK) & 3 | ld32(m + MT_BOXED) << 2)
     if pipe == 0 { return }
     mtl_use(m, e, pipe)
     mtl_test(m, e, gl_get(r, GLR_DEPTH))
     mtl_count(m, e, group)
+    ub_bind_metal(g, m, e, r)
     let same = ld32(m + MT_SENT) != 0
     let u = r + GLR_UNI * 4
     for k in 0..(bytes / 8).to_u64() {
@@ -596,10 +598,13 @@ fn mtl_program(g: u64, k: u64) -> u32 needs { std.Unsafe, Pool } {
 
 /// Program `prog` as a pipeline. `how`: 1 writes colour, 2 alpha, 4 there are marks for the bounding box.
 @overflow(wrap)
-fn mtl_pipeline(m: u64, prog: u32, how: u32) -> u64 needs { std.Unsafe, Pool } {
+fn mtl_pipeline(g: u64, prog: u32, how: u32) -> u64 needs { std.Unsafe, Pool } {
+    let m = ld64(g + GL_METAL)
     let at = m + MT_PIPES + ((prog - 1) * 8 + how).to_u64() * 8
     if ld64(at) == 0 {
+        let from = std.perf.now_ns()
         st64(at, mtl_make(m, m + MT_FUNCS + (prog - 1).to_u64() * 16, MTL_RGBA8, true, how))
+        ub_waited(g, UBK_PIPELINE, from)
         if ld64(m + MT_FILE) != 0 {
             let e = m + MT_ENTRY
             blit(e, m + MT_KEYS + (prog - 1).to_u64() * GLK_WORDS * 4, GLK_WORDS.to_u32() * 4)
@@ -646,7 +651,7 @@ fn mtl_remember(g: u64, dir: [u8]) needs { std.Unsafe, Pool } {
         // The scale is part of the key.
         if gl_get(e, GLK_FLAGS) >> 8 != ld32(m + MT_SCALE) { continue }
         let prog = gl_program(g, e)
-        if prog != 0 { let _ = mtl_pipeline(m, prog, ld32(e + GLK_WORDS * 4) & 7) }
+        if prog != 0 { let _ = mtl_pipeline(g, prog, ld32(e + GLK_WORDS * 4) & 7) }
     }
     Pool.mtl_free(path)
     // Between reading and writing C wants the file's position set.
