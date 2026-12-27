@@ -17,6 +17,11 @@ const GLQ_NAMES: [str; 5] = ["None", "FXAA", "crt_pi", "grayscale", "sepia"]
 /// Functions for the program: `nice` gives the colour at `q`, from 0 to 1 with the top row first. a.x has 1 if the
 /// window's bottom row comes first, 2 if the picture is YUYV, and above that how many of its lines are one of the
 /// console's; a.y is the effect and a.zw the picture's size. b is the colours, gamma, and from and to which.
+///
+/// `tint` has Dolphin's matrices as Dolphin applies them, which looks like a mistake there: it multiplies the colour
+/// from the left with matrices it has transposed, so what was written as a row for one result is spread over all three.
+/// The written American and European rows add up to 1, which would keep white white; this way American white becomes
+/// (250, 255, 255).
 const GLQ_TEXT: str = r#"float lum(vec3 v){return v.r*0.299+v.g*0.587+v.b*0.114;}
 vec3 tint(vec3 v){
 if(b.x==1)return v.r*vec3(0.939497225737661,0.0502268452914346,0.0102759289709032)+v.g*vec3(0.0177558637510127,0.965824605885027,0.0164195303639603)+v.b*vec3(-0.0016216320996701,-0.00437400622653655,1.00599563832621);
