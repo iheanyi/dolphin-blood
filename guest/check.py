@@ -73,7 +73,7 @@ for region in 'ntsc', 'pal':
 compare('gather pipe aimed at memory', ref('gather.txt.gz'), run('--fields', 60, dol('gathertest.dol')))
 # Seek times depend on where the last read ended to the nearest sector, hence the slack.
 # The discs aren't in the repository, only the programs on them.
-for args in [('disctest.dol', 'disctest.iso'), ('swaptest.dol', 'swap0.iso', 'E', '0'), ('swaptest.dol', 'swap1.iso', 'E', '1'), ('cheattest.dol', 'cheattest.iso', 'E')] + [('boottest.dol', f'boot{r}.iso', r) for r in 'EJP']:
+for args in [('disctest.dol', 'disctest.iso'), ('swaptest.dol', 'swap0.iso', 'E', '0'), ('swaptest.dol', 'swap1.iso', 'E', '1'), ('cheattest.dol', 'cheattest.iso', 'E'), ('pgtest.dol', 'pgtest.iso', 'E')] + [('boottest.dol', f'boot{r}.iso', r) for r in 'EJP']:
     subprocess.run([sys.executable, 'mkdisc.py', 'apploader.bin', *args], cwd=here, check=True, stdout=subprocess.DEVNULL)
 compare('disc', ref('disc.txt.gz'), run(dol('disctest.iso')), slack=20)
 purged = os.path.join(tmp, 'purge.wia')
@@ -93,6 +93,19 @@ for f in 'boottest.dol', 'bootE.iso', 'bootJ.iso', 'bootP.iso':
 compare('start in French', ref('boot_french.txt.gz'), run('--fields', 400, '--language', 2, dol('bootP.iso')))
 compare('start with a component cable', ref('boot_component.txt.gz'), run('--fields', 400, '--component', dol('bootE.iso')))
 compare('Action Replay and Gecko codes', ref('cheats.txt.gz'), run('--fields', 200, '--cheats', dol('cheattest.ini'), dol('cheattest.iso')))
+# Settings and patches: one program as the disc of several games. With 1, a file of the player's changes things.
+# Of ps_sum1, Dolphin's translator describes the wrong half; its interpreter and we don't.
+half = [f'd{m}0b{k}' for m in '4c' for k in '012389ab']
+for part in ref('games.txt.gz').split('game ')[1:]:
+    code, own = part.split()[:2]
+    disc = os.path.join(tmp, code + '.iso')
+    b = bytearray(open(dol('pgtest.iso'), 'rb').read()); b[:6] = code.encode(); open(disc, 'wb').write(b)
+    compare(f'settings of {code}' + (" and the player's" if own == '1' else ''), part, run('--fields', 150, *(['--cheats', dol('pgtest.ini')] if own == '1' else []), disc),
+            known=half if own == '1' or code == 'GM2E8P' else ())
+# All of the table at once. gamescheck.py compares it with Dolphin's files, which aren't here.
+names = sorted(set(re.findall(r'(?m)^\s*\("([0-9A-Z]{1,6})(?:r\d+)?"', open(os.path.join(here, '..', 'core', 'src', 'pgdata.blood'), encoding='utf-8').read())))
+t = run(*(x for n in names for x in ('--game', n.ljust(6, '0'))))
+report('settings of every game', len(names) > 500 and stored('state.txt', 'games', hashlib.sha256(t.encode()).hexdigest(), update), f'{len(names)} games, same as before')
 compare('graphics FIFO', ref('fifo.txt.gz'), run('--fields', 600, dol('fifotest.dol')), slack=8)
 
 # Blank cards: text encoding by region, and a size that the game takes. Then a save in, out and refused twice.
@@ -235,6 +248,8 @@ t = run('--lockstep', 100000, dol('bench.dol'))
 report('translator against interpreter', 'ok' in t.lower() and 'mismatch' not in t.lower(), t.strip().splitlines()[-1][:120])
 t = run('--fuzz', 1000, 7, dol('bench.dol'))
 report('random instructions', 'fuzz ok' in t, t.strip().splitlines()[-1][:120])
+t = run('--cheats', dol('pgtest.ini'), '--fuzz', 3000, 7, dol('bench.dol'))
+report('random instructions, FPSCR in full', 'fuzz ok' in t, t.strip().splitlines()[-1][:120])
 t = run('--mmu', '--fuzz', 10000, 5, dol('bench.dol'))
 report('random instructions in pages', 'fuzz ok' in t, t.strip().splitlines()[-1][:120])
 sys.exit(failed)

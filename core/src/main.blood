@@ -462,6 +462,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                         let m = power_on(pal)?
                         if mmu { mmu_enable(m, true) }
                         load_file(m, path)?
+                        pg_user(m, mine)
                         if lle { hle_choose(m, false) }
                         m
                     } catch { _ => return 1 }

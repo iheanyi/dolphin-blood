@@ -279,6 +279,7 @@ pub fn fuzz(mut j: Jit, b: Cpu, rounds: u64, seed: u64) -> Option<u64> needs { s
             put(c, O_LR, cr)
             set_msr(c, 0x2032)
             put(c, O_XER, 0)
+            pg_fresh(c)
             set_spr(c, 1008, 0x4000)
             for q in 0..2u32 { set_spr(c, 912 + q, gqr[q.to_u64()]) }
             for n in [18u32, 19, 26, 27, 272, 273] { set_spr(c, n, 0) }
