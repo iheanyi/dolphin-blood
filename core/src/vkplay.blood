@@ -272,6 +272,7 @@ fn vk_recorder(v: u64, t: u64) -> bool needs { std.Unsafe, Pool } {
 @overflow(wrap)
 fn vk_enter(v: u64, t: u64, pass: u64, target: u64, x: u32, y: u32, w: u32, h: u32, wide: u32, high: u32, color: u32, z: u32) needs { std.Unsafe, Pool } {
     let r = v + VKO_REC
+    st64(v + VKO_PASSED, ld64(v + VKO_PASSED) + 1)
     let values = vk_put(t + 0x80, [vk_two(vk_part_of(color, 24), vk_part_of(color, 16)), vk_two(vk_part_of(color, 8), vk_part_of(color, 0)), vk_two(vk_deep(z), 0), 0])
     vk_cmd(v, VKF_CMD_PASS, vk_put(t, [43, 0, ld64(v + VKO_PASSES + pass * 8), target, vk_two(x, y), vk_two(w, h), 2, values]), 0, 0, 0)
     vk_cmd(v, VKF_CMD_VIEWPORT, 0, 1, vk_put(t, [0, vk_two(wide.to_f32().to_bits(), high.to_f32().to_bits()), vk_two(0, 0x3F80_0000)]), 0)
@@ -688,6 +689,15 @@ fn vk_drawable(v: u64, t: u64, n: u64, w: u32, h: u32, kind: u32) -> u64 needs {
     if vk_get_image(v, t, e, w, h, 0, kind) { e } else { 0 }
 }
 
+/// A command buffer starts with nothing bound.
+fn vk_forget(r: u64) needs { std.Unsafe } {
+    for k in VKR_PIPE / 8..VKR_WAIT_C / 8 { st64(r + k * 8, 0) }
+    st32(r + VKR_IN, 0)
+    st32(r + VKR_UNI, NONE)
+    st32(r + VKR_Z, NONE)
+    st32(r + VKR_CUT, NONE)
+}
+
 /// Records slot `n` and gives it to the GPU.
 @overflow(wrap)
 fn vk_play(v: u64, t: u64, n: u64) needs { std.Unsafe, Pool } {
@@ -704,13 +714,14 @@ fn vk_play(v: u64, t: u64, n: u64) needs { std.Unsafe, Pool } {
     let early = ld64(s + VKS_EARLY)
     let late = ld64(s + VKS_LATE)
     for cb in [early, late] { let _ = vk_run(v, VKF_BEGIN, cb, vk_put(t, [42, 0, 1, 0]), 0, 0, 0, 0, 0, 0) }
+    let clock = ld64(s + VKS_CLOCK)
+    if clock != 0 {
+        let _ = vk_run(v, VKF_CMD_RESET_QUERIES, early, clock, 0, 2, 0, 0, 0, 0)
+        let _ = vk_run(v, VKF_CMD_STAMP, early, 1, clock, 0, 0, 0, 0, 0)
+    }
     st64(r + VKR_CB, late)
     st64(r + VKR_EARLY, early)
-    for k in VKR_IN / 8..VKR_WAIT_C / 8 { if k * 8 != VKR_HALF { st64(r + k * 8, 0) } }
-    st32(r + VKR_IN, 0)
-    st32(r + VKR_UNI, NONE)
-    st32(r + VKR_Z, NONE)
-    st32(r + VKR_CUT, NONE)
+    vk_forget(r)
     if ld32(s + VKS_ASKED) != 0 { let _ = vk_run(v, VKF_CMD_RESET_QUERIES, early, ld64(s + VKS_QUERIES), 0, ld32(s + VKS_ASKED).to_u64(), 0, 0, 0, 0) }
     let p = ld64(s + VKS_LIST)
     let end = p + ld32(s + VKS_LEN).to_u64()
@@ -818,12 +829,16 @@ fn vk_play(v: u64, t: u64, n: u64) needs { std.Unsafe, Pool } {
         p += ld32(p + 4).to_u64() * 8
     }
     vk_leave_pass(v)
+    if clock != 0 { let _ = vk_run(v, VKF_CMD_STAMP, late, 0x2000, clock, 1, 0, 0, 0, 0) }
     for cb in [early, late] { let _ = vk_run(v, VKF_END, cb, 0, 0, 0, 0, 0, 0, 0) }
+    if ld64(r + VKR_CB) != late { let _ = vk_run(v, VKF_END, ld64(r + VKR_CB), 0, 0, 0, 0, 0, 0, 0) }
     // An image taken from the window has to be drawn to and given back.
     let got = ld32(r + VKR_GOT) != 0
     let frame = r + VKR_FRAMES + ld32(r + VKR_NEXT).to_u64() * 32
-    let _ = vk_put(t, [4, 0, if got { 1 } else { 0 }, s + VKS_ACQUIRE, vk_put32(t + 0x80, [0x400]), 2, s + VKS_EARLY, if got { 1 } else { 0 }, frame + 24])
-    let e = vk_run(v, VKF_SUBMIT, ld64(v + VKO_QUEUE), 1, t, ld64(s + VKS_FENCE), 0, 0, 0, 0)
+    // Only the window's pass waits for the window: the game's work and its time don't.
+    let _ = vk_put(t, [4, 0, 0, 0, 0, 2, s + VKS_EARLY, 0, 0])
+    let _ = vk_put(t + 72, [4, 0, 1, s + VKS_ACQUIRE, vk_put32(t + 0x100, [0x400]), 1, s + VKS_LAST, 1, frame + 24])
+    let e = vk_run(v, VKF_SUBMIT, ld64(v + VKO_QUEUE), if got { 2 } else { 1 }, t, ld64(s + VKS_FENCE), 0, 0, 0, 0)
     if e != 0 {
         vk_tell("vulkan: the GPU took no work (${e.to_i32()})")
         st32(v + VKO_LOST, 1)
@@ -979,6 +994,10 @@ fn vk_start_show(v: u64, t: u64, wide: u32, high: u32) needs { std.Unsafe, Pool 
         if ld32(r + VKR_GOT) == 0 { return }
         w = ld32(r + VKR_WIDE)
         h = ld32(r + VKR_HIGH)
+        let cb = ld64(s + VKS_LAST)
+        let _ = vk_run(v, VKF_BEGIN, cb, vk_put(t, [42, 0, 1, 0]), 0, 0, 0, 0, 0, 0)
+        st64(r + VKR_CB, cb)
+        vk_forget(r)
         vk_enter(v, t, VKP_WINDOW, ld64(r + VKR_FRAMES + ld32(r + VKR_NEXT).to_u64() * 32 + 16), 0, 0, w, h, w, h, 255, 0)
         st32(r + VKR_SHOWING, 1)
     } else {

@@ -381,7 +381,7 @@ fn gl_join(c: Cpu, g: u64, how: u32) needs { std.Unsafe, Pool } {
         }
         if ld32(g + GL_NOW) != how || !gl_same(n, g + GL_REC, GLR_BYTES) {
             gl_flush(c)
-            blit(g + GL_REC, n, GLR_BYTES.to_u32())
+            gl_send(g + GL_REC, n, GLR_BYTES)
             let l = gl_get(n, GLR_LAYOUT)
             st32(g + GL_NOW, how)
             st32(g + GL_STRIDE, if how != 0 { gl_stride(l) } else { 12 + (l & 15) * 16 + (l >> 4) * 12 })
@@ -395,8 +395,10 @@ fn gl_join(c: Cpu, g: u64, how: u32) needs { std.Unsafe, Pool } {
     st32(g + GL_NUMBERS, count)
     st32(g + GL_SEND, 1)
     st32(g + GL_TAIL, 0)
-    blit(g + GL_VREC, g + GL_VNEXT, count * 16)
+    gl_send(g + GL_VREC, g + GL_VNEXT, count.to_u64() * 16)
 }
+/// `blit` for what every batch copies: the system's own is several times faster.
+@inline(always) fn gl_send(to: u64, from: u64, n: u64) needs { std.Unsafe, Pool } { let _ = Pool.glx_copy(to, from, n) }
 @inline(always) @overflow(wrap)
 fn gl_same(a: u64, b: u64, n: u64) -> bool needs { std.Unsafe } {
     let k: u64 = 0

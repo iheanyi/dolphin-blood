@@ -189,6 +189,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let cheats = ""
     let renderer = "software"
     let scale: u32 = 1
+    let slow: u32 = 0 // 32 to have the processor transform vertices
     let programs = ""
     let fields: u32 = 0
     let shot = ""
@@ -284,6 +285,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         }
         if args[k] == "--programs" && k + 1 < args.len() {
             programs = args[k + 1].clone()
+            k += 2
+            continue
+        }
+        if args[k] == "--vertices" && k + 1 < args.len() {
+            slow = if args[k + 1] == "cpu" { 32 } else { 0 }
             k += 2
             continue
         }
@@ -408,7 +414,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         return 0
     }
     if path == "" {
-        std.sys.Stdio.eprintln("usage: gekko [--interp] [--mmu] [--pal] [--component] [--language 0-5] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--folder-a DIR] [--folder-b DIR] [--folder-image FILE] [--device NAME VALUE]... [--keys USB,...] [--mic FILE] [--sram FILE] [--import-save FILE.gci]... [--export-saves PREFIX] [--disc2 FILE] [--cheats FILE.ini] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--renderer software|gl|gl-fast|both|vulkan|vulkan-fast|vulkan-both|metal|metal-fast|metal-both|metal-both-fast] [--scale N] [--programs DIR] [--hash] [--dsp hle|lle] [--resets N] [--about] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] [--fuzz-vertices ROUNDS SEED] FILE")
+        std.sys.Stdio.eprintln("usage: gekko [--interp] [--mmu] [--pal] [--component] [--language 0-5] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--folder-a DIR] [--folder-b DIR] [--folder-image FILE] [--device NAME VALUE]... [--keys USB,...] [--mic FILE] [--sram FILE] [--import-save FILE.gci]... [--export-saves PREFIX] [--disc2 FILE] [--cheats FILE.ini] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--renderer software|gl|gl-fast|both|vulkan|vulkan-fast|vulkan-both|metal|metal-fast|metal-both|metal-both-fast] [--scale N] [--vertices gpu|cpu] [--programs DIR] [--hash] [--dsp hle|lle] [--resets N] [--about] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] [--fuzz-vertices ROUNDS SEED] FILE")
         return 2
     }
     if about {
@@ -448,7 +454,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                     "both" | "gl-both" => 1,
                     "both-fast" | "gl-both-fast" => 3,
                     _ => 0,
-                } | (if metal { 16 } else if vulkan { 8 } else { 0 })
+                } | (if metal { 16 } else if vulkan { 8 } else { 0 }) | slow
                 if !gl_start(c, 0, scale, mode, std.bytes.of_str(programs)) {
                     std.sys.Stdio.eprintln("no usable ${if metal { "Metal" } else if vulkan { "Vulkan" } else { "OpenGL" }}")
                     return 1
@@ -480,6 +486,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                 std.sys.Stdio.eprintln("could not load the state $resume")
                 return 1
             }
+            let began = get(c, H_FRAMES)
             let codes = rt_cheats_read(if cheats == "" { "" } else { std.text.from_utf8_lossy(std.sys.Fs.read(cheats) catch { _ => std.bytes.of_str("") }) })
             if shapes != 0 {
                 if sp_loader_check(c, shapes, seed) is .Some(n) {
@@ -577,7 +584,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             } }
             gpu_finish(c)
             if hash { std.sys.Stdio.eprintln("gpu draws ${get(c, G_DRAWS)} pixels ${get(c, G_PERF + 16)}") }
-            if hash && gl_on(c) { std.sys.Stdio.eprintln(gl_report(c)) }
+            if hash && gl_on(c) { std.sys.Stdio.eprintln("${gl_report(c)}${gl_log(c, std.num.max(get(c, H_FRAMES), began + 1) - began)}") }
             if hash { std.sys.Stdio.eprintln("state ${state_hash(c)}") }
             if vk_close(c) != 0 {
                 std.sys.Stdio.eprintln("Vulkan's validation layers complained")

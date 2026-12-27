@@ -3,7 +3,7 @@
 /// they ask for, on the machine's thread, and `vkplay.blood` hands it to the GPU on another.
 ///
 /// Vulkan's structures are written as 64-bit words, two 32-bit fields to a word where they share one. The
-/// environment variable GEKKO_VK changes choices for testing: validate, sync, surface, nofetch, nodual,
+/// environment variable GEKKO_VK changes choices for testing: validate, sync, surface, noclock, nofetch, nodual,
 /// nologic, noclamp, noclip, nodynamic, fetch, zero. Where reads of the framebuffer have no order, fetch makes a pass per triangle.
 namespace gekko
 
@@ -44,6 +44,11 @@ const VKO_MAKING: u64 = 216 // u64 raised for every job
 const VKO_STALE: u64 = 0x150 // u64: the surface is lost, though the window may look the same
 const VKO_NUMBERED: u64 = 0x158 // u64: the slot that has the numbers of the vertex programs, and where
 const VKO_NUMBERS: u64 = 0x160
+const VKO_PASSED: u64 = 0x168 // u64: render passes recorded
+const VKO_BUSY: u64 = 0x170 // u64: ticks the GPU has worked
+const VKO_LATEST: u64 = 0x178 // u64: tick at which it was last seen to finish
+const VKO_TICK: u64 = 0x308 // f32 nanoseconds, and how many bits of a tick count; 0 if there is no clock
+const VKO_TICKS: u64 = 0x30C
 const VKO_QUIT: u64 = 224
 const VKO_COUNTED: u64 = 232 // u64 x 3
 const VKO_MAIN: u64 = 256 // "main"
@@ -96,7 +101,9 @@ const VKS_ASKED: u64 = 80 // queries used
 const VKS_ACQUIRE: u64 = 88 // semaphore
 const VKS_SETS: u64 = 96 // descriptor sets with the uniforms, one for each colour half
 const VKS_TAKEN: u64 = 112 // sets of textures taken from the pools
+const VKS_CLOCK: u64 = 120 // query pool for when the GPU started and finished, or 0
 const VKS_POOLS: u64 = 128 // descriptor pools
+const VKS_LAST: u64 = 0x180 // command buffer for the window's pass, which waits for the window's image
 const VKS_GROUP: u64 = 0x400 // u8 for each query: whose counter
 const VK_STREAM: u64 = 0x100_0000
 const VK_NUMBERS: u64 = 0x1000 // room for the vertex programs' numbers
@@ -230,7 +237,8 @@ const VKF_CMD_WRITE: u64 = 109
 const VKF_CMD_COMPARE: u64 = 110
 const VKF_CMD_INDICES: u64 = 111
 const VKF_CMD_DRAW_INDEXED: u64 = 112
-const VK_DEVICE_FNS: [str; 81] = [
+const VKF_CMD_STAMP: u64 = 113
+const VK_DEVICE_FNS: [str; 82] = [
     "vkGetDeviceQueue", "vkDestroyDevice", "vkDeviceWaitIdle", "vkAllocateMemory", "vkFreeMemory", "vkMapMemory",
     "vkInvalidateMappedMemoryRanges", "vkCreateBuffer", "vkDestroyBuffer", "vkGetBufferMemoryRequirements", "vkBindBufferMemory",
     "vkCreateImage", "vkDestroyImage", "vkGetImageMemoryRequirements", "vkBindImageMemory", "vkCreateImageView", "vkDestroyImageView",
@@ -246,7 +254,7 @@ const VK_DEVICE_FNS: [str; 81] = [
     "vkCmdPipelineBarrier", "vkCmdCopyBufferToImage", "vkCmdCopyImageToBuffer", "vkCmdResetQueryPool", "vkCmdBeginQuery",
     "vkCmdEndQuery", "vkCreateSwapchainKHR", "vkDestroySwapchainKHR", "vkGetSwapchainImagesKHR", "vkAcquireNextImageKHR",
     "vkQueuePresentKHR", "vkCmdSetDepthTestEnableEXT", "vkCmdSetDepthWriteEnableEXT", "vkCmdSetDepthCompareOpEXT",
-    "vkCmdBindIndexBuffer", "vkCmdDrawIndexed",
+    "vkCmdBindIndexBuffer", "vkCmdDrawIndexed", "vkCmdWriteTimestamp",
 ]
 
 // ---- Calling --------------------------------------------------------------------------------------
@@ -451,6 +459,7 @@ fn vk_device(v: u64, t: u64, scale: u32, fast: bool) -> bool needs { std.Unsafe,
     for k in 0..ld32(t) { if family == NONE && (ld32(t + 8 + k.to_u64() * 24) & 1) != 0 { family = k } }
     if family == NONE { return false }
     st32(v + VKO_FAMILY, family)
+    st32(v + VKO_TICKS, if vk_wish(v, "noclock") { 0 } else { ld32(t + 8 + family.to_u64() * 24 + 8) })
     let list = Host.zeroed(0x4_0000)
     st32(t, 1000)
     let _ = vk_run(v, VKF_EXTENSIONS, gpu, 0, t, list, 0, 0, 0, 0)
@@ -463,6 +472,7 @@ fn vk_device(v: u64, t: u64, scale: u32, fast: bool) -> bool needs { std.Unsafe,
     let adreno = vendor == 0x5143
     let limits = props + 296
     st32(v + VKO_ALIGN, ld64(limits + 320).to_u32())
+    st32(v + VKO_TICK, ld32(limits + 424))
     let times = limit(scale.to_i32(), 1, 8).to_u32()
     while times > 1 && EFB_W.to_u32() * times > ld32(limits + 4) { times -= 1 }
     st32(v + VKO_SCALE, times)
@@ -586,7 +596,9 @@ fn vk_objects(v: u64, t: u64) -> bool needs { std.Unsafe, Host, Pool } {
         st64(s + VKS_ACQUIRE, vk_make(v, VKF_SEMAPHORE, vk_put(t, [9, 0, 0])))
         st64(s + VKS_POOL, vk_make(v, VKF_COMMAND_POOL, vk_put(t, [39, 0, vk_two(1, ld32(v + VKO_FAMILY))])))
         if vk_dev(v, VKF_COMMANDS, vk_put(t, [40, 0, ld64(s + VKS_POOL), vk_two(0, 2)]), s + VKS_EARLY, 0) != 0 { return false }
+        if vk_dev(v, VKF_COMMANDS, vk_put(t, [40, 0, ld64(s + VKS_POOL), vk_two(0, 1)]), s + VKS_LAST, 0) != 0 { return false }
         st64(s + VKS_QUERIES, vk_make(v, VKF_QUERY_POOL, vk_put(t, [11, 0, vk_two(0, 0), VK_QUERIES.to_u64()])))
+        if ld32(v + VKO_TICKS) != 0 && ld64(v + VKO_FN + VKF_CMD_STAMP * 8) != 0 { st64(s + VKS_CLOCK, vk_make(v, VKF_QUERY_POOL, vk_put(t, [11, 0, vk_two(0, 2), 2]))) }
         if !vk_buffer(v, t, s + VKS_STREAM, VK_STREAM + VK_NUMBERS, 1 | 16 | 64 | 128, [7, 6]) { return false }
         st64(s + VKS_LIST, Host.zeroed(VK_LIST))
         if ld64(s + VKS_LIST) == 0 { return false }
