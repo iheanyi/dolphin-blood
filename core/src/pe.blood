@@ -7,6 +7,7 @@ const PE_S: u64 = O_HW + 0x1_8C00 // up to O_HW + 0x1_9000
 // The first 256 bytes belong to this run of the emulator and aren't loaded from save states.
 const PE_HOST: u64 = 0x100
 const PE_ENDS: u64 = PE_S // software resets until one ends the run; 0 is never
+const PE_FOLDERS: u64 = PE_S + 8 // two u64: what is kept for a card that is a folder, 0 for others
 // The rest is part of the machine; all zero is a machine without any of it.
 const PE_READ_OLD: u64 = PE_S + PE_HOST // the running disc read is of a disc that was taken out: 1 the last one, 2 the one at RT_NEXT
 

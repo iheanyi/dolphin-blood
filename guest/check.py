@@ -7,7 +7,7 @@ first of runs whose samples were compared with Dolphin's, the second only to not
 import gzip, hashlib, os, random, re, struct, subprocess, sys, tempfile, zlib
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, here)
-import mkwia
+import check_pe, mkwia
 gekko = os.path.join(here, '..', 'out', 'gekko')
 tmp = tempfile.mkdtemp()
 failed = False
@@ -17,8 +17,8 @@ def report(name, ok, text):
     failed |= not ok
     print(f"{'ok  ' if ok else 'FAIL'} {name}: {text}", flush=True)
 
-def run(*args, dsp='lle', **env):
-    p = subprocess.run([gekko, '--dsp', dsp, *map(str, args)], capture_output=True, env={**os.environ, **env})
+def run(*args, dsp='lle', pass_fds=(), **env):
+    p = subprocess.run([gekko, '--dsp', dsp, *map(str, args)], capture_output=True, pass_fds=pass_fds, env={**os.environ, **env})
     return p.stdout.decode('latin-1') + p.stderr.decode('latin-1')
 
 def dol(name): return os.path.join(here, name)
@@ -73,7 +73,7 @@ for region in 'ntsc', 'pal':
 compare('gather pipe aimed at memory', ref('gather.txt.gz'), run('--fields', 60, dol('gathertest.dol')))
 # Seek times depend on where the last read ended to the nearest sector, hence the slack.
 # The discs aren't in the repository, only the programs on them.
-for args in [('disctest.dol', 'disctest.iso'), ('swaptest.dol', 'swap0.iso', 'E', '0'), ('swaptest.dol', 'swap1.iso', 'E', '1'), ('cheattest.dol', 'cheattest.iso', 'E')] + [('boottest.dol', f'boot{r}.iso', r) for r in 'EJP']:
+for args in [('disctest.dol', 'disctest.iso'), ('swaptest.dol', 'swap0.iso', 'E', '0'), ('swaptest.dol', 'swap1.iso', 'E', '1'), ('cheattest.dol', 'cheattest.iso', 'E'), ('cardtest.dol', 'cardtest.iso', 'E')] + [('boottest.dol', f'boot{r}.iso', r) for r in 'EJP']:
     subprocess.run([sys.executable, 'mkdisc.py', 'apploader.bin', *args], cwd=here, check=True, stdout=subprocess.DEVNULL)
 compare('disc', ref('disc.txt.gz'), run(dol('disctest.iso')), slack=20)
 purged = os.path.join(tmp, 'purge.wia')
@@ -114,6 +114,8 @@ first = blank('bootE.iso', 'GZZE01', '--import-save', save, '--export-saves', os
 again = blank('bootE.iso', 'GZZE01', '--import-save', save)
 back = bytearray(open(os.path.join(tmp, 'out0.gci'), 'rb').read()); back[0x36:0x38] = gci[0x36:0x38]
 report('save in and out of a card', back == gci and 'could not add' not in first and 'could not add' in again, f'{len(back)} bytes')
+
+check_pe.check(gekko, here, tmp, run, ref, bench, compare, report)
 
 # What the apps know of a game before it runs: its code, disc number and title, whatever the image's format.
 def gcz(b, size=0x4000):

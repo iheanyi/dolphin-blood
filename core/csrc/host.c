@@ -157,7 +157,14 @@ uint64_t host_card_map(const uint8_t *path, size_t n, uint64_t len) {
   memcpy(name, path, n);
   name[n] = 0;
   file_new = 0;
-  int fd = open(name, O_RDWR);
+  // A file the app opened, as for `host_file_map`; an empty one is new.
+  int given = !strncmp(name, "fd:", 3);
+  int fd = given ? dup(atoi(name + 3)) : open(name, O_RDWR);
+  if (given && fd < 0) return 0;
+  if (given && fstat(fd, &st) == 0 && st.st_size == 0) {
+    file_new = 1;
+    if (ftruncate(fd, (off_t)len) != 0) return close(fd), 0;
+  }
   if (fd < 0) {
     fd = open(name, O_RDWR | O_CREAT | O_EXCL, 0644);
     if (fd < 0) return 0;

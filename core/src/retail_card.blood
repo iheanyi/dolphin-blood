@@ -1,7 +1,7 @@
 /// Single saves in and out of a memory card, as the GCI files that other emulators and card tools use: the
 /// save's 64-byte directory entry, then its blocks. For when no game is running on the card.
 ///
-/// F-Zero GX and Phantasy Star Online tie a save to its card, so theirs load only on the card they came from.
+/// F-Zero GX and Phantasy Star Online tie a save to its card; `pe_save_for` ties theirs to the new one.
 namespace gekko
 
 const RT_CARD_FILES: u64 = 127
@@ -101,6 +101,7 @@ fn rt_save_import(p: u64, size: u64, gci: [u8]) -> bool needs { std.Unsafe, Host
     let spots: Vec<u32> = []
     for k in 5..blocks { if spots.len() < n.to_u64() && rt_be16_at(bat + k.to_u64() * 2) == 0 { spots.push(k) } }
     if spots.len() < n.to_u64() { return false }
+    let gci = pe_save_for(p, gci)
     let e = dir + free * 64
     for i in 0..64u64 { st8(e + i, gci[i]) }
     be16_to(e + 0x36, spots[0])
