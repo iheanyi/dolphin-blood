@@ -141,10 +141,11 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         if (on) v.vibrate(VibrationEffect.createOneShot(1000, VibrationEffect.DEFAULT_AMPLITUDE)); else v.cancel();
     }
 
-    /** What the graphics setting offers: how to draw (0 without the GPU, 1 with it, 2 with it and faster) and at how many times the resolution. */
-    private static final int[][] GRAPHICS = {{2, 1}, {2, 2}, {2, 3}, {2, 4}, {1, 2}, {0, 1}};
-    private static final String[] GRAPHICS_NAMES = {"GPU, 1x resolution", "GPU, 2x resolution", "GPU, 3x resolution", "GPU, 4x resolution", "GPU, 2x, slower but more exact", "No GPU"};
-    private int graphics() { return Math.max(0, Math.min(GRAPHICS.length - 1, getPreferences(MODE_PRIVATE).getInt("graphics", 1))); }
+    /** What the graphics setting offers: how to draw (0 without the GPU, 1 with it, 2 with it and faster, 3 and 4 the same with Vulkan) and at how many times the resolution. */
+    private static final int[][] GRAPHICS = {{2, 1}, {2, 2}, {2, 3}, {2, 4}, {1, 2}, {0, 1}, {4, 1}, {4, 2}, {4, 3}, {3, 1}, {3, 2}};
+    private static final String[] GRAPHICS_NAMES = {"GPU, 1x resolution", "GPU, 2x resolution", "GPU, 3x resolution", "GPU, 4x resolution", "GPU, 2x, slower but more exact", "No GPU",
+        "Vulkan, 1x resolution", "Vulkan, 2x resolution", "Vulkan, 3x resolution", "Vulkan, 1x, more exact", "Vulkan, 2x, more exact"};
+    private int graphics() { return Math.max(0, Math.min(GRAPHICS.length - 1, getPreferences(MODE_PRIVATE).getInt("graphics", 7))); }
     private void chooseGraphics() {
         show(new AlertDialog.Builder(this).setTitle("Graphics, from the next start of a game").setSingleChoiceItems(GRAPHICS_NAMES, graphics(), (d, i) -> {
             getPreferences(MODE_PRIVATE).edit().putInt("graphics", i).apply();

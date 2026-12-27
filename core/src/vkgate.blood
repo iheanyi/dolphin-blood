@@ -1,0 +1,566 @@
+/// What the hardware renderer asks of a GPU, done by OpenGL (gl.c) or Vulkan. `vk_or_...` stand for the
+/// operations of gl.c and mean the same. For Vulkan they are noted down in one of a few slots, together with
+/// the vertices and texels they need, and `vkplay.blood` hands full slots to the GPU on its own thread, so
+/// that the machine only waits when it is several slots ahead, or for something it wants to read.
+namespace gekko
+
+pub const GL_VK: u64 = 96 // in the hardware renderer's block: host address of Vulkan's, or 0
+
+const VK_TURN: u64 = 5_000_000_000 // nanoseconds of waiting at a time
+const VK_TURNS: i32 = 36
+
+// ---- Slots ----------------------------------------------------------------------------------------
+
+/// Waits until the GPU has finished slot `n` and those before it, and takes in what it counted.
+@overflow(wrap)
+fn vk_retire(v: u64, n: u64) needs { std.Unsafe, Pool } {
+    while ld64(v + VKO_RETIRED) < n {
+        let k = ld64(v + VKO_RETIRED) + 1
+        let s = v + VKO_SLOTS + k % VK_SLOTS * VKS_SIZE
+        // Sleep only on the count that was compared: read again, it may already be the last one there is.
+        let done = Pool.load(v + VKO_DONE)
+        while done < k {
+            Pool.wait(v + VKO_DONE, done)
+            done = Pool.load(v + VKO_DONE)
+        }
+        if ld32(v + VKO_LOST) == 0 {
+            // A busy GPU or an app put to sleep can take long (VK_TIMEOUT, 2); only an error or minutes are the end.
+            let e: u32 = 2
+            let turns = 0
+            while e == 2 && turns < VK_TURNS {
+                e = vk_run(v, VKF_WAIT_FENCES, ld64(v + VKO_DEVICE), 1, s + VKS_FENCE, 1, VK_TURN, 0, 0, 0)
+                turns += 1
+                if e == 2 && turns == 1 { vk_tell("vulkan: waiting for the GPU") }
+            }
+            if e != 0 {
+                vk_tell("vulkan: the GPU doesn't answer (${e.to_i32()})")
+                st32(v + VKO_LOST, 1)
+            } else {
+                let _ = vk_dev(v, VKF_RESET_FENCES, 1, s + VKS_FENCE, 0)
+                let asked = ld32(s + VKS_ASKED).to_u64()
+                let t = v + VKO_SCRATCH + 0x1000
+                if asked != 0 && vk_run(v, VKF_ANSWERS, ld64(v + VKO_DEVICE), ld64(s + VKS_QUERIES), 0, asked, asked * 4, t, 4, 2) == 0 {
+                    let area = ld32(v + VKO_SCALE) * ld32(v + VKO_SCALE)
+                    for q in 0..asked {
+                        // Without exact counts, any pixel at all reads as a screenful.
+                        let c = if vk_has(v, VKU_EXACT) { ld32(t + q * 4) / area } else if ld32(t + q * 4) != 0 { 640 * 528 } else { 0 }
+                        let to = v + VKO_COUNTED + ld8(s + VKS_GROUP + q).to_u64() * 8
+                        st64(to, ld64(to) + c.to_u64())
+                    }
+                }
+            }
+        }
+        st64(v + VKO_RETIRED, k)
+    }
+}
+/// The slot being filled, with room for `list` bytes of operations and `stream` bytes of data.
+@overflow(wrap)
+fn vk_slot(v: u64, list: u64, stream: u64) -> u64 needs { std.Unsafe, Pool } {
+    let n = ld64(v + VKO_POSTED) + 1
+    let s = v + VKO_SLOTS + n % VK_SLOTS * VKS_SIZE
+    if ld32(v + VKO_OPEN) != 0 {
+        if ld32(s + VKS_LEN).to_u64() + list + 64 <= VK_LIST && ld32(s + VKS_USED).to_u64() + stream + 256 <= VK_STREAM && ld32(s + VKS_ASKED) < VK_QUERIES { return s }
+        vk_post(v)
+        n += 1
+        s = v + VKO_SLOTS + n % VK_SLOTS * VKS_SIZE
+    }
+    if n > VK_SLOTS { vk_retire(v, n - VK_SLOTS) }
+    st32(v + VKO_OPEN, 1)
+    st32(s + VKS_LEN, 0)
+    st32(s + VKS_USED, 0)
+    st32(s + VKS_ASKED, 0)
+    s
+}
+/// Hands the slot being filled to the recording thread.
+@overflow(wrap)
+fn vk_post(v: u64) needs { std.Unsafe, Pool } {
+    if ld32(v + VKO_OPEN) == 0 { return }
+    st32(v + VKO_OPEN, 0)
+    Pool.post(v + VKO_POSTED, ld64(v + VKO_POSTED) + 1)
+}
+/// Waits until the GPU has done everything asked so far.
+fn vk_sync(v: u64) needs { std.Unsafe, Pool } {
+    vk_post(v)
+    vk_retire(v, ld64(v + VKO_POSTED))
+}
+/// Adds operation `code` with `words` 32-bit arguments to slot `s` and returns where they go.
+@overflow(wrap)
+fn vk_note(s: u64, code: u32, words: [u32], room: u64) -> u64 needs { std.Unsafe } {
+    let p = ld64(s + VKS_LIST) + ld32(s + VKS_LEN).to_u64()
+    let n = (std.num.max(words.len(), room) + 1) / 2 + 1
+    st64(p, vk_two(code, n.to_u32()))
+    st32(s + VKS_LEN, ld32(s + VKS_LEN) + (n * 8).to_u32())
+    vk_put32(p + 8, words)
+}
+fn vk_do_note(v: u64, code: u32, words: [u32]) needs { std.Unsafe, Pool } { let _ = vk_note(vk_slot(v, 256, 0), code, words, 0) }
+/// Room for `n` bytes in the stream of slot `s`, at a multiple of `unit`.
+@overflow(wrap)
+fn vk_stream(s: u64, n: u64, unit: u32) -> u32 needs { std.Unsafe } {
+    let at = (ld32(s + VKS_USED) + unit - 1) / unit * unit
+    st32(s + VKS_USED, at + n.to_u32())
+    at
+}
+/// Makes what the GPU wrote for reading back visible.
+fn vk_look(v: u64) needs { std.Unsafe, Pool } {
+    vk_sync(v)
+    let _ = vk_dev(v, VKF_INVALIDATE, 1, vk_put(v + VKO_SCRATCH, [6, 0, ld64(v + VKO_BACK + 8), 0, 0xFFFF_FFFF_FFFF_FFFF]), 0)
+}
+
+// ---- Operations -----------------------------------------------------------------------------------
+
+/// Number of the program for key `k`. The text is only made when a pipeline needs it.
+@overflow(wrap)
+fn vk_or_program(g: u64, k: u64) -> u32 needs { std.Unsafe, Pool } {
+    let v = ld64(g + GL_VK)
+    if v == 0 { return mtl_via_program(g, k) }
+    let h: u64 = 1
+    for i in 0..GLK_WORDS / 2 { h = stir(h, ld64(k + i * 8)) }
+    let n = ld32(v + VKO_PROGS)
+    for i in 0..n { if ld64(v + VKO_PROG + i.to_u64() * VK_PROG_SIZE) == h { return i + 1 } }
+    if n == VK_MOST_PROGS {
+        vk_full(v, "programs")
+        return 0
+    }
+    let e = v + VKO_PROG + n.to_u64() * VK_PROG_SIZE
+    st64(e, h)
+    blit(e + 8, k, (GLK_WORDS * 4).to_u32())
+    st32(v + VKO_PROGS, n + 1)
+    n + 1
+}
+
+/// OpenGL's blend factors and equations as Vulkan's.
+fn vk_factor(f: u32) -> u32 {
+    match f {
+        0 | 1 => f,
+        0x300 => 2,
+        0x301 => 3,
+        0x306 => 4,
+        0x307 => 5,
+        0x302 => 6,
+        0x303 => 7,
+        0x304 => 8,
+        0x305 => 9,
+        0x88F9 => 15,
+        0x8589 => 17,
+        _ => 1,
+    }
+}
+fn vk_equation(e: u32) -> u32 { if e == 0x800B { 2 } else { 0 } }
+
+@overflow(wrap)
+fn vk_or_draw(g: u64, r: u64, vertices: u64, n: u32, uniform_bytes: u32) needs { std.Unsafe, Pool } {
+    let v = ld64(g + GL_VK)
+    if v == 0 {
+        mtl_via_draw(g, r, vertices, n, uniform_bytes)
+        return
+    }
+    let prog = gl_get(r, GLR_PROG)
+    if prog == 0 { return }
+    let layout = gl_get(r, GLR_LAYOUT)
+    let stride = 12 + (layout & 15) * 16 + (layout >> 4) * 12
+    let rects = gl_get(r, GLR_RECTS)
+    let s = vk_slot(v, 1024, (n * stride + uniform_bytes).to_u64() + 512)
+    let depth = gl_get(r, GLR_DEPTH)
+    let mask = (if (gl_get(r, GLR_MASK) & 1) != 0 { 7u32 } else { 0 }) | (gl_get(r, GLR_MASK) & 2) << 2
+    let first = NONE
+    if gl_get(r, GLR_ALPHA) != 0 {
+        first = vk_pipe(v, prog - 1, layout | 0x800, 0, depth & 0xFF)
+        mask = mask & 7
+    }
+    let on = gl_get(r, GLR_BLEND) != 0
+    let how = layout | mask << 8 | gl_get(r, GLR_LOGIC) << 12 | (if on { 1 << 17 } else { 0 })
+    let mix = if !on { 0 } else {
+        vk_equation(gl_get(r, GLR_EQ)) | vk_factor(gl_get(r, GLR_SRC)) << 4 | vk_factor(gl_get(r, GLR_DST)) << 9 | vk_equation(gl_get(r, GLR_EQA)) << 14 | vk_factor(gl_get(r, GLR_SRCA)) << 18 | vk_factor(gl_get(r, GLR_DSTA)) << 23
+    }
+    let pipe = vk_pipe(v, prog - 1, how, mix, depth)
+    let box = gl_get(r, GLR_BOX)
+    let marks = if box != 0 { vk_pipe(v, box - 1 | VKD_MARKS << 16, layout | 0xF00, 0, depth & 0xFF) + 1 } else { 0 }
+    let q: u32 = 0
+    if gl_get(r, GLR_GROUP) != 0 {
+        q = ld32(s + VKS_ASKED) + 1
+        st32(s + VKS_ASKED, q)
+        st8(s + VKS_GROUP + (q - 1).to_u64(), gl_get(r, GLR_GROUP).to_u8())
+    }
+    let at = vk_stream(s, (n * stride).to_u64(), 4)
+    blit(ld64(s + VKS_BYTES) + at.to_u64(), vertices, n * stride)
+    let uni = vk_stream(s, uniform_bytes.to_u64(), std.num.max(ld32(v + VKO_ALIGN), 16))
+    blit(ld64(s + VKS_BYTES) + uni.to_u64(), r + GLR_UNI * 4, uniform_bytes)
+    let o = vk_note(s, VKC_DRAW, [pipe, marks, first + 1, q, at, n, uni, depth, rects, 0], (26 + rects * 6).to_u64())
+    blit(o + 40, r + GLR_TEX * 4, 64)
+    blit(o + 104, r + GLR_RECT * 4, rects * 24)
+}
+
+/// Notes the upload of an image that is w by h, with texels for part of it: tw by th in rows of `row`.
+@overflow(wrap)
+fn vk_upload(v: u64, n: u64, w: u32, h: u32, levels: u32, tw: u32, th: u32, row: u32, bytes: u64) -> u64 needs { std.Unsafe, Pool } {
+    let s = vk_slot(v, 256, bytes)
+    let at = vk_stream(s, bytes, 16)
+    let o = vk_note(s, VKC_IMAGE, [n.to_u32(), w, h, levels, at, tw - 1, th - 1, row, 0, 0], 42)
+    for k in 0..16u64 { st64(o + 40 + k * 8, 0) }
+    st64(v + VKO_SCRATCH, o)
+    ld64(s + VKS_BYTES) + at.to_u64()
+}
+/// Takes a decoded image, see `gl_image` in gl.c.
+@overflow(wrap)
+fn vk_or_image(g: u64, n: u32, w: u32, h: u32, more: u32, pixels: u64) needs { std.Unsafe, Pool } {
+    let v = ld64(g + GL_VK)
+    if v == 0 {
+        mtl_via_image(g, n, w, h, more, pixels)
+        return
+    }
+    let levels = more
+    while levels != 0 && (w | h) >> (levels - 1) == 0 { levels -= 1 }
+    let rw = w + 1
+    let rh = h + 1
+    if levels != 0 {
+        rw = 1
+        rh = 1
+        while rw < w + 1 { rw *= 2 }
+        while rh < h + 1 { rh *= 2 }
+    }
+    let from = ld32(pixels)
+    let last = ld32(pixels + levels.to_u64() * 4)
+    let bytes = (last - from + ((w >> levels) + 1) * ((h >> levels) + 1)) * 4
+    let to = vk_upload(v, n.to_u64(), rw, rh, levels, w + 1, h + 1, 0, bytes.to_u64())
+    blit(to, pixels + from.to_u64() * 4, bytes)
+    let o = ld64(v + VKO_SCRATCH)
+    for l in 0..levels.to_u64() + 1 { st32(o + 104 + l * 4, (ld32(pixels + l * 4) - from) * 4) }
+}
+
+@overflow(wrap)
+fn vk_or_fetch(g: u64, color: u64, depth: u64, six: u32, x: i32, y: i32, w: i32, h: i32) needs { std.Unsafe, Pool } {
+    let v = ld64(g + GL_VK)
+    if v == 0 {
+        mtl_via_fetch(g, color, depth, six, x, y, w, h)
+        return
+    }
+    if w <= 0 || h <= 0 { return }
+    vk_do_note(v, VKC_FETCH, [(if color != 0 { 1u32 } else { 0 }) | (if depth != 0 { 2 } else { 0 }), x.to_u32(), y.to_u32(), w.to_u32(), h.to_u32()])
+    vk_look(v)
+    for k in 0..2u64 {
+        let to = if k == 0 { color } else { depth }
+        if to == 0 { continue }
+        let p = ld64(v + VKO_BACK + 16) + k * 640 * 1024 * 4
+        for j in 0..h {
+            let line = to + ((y + j) * EFB_W + x).to_u64() * 4
+            for i in 0..w.to_u64() {
+                let q = ld32(p + i * 4)
+                st32(line + i * 4, if six != 0 && k == 0 { (q >> 2 & 63) << 18 | (q >> 10 & 63) << 12 | (q >> 18 & 63) << 6 | q >> 26 } else { (q & 255) << 16 | q & 0xFF00 | q >> 16 & 255 })
+            }
+            p += w.to_u64() * 4
+        }
+    }
+}
+
+@overflow(wrap)
+fn vk_or_store(g: u64, color: u64, depth: u64, six: u32) needs { std.Unsafe, Pool } {
+    let v = ld64(g + GL_VK)
+    if v == 0 {
+        mtl_via_store(g, color, depth, six)
+        return
+    }
+    st32(v + VKO_SIX, six)
+    for k in 0..2u64 {
+        let to = vk_upload(v, VKI_LOAD + k, 640, 528, 0, 640, 528, 0, 640 * 528 * 4)
+        let from = if k == 0 { color } else { depth }
+        for i in 0..640 * 528u64 {
+            let p = ld32(from + i * 4)
+            let q = (p >> 16 & 255) | p & 0xFF00 | (p & 255) << 16 | 0xFF00_0000
+            if six != 0 && k == 0 {
+                q = (p >> 18 & 63) | (p >> 12 & 63) << 8 | (p >> 6 & 63) << 16 | (p & 63) << 24
+                q = q << 2 | q >> 4 & 0x0303_0303
+            }
+            st32(to + i * 4, q)
+        }
+    }
+    vk_do_note(v, VKC_STORE, [])
+}
+fn vk_or_reformat(g: u64, six: u32) needs { std.Unsafe, Pool } {
+    let v = ld64(g + GL_VK)
+    if v == 0 {
+        mtl_via_reformat(g, six)
+        return
+    }
+    st32(v + VKO_SIX, six)
+    vk_do_note(v, VKC_REFORMAT, [six])
+}
+fn vk_or_clear(g: u64, x: i32, y: i32, w: i32, h: i32, color: u32, z: u32, what: u32) needs { std.Unsafe, Pool } {
+    let v = ld64(g + GL_VK)
+    if v == 0 {
+        mtl_via_clear(g, x, y, w, h, color, z, what)
+        return
+    }
+    if w <= 0 || h <= 0 || (what & 7) == 0 { return }
+    vk_do_note(v, VKC_CLEAR, [x.to_u32(), y.to_u32(), w.to_u32(), h.to_u32(), color, z, what, ld32(v + VKO_SIX)])
+}
+@overflow(wrap)
+fn vk_or_counted(g: u64, group: u32) -> u64 needs { std.Unsafe, Pool } {
+    let v = ld64(g + GL_VK)
+    if v == 0 { return mtl_via_counted(g, group) }
+    vk_sync(v)
+    let at = v + VKO_COUNTED + group.to_u64() * 8
+    let n = ld64(at)
+    st64(at, 0)
+    n
+}
+fn vk_or_box_start(g: u64) needs { std.Unsafe, Pool } {
+    let v = ld64(g + GL_VK)
+    if v == 0 { mtl_via_box_start(g) } else { vk_do_note(v, VKC_UNMARK, []) }
+}
+@overflow(wrap)
+fn vk_or_box(g: u64, out: u64) needs { std.Unsafe, Pool } {
+    let v = ld64(g + GL_VK)
+    if v == 0 {
+        mtl_via_box(g, out)
+        return
+    }
+    vk_do_note(v, VKC_MARKS, [])
+    vk_look(v)
+    let p = ld64(v + VKO_BACK + 16)
+    let x0: u32 = 0xFFFF
+    let x1: u32 = 0
+    let y0: u32 = 0xFFFF
+    let y1: u32 = 0
+    for y in 0..528u32 {
+        for x in 0..640u32 {
+            if ld32(p + (y * 640 + x).to_u64() * 4) == 0 { continue }
+            x0 = std.num.min(x0, x)
+            x1 = std.num.max(x1, x)
+            y0 = std.num.min(y0, y)
+            y1 = std.num.max(y1, y)
+        }
+    }
+    let _ = vk_put32(out, [x0, x1, y0, y1])
+}
+fn vk_or_copy_texture(g: u64, n: u32, x: i32, y: i32, w: i32, h: i32, how: u32) needs { std.Unsafe, Pool } {
+    let v = ld64(g + GL_VK)
+    if v == 0 {
+        mtl_via_copy_texture(g, n, x, y, w, h, how)
+        return
+    }
+    vk_do_note(v, VKC_COPY, [n, x.to_u32(), y.to_u32(), w.to_u32(), h.to_u32(), how])
+}
+@overflow(wrap)
+fn vk_or_copy_screen(g: u64, n: u32, x: i32, y: i32, w: i32, h: i32, lines: i32, weights: u32, first: i32, last: i32, ratio: f32, power: f32) needs { std.Unsafe, Pool } {
+    let v = ld64(g + GL_VK)
+    if v == 0 {
+        mtl_via_copy_screen(g, n, x, y, w, h, lines, weights, first, last, ratio, power)
+        return
+    }
+    vk_do_note(v, VKC_SCREEN, [n, x.to_u32(), y.to_u32(), w.to_u32(), h.to_u32(), lines.to_u32(), weights, first.to_u32(), last.to_u32(), ratio.to_bits(), power.to_bits()])
+    // The end of a picture: the GPU can start on it.
+    vk_post(v)
+    vk_keep_files(v)
+}
+/// Has a worker write the files for the next run, a while after new pipelines were made.
+@overflow(wrap)
+fn vk_keep_files(v: u64) needs { std.Unsafe, Pool } {
+    st32(v + VKO_SCREENS, ld32(v + VKO_SCREENS) + 1)
+    if ld32(v + VKO_SCREENS) < 600 || ld32(v + VKO_SAVED) == ld32(v + VKO_PIPES) { return }
+    st32(v + VKO_SCREENS, 0)
+    st32(v + VKO_SAVED, ld32(v + VKO_PIPES))
+    vk_job(v, VKJ_SAVE, 0)
+}
+/// Writes image `n`, w by h of the console's pixels, to `to`.
+fn vk_or_grab(g: u64, n: u32, w: u32, h: u32, to: u64) needs { std.Unsafe, Pool } {
+    let v = ld64(g + GL_VK)
+    if v == 0 {
+        mtl_via_grab(g, n, to)
+        return
+    }
+    vk_do_note(v, VKC_GRAB, [n, w, h])
+    vk_look(v)
+    blit(to, ld64(v + VKO_BACK + 16), w * h * 4)
+}
+
+// ---- The window -----------------------------------------------------------------------------------
+
+/// Draws to `window`, an ANativeWindow, from now on; 0 for none.
+@overflow(wrap)
+fn vk_or_window(g: u64, window: u64) needs { std.Unsafe, Pool } {
+    let v = ld64(g + GL_VK)
+    if v == 0 {
+        glx_window(g, window)
+        return
+    }
+    if ld64(v + VKO_WINDOW) == window && Pool.load(v + VKO_STALE) == 0 { return }
+    vk_sync(v)
+    Pool.store(v + VKO_STALE, 0)
+    vk_no_chain(v)
+    let t = v + VKO_SCRATCH + 16
+    let instance = ld64(v + VKO_INSTANCE)
+    if ld64(v + VKO_SURFACE) != 0 { let _ = vk_run(v, VKF_DESTROY_SURFACE, instance, ld64(v + VKO_SURFACE), 0, 0, 0, 0, 0, 0) }
+    st64(v + VKO_SURFACE, 0)
+    st64(v + VKO_WINDOW, window)
+    if window == 0 { return }
+    let make = if vk_has(v, VKU_HEADLESS) { VKF_HEADLESS } else { VKF_ANDROID }
+    let info = vk_put(t, [if vk_has(v, VKU_HEADLESS) { 1000256000 } else { 1000008000 }, 0, 0, window])
+    if ld64(v + VKO_FN + make * 8) == 0 || vk_run(v, make, instance, info, 0, v + VKO_SURFACE, 0, 0, 0, 0) != 0 {
+        vk_tell("vulkan: no surface for the window")
+        st64(v + VKO_SURFACE, 0)
+        return
+    }
+    let surface = ld64(v + VKO_SURFACE)
+    let _ = vk_run(v, VKF_SUPPORT, ld64(v + VKO_PHYSICAL), ld32(v + VKO_FAMILY).to_u64(), surface, t, 0, 0, 0, 0)
+    if ld32(t) == 0 { vk_tell("vulkan: this queue can't present") }
+    st32(t, 64)
+    let _ = vk_run(v, VKF_FORMATS, ld64(v + VKO_PHYSICAL), surface, t, t + 8, 0, 0, 0, 0)
+    // Eight bits a channel as they are, red first if there is a choice.
+    let best = ld64(t + 8)
+    for want in [44u32, 37] { for k in 0..ld32(t).to_u64() { if ld32(t + 8 + k * 8) == want && ld32(t + 12 + k * 8) == 0 { best = ld64(t + 8 + k * 8) } } }
+    let pass = v + VKO_PASSES + VKP_WINDOW * 8
+    let r = v + VKO_REC
+    if ld64(pass) == 0 || ld32(v + VKO_FORMAT) != (best & 0xFFFF_FFFF).to_u32() {
+        // Phones keep to one format, so the pipelines for another aren't worth keeping apart.
+        if ld64(pass) != 0 {
+            vk_tell("vulkan: the window changed its format")
+            return
+        }
+        st64(v + VKO_FORMAT, best)
+        st64(pass, vk_pass_kind(v, t, VKP_WINDOW.to_u32(), ld32(v + VKO_FORMAT)))
+        for k in 0..2u32 { st32(r + VKR_SHOW + k.to_u64() * 4, vk_pipe(v, VKP_FLAT_SHOW + k | VKD_WINDOW << 16, 0xF00, 0, 0)) }
+    }
+}
+fn vk_or_show_start(g: u64, w: i32, h: i32) -> i32 needs { std.Unsafe, Pool } {
+    let v = ld64(g + GL_VK)
+    if v == 0 { return mtl_via_show_start(g, w, h) }
+    if vk_has(v, VKU_HEADLESS) { vk_or_window(g, 1) }
+    if ld64(v + VKO_SURFACE) == 0 && (w <= 0 || h <= 0) { return 0 }
+    vk_do_note(v, VKC_START, [std.num.max(w, 0).to_u32(), std.num.max(h, 0).to_u32()])
+    1
+}
+fn vk_or_show(g: u64, n: u32, top: i32, bottom: i32, of: i32) needs { std.Unsafe, Pool } {
+    let v = ld64(g + GL_VK)
+    if v == 0 { mtl_via_show(g, n, top, bottom, of) } else { vk_do_note(v, VKC_SHOW, [n, top.to_u32(), bottom.to_u32(), of.to_u32(), 0, 0]) }
+}
+@overflow(wrap)
+fn vk_or_show_memory(g: u64, at: u64, w: u32, h: u32, stride: u32, rgba: u32) needs { std.Unsafe, Pool } {
+    let v = ld64(g + GL_VK)
+    if v == 0 {
+        mtl_via_show_memory(g, at, w, h, stride, rgba)
+        return
+    }
+    let texels = if rgba != 0 { w } else { w / 2 }
+    let to = vk_upload(v, VKI_RAM, texels, h, 0, texels, h, stride / 4, (stride * h).to_u64())
+    blit(to, at, stride * h)
+    vk_do_note(v, VKC_SHOW, [VKI_RAM.to_u32(), 0, 1, 1, if rgba != 0 { 0 } else { h }, texels * 2])
+}
+fn vk_or_show_end(g: u64) needs { std.Unsafe, Pool } {
+    let v = ld64(g + GL_VK)
+    if v == 0 {
+        mtl_via_show_end(g)
+        return
+    }
+    vk_do_note(v, VKC_PRESENT, [])
+    vk_post(v)
+}
+@overflow(wrap)
+fn vk_or_show_read(g: u64, to: u64, w: i32, h: i32) needs { std.Unsafe, Pool } {
+    let v = ld64(g + GL_VK)
+    if v == 0 {
+        mtl_via_show_read(g, to, w, h)
+        return
+    }
+    let row = w.to_u64() * 4
+    let size = row * h.to_u64()
+    let b = v + VKO_BACK
+    if size > ld64(b + 24) {
+        vk_sync(v)
+        vk_drop(v, VKF_DESTROY_BUFFER, ld64(b))
+        vk_drop(v, VKF_FREE, ld64(b + 8))
+        if !vk_buffer(v, v + VKO_SCRATCH + 16, b, size, 2, [14, 10, 6]) { st32(v + VKO_LOST, 1) }
+        st64(b + 24, size)
+    }
+    vk_do_note(v, VKC_READ, [])
+    vk_look(v)
+    if ld32(v + VKO_LOST) != 0 || ld64(v + VKO_SURFACE) != 0 { return }
+    for y in 0..h.to_u64() { blit(to + y * row, ld64(b + 16) + (h.to_u64() - 1 - y) * row, row.to_u32()) }
+}
+
+// ---- Ending ---------------------------------------------------------------------------------------
+
+/// Ends Vulkan, if it was used. Returns how often the validation layers complained.
+pub fn vk_close(c: Cpu) -> u32 needs { std.Unsafe, Host, Pool } {
+    let g = get64(c, GL_AT)
+    if g == 0 || ld64(g + GL_VK) == 0 { return 0 }
+    let v = ld64(g + GL_VK)
+    vk_sync(v)
+    st64(g + GL_VK, 0)
+    put64(c, GL_AT, 0)
+    vk_shut(v)
+    ld32(v + VKO_BAD)
+}
+/// Stops the threads and destroys everything.
+@overflow(wrap)
+fn vk_shut(v: u64) needs { std.Unsafe, Host, Pool } {
+    let r = v + VKO_REC
+    if ld32(v + VKO_WORKERS) != 0 {
+        // Pipelines still wanted by the last run aren't worth waiting for.
+        Pool.store(v + VKO_QUIT, 1)
+        Pool.post(v + VKO_MAKING, ld64(v + VKO_MAKING) + 1)
+        Pool.post(v + VKO_POSTED, ld64(v + VKO_POSTED) + 1)
+        for k in 0..4u64 { if k == 3 || k < ld32(v + VKO_WORKERS).to_u64() { while Pool.load(v + VKO_GONE + k * 8) == 0 { Pool.wait(v + VKO_GONE + k * 8, 0) } } }
+        if ld32(v + VKO_SAVED) != ld32(v + VKO_PIPES) { vk_save(v, v + VKO_SCRATCH) }
+    }
+    if ld64(v + VKO_DEVICE) != 0 && ld64(v + VKO_FN + VKF_DEVICE_MOST * 8) != 0 {
+        let _ = vk_dev(v, VKF_IDLE, 0, 0, 0)
+        vk_no_chain(v)
+        if ld64(v + VKO_SURFACE) != 0 { let _ = vk_run(v, VKF_DESTROY_SURFACE, ld64(v + VKO_INSTANCE), ld64(v + VKO_SURFACE), 0, 0, 0, 0, 0, 0) }
+        for k in 0..ld32(v + VKO_PIPES).to_u64() { vk_drop(v, VKF_DESTROY_PIPELINE, ld64(v + VKO_PIPE + k * VK_PIPE_SIZE + VKJ_HANDLE)) }
+        for k in 0..VKI_RAM + 1 { vk_lose(v, vk_image_at(v, k)) }
+        for k in 0..ld32(r + VKR_FREE).to_u64() { vk_lose(v, v + VKO_FREE + k * VKE_SIZE) }
+        for k in 0..ld32(r + VKR_BLOCKS).to_u64() { vk_drop(v, VKF_FREE, ld64(v + VKO_BLOCKS + k * 32)) }
+        for k in 0..3u64 { vk_drop(v, VKF_DESTROY_TARGET, ld64(r + VKR_FB + k * 8)) }
+        for k in 0..24u64 { vk_drop(v, VKF_DESTROY_PASS, ld64(v + VKO_PASSES + k * 8)) }
+        for k in 0..1024u64 { vk_drop(v, VKF_DESTROY_SAMPLER, ld64(v + VKO_SAMPLERS + k * 16 + 8)) }
+        for k in 0..VK_SLOTS {
+            let s = v + VKO_SLOTS + k * VKS_SIZE
+            vk_drop(v, VKF_DESTROY_FENCE, ld64(s + VKS_FENCE))
+            vk_drop(v, VKF_DESTROY_SEMAPHORE, ld64(s + VKS_ACQUIRE))
+            vk_drop(v, VKF_DESTROY_COMMAND_POOL, ld64(s + VKS_POOL))
+            vk_drop(v, VKF_DESTROY_QUERY_POOL, ld64(s + VKS_QUERIES))
+            vk_drop(v, VKF_DESTROY_BUFFER, ld64(s + VKS_STREAM))
+            vk_drop(v, VKF_FREE, ld64(s + VKS_STREAM + 8))
+            for q in 0..32u64 { vk_drop(v, VKF_DESTROY_SET_POOL, ld64(s + VKS_POOLS + q * 8)) }
+        }
+        vk_drop(v, VKF_DESTROY_SET_POOL, ld64(r + VKR_POOL))
+        vk_drop(v, VKF_DESTROY_BUFFER, ld64(v + VKO_BACK))
+        vk_drop(v, VKF_FREE, ld64(v + VKO_BACK + 8))
+        vk_drop(v, VKF_DESTROY_SAMPLER, ld64(v + VKO_PLAIN))
+        vk_drop(v, VKF_DESTROY_SAMPLER, ld64(v + VKO_SMOOTH))
+        vk_drop(v, VKF_DESTROY_LAYOUT, ld64(v + VKO_LAYOUT))
+        vk_drop(v, VKF_DESTROY_SET_LAYOUT, ld64(v + VKO_SET0))
+        vk_drop(v, VKF_DESTROY_SET_LAYOUT, ld64(v + VKO_SET1))
+        vk_drop(v, VKF_DESTROY_CACHE, ld64(v + VKO_CACHE))
+        let _ = vk_dev(v, VKF_DESTROY_DEVICE, 0, 0, 0)
+    }
+    if ld64(v + VKO_INSTANCE) == 0 { return }
+    if ld64(v + VKO_MESSENGER) != 0 { let _ = vk_run(v, VKF_DESTROY_MESSENGER, ld64(v + VKO_INSTANCE), ld64(v + VKO_MESSENGER), 0, 0, 0, 0, 0, 0) }
+    if ld64(v + VKO_FN + VKF_DESTROY_INSTANCE * 8) != 0 { let _ = vk_run(v, VKF_DESTROY_INSTANCE, ld64(v + VKO_INSTANCE), 0, 0, 0, 0, 0, 0, 0) }
+}
+
+// ---- Comparing with the software renderer ---------------------------------------------------------
+
+/// Prints how a rectangle of the framebuffer differs from the arrays, as `gl_compare` in gl.c does.
+@overflow(wrap)
+fn vk_or_compare(g: u64, color: u64, depth: u64, six: u32, x: i32, y: i32, w: i32, h: i32, note: u32, about: u64) needs { std.Unsafe, Pool } {
+    let v = ld64(g + GL_VK)
+    if v == 0 {
+        mtl_via_compare(g, color, depth, six, x, y, w, h, note, about)
+        return
+    }
+    let mine = ld64(v + VKO_MINE)
+    let deep = mine + 640 * 528 * 4
+    vk_or_fetch(g, mine, deep, six, x, y, w, h)
+    glx_differ(g, color, depth, six, x, y, w, h, note, about, mine)
+}
+@overflow(wrap)
+fn vk_hex(x: u32) -> str {
+    let digits = std.bytes.of_str("0123456789abcdef")
+    let out: Vec<u8> = []
+    for k in 0..8u32 {
+        let d = x >> (28 - k * 4) & 15
+        if d != 0 || out.len() != 0 || k == 7 { out.push(digits[d.to_u64()]) }
+    }
+    std.text.from_utf8_lossy(out)
+}

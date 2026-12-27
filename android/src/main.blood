@@ -105,7 +105,12 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
     if renderer != 0 {
         let programs = "$saves/programs"
         let _ = gekko.Host.make_dir(std.bytes.of_str(programs))
-        if !gekko.gl_start(c, 0, scale, if renderer == 1 { 0 } else { 6 }, std.bytes.of_str(programs)) { Front.say(std.bytes.of_str("This device's OpenGL can't be used, so drawing without it")) }
+        // 1 and 2 are OpenGL and its faster way, 3 and 4 the same with Vulkan.
+        let mode: u32 = (if renderer % 2 == 1 { 0u32 } else { 6 }) | (if renderer > 2 { 8 } else { 0 })
+        let ready = gekko.gl_start(c, 0, scale, mode, std.bytes.of_str(programs))
+        if !ready && renderer > 2 && gekko.gl_start(c, 0, scale, mode & 7, std.bytes.of_str(programs)) {
+            Front.say(std.bytes.of_str("This device's Vulkan can't be used, so drawing with OpenGL"))
+        } else if !ready { Front.say(std.bytes.of_str("This device's GPU can't be used, so drawing without it")) }
     }
     if !gekko.gl_alone(c) { gekko.gpu_threads(c, 0) }
     let pads = gekko.Host.zeroed(4096)
@@ -182,5 +187,6 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
     }
     let _ = gekko.Host.file_write(std.bytes.of_str("$saves/sram.raw"), gekko.save_sram(c))
     if sound.stream != 0 { let _ = AuDevice.close(sound.stream) }
+    let _ = gekko.vk_close(c)
     0
 }

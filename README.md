@@ -25,13 +25,14 @@ It is not a complete port of Dolphin: Dolphin is about 500,000 lines and this is
 | Video, serial, expansion interfaces, memory cards | yes | 879 of 882 results equal; the other three hash the time of day |
 | Save states | yes, own format | - |
 | GPU renderer, Metal (the Mac app's default) | macOS on Apple GPUs, 1 to 4 times the resolution. `--renderer metal` is the exact one; `metal-fast` keeps framebuffer copies on the GPU and leaves texture filtering to it. Without Metal the app falls back to `software` | 2,312 of 2,501 random scenes close to the software renderer, 14 differ for no known excuse; Metroid Prime's first 5,700 fields |
+| GPU renderer, Vulkan (the Android app's default) | Vulkan 1.1, written in Blood, including its SPIR-V compiler. `--renderer vulkan` and `vulkan-fast` in `gekko`; on a Mac that needs `brew install molten-vk vulkan-loader` | 14 of 2,501 random scenes differ for no known excuse when it can read the framebuffer, 59 on this Mac's driver, which lacks logic operations; Metroid Prime's title on the Android emulator |
 | GPU renderer, OpenGL | OpenGL and OpenGL ES, at 1 to 4 times the resolution. `--renderer gl` is the exact one, `gl-fast` keeps framebuffer copies on the GPU | 2,289 of 2,501 random scenes close to the software renderer, 27 differ for no known excuse; Metroid Prime to its first gameplay, at most 1.4% of pixels visibly off |
 | Mac app | window, sound, four gamepads, keyboard, loading screen (`--no-splash` skips it) | - |
 | Android app | touch controls, gamepads, sound, save states, GPU drawing, loading screen | on the emulator: Metroid Prime's opening; changing discs, cheats, settings, and moving saves with test discs |
 
 ## What does not
 
-- **Vulkan**: being written; Android draws with OpenGL ES, which has not been checked on a real phone GPU yet
+- **Real phone GPUs**: neither Vulkan nor OpenGL ES has been confirmed on one yet, only on the emulator
 - **Cheats**: switching one off doesn't undo what it already wrote to memory
 - **Two-disc games**: only tried with test discs, not with a real game
 - **Wii**: nothing at all; GameCube comes first

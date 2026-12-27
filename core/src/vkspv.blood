@@ -1,0 +1,1052 @@
+/// Compiles the shaders that `glsl.blood` writes to SPIR-V, so that the generator stays the only place that
+/// knows how the console draws. It takes the part of GLSL used there and no more: scalars and vectors of int,
+/// float and bool, functions, `if` and `return`, but no loops, structures or implicit conversions. Both sides
+/// of `?:`, `&&` and `||` are always worked out, which is fine for expressions without side effects.
+/// Anything it doesn't know makes the result empty; `spirv-val` checks the rest, see README.
+namespace gekko
+
+// Types: kind << 4 | components.
+const VKT_VOID: u32 = 0
+const VKT_BOOL: u32 = 0x11
+const VKT_INT: u32 = 0x21
+const VKT_FLOAT: u32 = 0x31
+const VKT_VEC2: u32 = 0x32
+const VKT_VEC4: u32 = 0x34
+const VKT_SAMPLER: u32 = 0x40
+
+// What a name stands for.
+const VKN_VAR: u32 = 1 // a pointer
+const VKN_BLOCK: u32 = 2 // array `extra` of the uniform block
+const VKN_SINGLE: u32 = 6 // vector `extra` of the uniform block
+const VKN_PUSH: u32 = 3 // push constant `extra`
+const VKN_SAMPLER: u32 = 4
+const VKN_FUNC: u32 = 5 // `extra` is the place in `sigs`
+
+// Kinds of token; the names of operators and identifiers are their characters, the first one lowest.
+const VKX_END: u32 = 0
+const VKX_NAME: u32 = 1
+const VKX_INT: u32 = 2
+const VKX_FLOAT: u32 = 3
+const VKX_SIGN: u32 = 4
+
+@derive(Copy) struct VkToken { kind: u32, v: u64 }
+@derive(Copy) struct VkName { v: u64, kind: u32, t: u32, id: u32, extra: u32 }
+@derive(Copy) struct VkValue { t: u32, id: u32 }
+@derive(Copy) struct VkMade { a: u32, b: u32, c: u32, id: u32 }
+
+struct VkSpv {
+    toks: Vec<VkToken>,
+    at: u64,
+    fragment: bool,
+    failed: bool,
+    next: u32, // the next free id
+    marks: Vec<u32>, // decorations
+    decls: Vec<u32>, // types, constants and global variables
+    code: Vec<u32>, // finished functions
+    vars: Vec<u32>, // of the function being compiled
+    body: Vec<u32>,
+    done: bool, // nothing after this point of the body is reached
+    in_main: bool,
+    names: Vec<VkName>,
+    sigs: Vec<Vec<u32>>, // type of the result, then of each parameter
+    types: Vec<VkMade>,
+    consts: Vec<VkMade>, // type, bits, components it was spread over
+    faces: Vec<u32>, // inputs and outputs
+    push: Vec<u32>, // types of the push constants
+    push_id: u32,
+    glsl: u32, // the instruction set for min, floor and so on
+    main: u32,
+    depth: bool, // writes the depth
+    fetch: u32, // the framebuffer's pixel as an input attachment
+    out: u32,
+    position: u32,
+}
+
+/// A name of up to eight characters as a number; longer ones are mixed.
+@overflow(wrap)
+fn vk_name(s: str) -> u64 { vk_name_of(std.bytes.of_str(s)) }
+@overflow(wrap)
+fn vk_name_of(b: [u8]) -> u64 {
+    let v: u64 = 0
+    if b.len() <= 8 {
+        for k in 0..b.len() { v |= b[k].to_u64() << (k * 8) }
+        return v
+    }
+    for c in b { v = (v ^ c.to_u64()) * 0x100_0000_01B3 }
+    v | 1u64 << 63
+}
+
+fn vk_letter(b: u8) -> bool { b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 95 }
+fn vk_digit(b: u8) -> bool { b >= 48 && b <= 57 }
+
+@overflow(wrap)
+fn vk_lex(s: [u8]) -> Vec<VkToken> {
+    let out: Vec<VkToken> = Vec.with_capacity<VkToken>(s.len() / 2)
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let b = s[i]
+        if b <= 32 {
+            i += 1
+        } else if b == 35 || b == 47 && i + 1 < n && s[i + 1] == 47 {
+            while i < n && s[i] != 10 { i += 1 }
+        } else if vk_letter(b) {
+            let from = i
+            while i < n && (vk_letter(s[i]) || vk_digit(s[i])) { i += 1 }
+            out.push(VkToken { kind: VKX_NAME, v: vk_name_of(s[from..i]) })
+        } else if vk_digit(b) {
+            if b == 48 && i + 1 < n && s[i + 1] == 120 {
+                let v: u64 = 0
+                i += 2
+                while i < n && (vk_digit(s[i]) || vk_letter(s[i])) {
+                    v = v << 4 | (if vk_digit(s[i]) { s[i] - 48 } else { (s[i] | 32) - 87 }).to_u64()
+                    i += 1
+                }
+                out.push(VkToken { kind: VKX_INT, v: v & 0xFFFF_FFFF })
+                continue
+            }
+            let v: f64 = 0.0
+            let whole: u64 = 0
+            let real = false
+            let exp: i32 = 0
+            while i < n && (vk_digit(s[i]) || s[i] == 46) {
+                if s[i] == 46 { real = true } else {
+                    whole = whole * 10 + (s[i] - 48).to_u64()
+                    if real { exp -= 1 }
+                }
+                i += 1
+            }
+            if i < n && s[i] == 101 {
+                real = true
+                i += 1
+                let less = s[i] == 45
+                if less || s[i] == 43 { i += 1 }
+                let e: i32 = 0
+                while i < n && vk_digit(s[i]) {
+                    e = e * 10 + (s[i] - 48).to_i32()
+                    i += 1
+                }
+                exp += if less { -e } else { e }
+            }
+            if !real {
+                out.push(VkToken { kind: VKX_INT, v: whole & 0xFFFF_FFFF })
+                continue
+            }
+            v = whole.to_f64()
+            let ten: f64 = 1.0
+            for _ in 0..(if exp < 0 { -exp } else { exp }) { ten = ten * 10.0f64 }
+            v = if exp < 0 { v / ten } else { v * ten }
+            out.push(VkToken { kind: VKX_FLOAT, v: v.to_f32().to_bits().to_u64() })
+        } else {
+            // <<= >>= then two characters, then one.
+            let two = i + 1 < n && (s[i + 1] == 61 && (b == 43 || b == 45 || b == 42 || b == 47 || b == 38 || b == 124 || b == 94 || b == 33 || b == 60 || b == 62 || b == 61) || s[i + 1] == b && (b == 60 || b == 62 || b == 38 || b == 124))
+            let size: u64 = if !two { 1 } else if (b == 60 || b == 62) && s[i + 1] == b && i + 2 < n && s[i + 2] == 61 { 3 } else { 2 }
+            out.push(VkToken { kind: VKX_SIGN, v: vk_name_of(s[i..i + size]) })
+            i += size
+        }
+    }
+    out
+}
+
+// ---- Words -----------------------------------------------------------------------------------------
+
+@overflow(wrap)
+fn vk_op(mut to: Vec<u32>, op: u32, words: [u32]) {
+    to.push((words.len().to_u32() + 1) << 16 | op)
+    for w in words { to.push(w) }
+}
+@overflow(wrap)
+fn vk_id(mut p: VkSpv) -> u32 {
+    p.next += 1
+    p.next - 1
+}
+/// Adds an instruction with a result to the body.
+fn vk_do(mut p: VkSpv, op: u32, t: u32, args: [u32]) -> VkValue {
+    let ty = vk_type(mut p, t)
+    let id = vk_id(mut p)
+    p.body.push((args.len().to_u32() + 3) << 16 | op)
+    p.body.push(ty)
+    p.body.push(id)
+    for a in args { p.body.push(a) }
+    VkValue { t, id }
+}
+fn vk_glsl(mut p: VkSpv, what: u32, t: u32, args: [u32]) -> VkValue {
+    let all = [p.glsl, what, 0, 0, 0]
+    for k in 0..args.len() { all[k + 2] = args[k] }
+    vk_do(mut p, 12, t, all[0..args.len() + 2])
+}
+
+fn vk_made(l: Vec<VkMade>, a: u32, b: u32, c: u32) -> u32 {
+    for k in 0..l.len() { if l[k].a == a && l[k].b == b && l[k].c == c { return l[k].id } }
+    0
+}
+fn vk_type(mut p: VkSpv, t: u32) -> u32 {
+    let old = vk_made(p.types, t, 0, 0)
+    if old != 0 { return old }
+    let n = t & 15
+    if t == VKT_SAMPLER {
+        let f = vk_type(mut p, VKT_FLOAT)
+        let image = vk_id(mut p)
+        vk_op(mut p.decls, 25, [image, f, 1, 0, 0, 0, 1, 0])
+        p.types.push(VkMade { a: t, b: 1, c: 0, id: image })
+        let id = vk_id(mut p)
+        vk_op(mut p.decls, 27, [id, image])
+        p.types.push(VkMade { a: t, b: 0, c: 0, id })
+        return id
+    }
+    let part = if n > 1 { vk_type(mut p, t & ~15u32 | 1) } else { 0 }
+    let id = vk_id(mut p)
+    if n > 1 { vk_op(mut p.decls, 23, [id, part, n]) } else {
+        match t {
+            VKT_VOID => vk_op(mut p.decls, 19, [id]),
+            VKT_BOOL => vk_op(mut p.decls, 20, [id]),
+            VKT_INT => vk_op(mut p.decls, 21, [id, 32, 1]),
+            _ => vk_op(mut p.decls, 22, [id, 32]),
+        }
+    }
+    p.types.push(VkMade { a: t, b: 0, c: 0, id })
+    id
+}
+/// The type of a pointer to `t` in a storage class.
+fn vk_pointer(mut p: VkSpv, class: u32, t: u32) -> u32 {
+    let old = vk_made(p.types, t, 2, class)
+    if old != 0 { return old }
+    let to = vk_type(mut p, t)
+    let id = vk_id(mut p)
+    vk_op(mut p.decls, 32, [id, class, to])
+    p.types.push(VkMade { a: t, b: 2, c: class, id })
+    id
+}
+/// A constant of `t`, with `bits` in every component.
+fn vk_const(mut p: VkSpv, t: u32, bits: u32) -> VkValue {
+    let old = vk_made(p.consts, t, bits, 0)
+    if old != 0 { return VkValue { t, id: old } }
+    let n = t & 15
+    let part = if n > 1 { vk_const(mut p, t & ~15u32 | 1, bits).id } else { 0 }
+    let ty = vk_type(mut p, t)
+    let id = vk_id(mut p)
+    if n > 1 {
+        let w = [ty, id, part, part, part, part]
+        vk_op(mut p.decls, 44, w[0..(n + 2).to_u64()])
+    } else if t == VKT_BOOL { vk_op(mut p.decls, if bits != 0 { 41 } else { 42 }, [ty, id]) } else { vk_op(mut p.decls, 43, [ty, id, bits]) }
+    p.consts.push(VkMade { a: t, b: bits, c: 0, id })
+    VkValue { t, id }
+}
+/// Spreads a single value over `n` components.
+fn vk_spread(mut p: VkSpv, v: VkValue, n: u32) -> VkValue {
+    if (v.t & 15) == n { return v }
+    let t = v.t & ~15u32 | n
+    for k in 0..p.consts.len() {
+        if p.consts[k].id == v.id {
+            let bits = p.consts[k].b
+            return vk_const(mut p, t, bits)
+        }
+    }
+    let w = [v.id; 4]
+    vk_do(mut p, 80, t, w[0..n.to_u64()])
+}
+fn vk_load(mut p: VkSpv, t: u32, pointer: u32) -> VkValue { vk_do(mut p, 61, t, [pointer]) }
+fn vk_store(mut p: VkSpv, pointer: u32, v: VkValue) { vk_op(mut p.body, 62, [pointer, v.id]) }
+fn vk_part(mut p: VkSpv, v: VkValue, k: u32) -> VkValue {
+    if (v.t & 15) == 1 { return v }
+    vk_do(mut p, 81, v.t & ~15u32 | 1, [v.id, k])
+}
+fn vk_label(mut p: VkSpv, id: u32) {
+    vk_op(mut p.body, 248, [id])
+    p.done = false
+}
+
+// ---- Tokens ----------------------------------------------------------------------------------------
+
+fn vk_peek(p: VkSpv, ahead: u64) -> VkToken { if p.at + ahead < p.toks.len() { p.toks[p.at + ahead] } else { VkToken { kind: VKX_END, v: 0 } } }
+fn vk_is(p: VkSpv, s: str) -> bool { vk_peek(p, 0).v == vk_name(s) && vk_peek(p, 0).kind != VKX_INT && vk_peek(p, 0).kind != VKX_FLOAT }
+fn vk_take(mut p: VkSpv) -> VkToken {
+    let t = vk_peek(p, 0)
+    p.at += 1
+    t
+}
+/// Passes over `s` if it is next.
+fn vk_skip(mut p: VkSpv, s: str) -> bool {
+    if !vk_is(p, s) { return false }
+    p.at += 1
+    true
+}
+fn vk_want(mut p: VkSpv, s: str) { if !vk_skip(mut p, s) { vk_fail(mut p) } }
+/// Gives up, by running out of tokens.
+fn vk_fail(mut p: VkSpv) {
+    p.failed = true
+    p.at = p.toks.len()
+}
+/// The type a token names, or nothing.
+@overflow(wrap)
+fn vk_type_named(x: VkToken) -> Option<u32> {
+    if x.kind != VKX_NAME { return .None }
+    let v = x.v
+    if v == vk_name("int") { return .Some(VKT_INT) }
+    if v == vk_name("float") { return .Some(VKT_FLOAT) }
+    if v == vk_name("bool") { return .Some(VKT_BOOL) }
+    if v == vk_name("void") { return .Some(VKT_VOID) }
+    // The last character of "ivec2" and "vec2" is the size.
+    if v >> 40 == 0 && (v & 0xFFFF_FFFF) == vk_name("ivec") { return .Some(0x20 | (v >> 32 & 15).to_u32()) }
+    if v >> 32 == 0 && (v & 0xFF_FFFF) == vk_name("vec") { return .Some(0x30 | (v >> 24 & 15).to_u32()) }
+    .None
+}
+
+// ---- Expressions -----------------------------------------------------------------------------------
+
+/// How tightly an operator binds, or 0.
+fn vk_binds(x: VkToken) -> u32 {
+    if x.kind != VKX_SIGN { return 0 }
+    match x.v {
+        0x7C7C => 1, // ||
+        0x2626 => 2, // &&
+        0x7C => 3, // |
+        0x5E => 4, // ^
+        0x26 => 5, // &
+        0x3D3D | 0x3D21 => 6, // == !=
+        0x3C | 0x3E | 0x3D3C | 0x3D3E => 7, // < > <= >=
+        0x3C3C | 0x3E3E => 8, // << >>
+        0x2B | 0x2D => 9, // + -
+        0x2A | 0x2F => 10, // * /
+        _ => 0,
+    }
+}
+
+fn vk_binary(mut p: VkSpv, op: u64, l: VkValue, r: VkValue) -> VkValue {
+    let n = std.num.max(l.t & 15, r.t & 15)
+    let a = vk_spread(mut p, l, n)
+    let b = vk_spread(mut p, r, n)
+    if a.t != b.t {
+        vk_fail(mut p)
+        return a
+    }
+    let kind = a.t >> 4
+    let truth = 0x10 | n
+    if kind == 1 {
+        let o: u32 = match op {
+            0x7C7C => 166,
+            0x2626 => 167,
+            0x3D3D => 164,
+            0x3D21 => 165,
+            _ => 0,
+        }
+        if o == 0 { vk_fail(mut p) }
+        return vk_do(mut p, o, a.t, [a.id, b.id])
+    }
+    let whole = kind == 2
+    let o: u32 = match op {
+        0x7C => 197,
+        0x5E => 198,
+        0x26 => 199,
+        0x3C3C => 196,
+        0x3E3E => 195,
+        0x2B => if whole { 128 } else { 129 },
+        0x2D => if whole { 130 } else { 131 },
+        0x2A => if whole { 132 } else { 133 },
+        0x2F => if whole { 135 } else { 136 },
+        0x3D3D => if whole { 170 } else { 180 },
+        0x3D21 => if whole { 171 } else { 183 },
+        0x3C => if whole { 177 } else { 184 },
+        0x3E => if whole { 173 } else { 186 },
+        0x3D3C => if whole { 179 } else { 188 },
+        0x3D3E => if whole { 175 } else { 190 },
+        _ => 0,
+    }
+    let t = if o >= 170 && o <= 190 { truth } else { a.t }
+    if o == 0 || !whole && (op == 0x7C || op == 0x5E || op == 0x26 || op == 0x3C3C || op == 0x3E3E) { vk_fail(mut p) }
+    vk_do(mut p, o, t, [a.id, b.id])
+}
+
+fn vk_expr(mut p: VkSpv) -> VkValue {
+    let c = vk_climb(mut p, 1)
+    if !vk_skip(mut p, "?") { return c }
+    let a = vk_expr(mut p)
+    vk_want(mut p, ":")
+    let b = vk_expr(mut p)
+    if a.t != b.t || c.t != VKT_BOOL { vk_fail(mut p) }
+    let choice = vk_spread(mut p, c, a.t & 15)
+    vk_do(mut p, 169, a.t, [choice.id, a.id, b.id])
+}
+fn vk_climb(mut p: VkSpv, least: u32) -> VkValue {
+    let l = vk_unary(mut p)
+    while true {
+        let x = vk_peek(p, 0)
+        let how = vk_binds(x)
+        if how == 0 || how < least { return l }
+        p.at += 1
+        let r = vk_climb(mut p, how + 1)
+        l = vk_binary(mut p, x.v, l, r)
+    }
+    l
+}
+fn vk_unary(mut p: VkSpv) -> VkValue {
+    if vk_skip(mut p, "-") {
+        let x = vk_peek(p, 0)
+        if x.kind == VKX_FLOAT || x.kind == VKX_INT {
+            p.at += 1
+            return if x.kind == VKX_FLOAT { vk_const(mut p, VKT_FLOAT, x.v.to_u32() ^ 0x8000_0000) } else { vk_const(mut p, VKT_INT, x.v.to_u32().wrapping_neg()) }
+        }
+        let v = vk_unary(mut p)
+        return vk_do(mut p, if v.t >> 4 == 2 { 126 } else { 127 }, v.t, [v.id])
+    }
+    if vk_skip(mut p, "~") {
+        let v = vk_unary(mut p)
+        return vk_do(mut p, 200, v.t, [v.id])
+    }
+    if vk_skip(mut p, "!") {
+        let v = vk_unary(mut p)
+        return vk_do(mut p, 168, v.t, [v.id])
+    }
+    let v = vk_primary(mut p)
+    while true {
+        if vk_skip(mut p, ".") {
+            v = vk_swizzle(mut p, v)
+        } else if vk_skip(mut p, "[") {
+            let i = vk_expr(mut p)
+            vk_want(mut p, "]")
+            v = vk_do(mut p, 77, v.t & ~15u32 | 1, [v.id, i.id])
+        } else { return v }
+    }
+    v
+}
+
+/// The components a swizzle names, and how many.
+@overflow(wrap)
+fn vk_letters(mut p: VkSpv) -> ([u32; 4], u32) {
+    let v = vk_take(mut p).v
+    let out = [0u32; 4]
+    let n: u32 = 0
+    while v != 0 && n < 4 {
+        out[n.to_u64()] = match (v & 255).to_u8() {
+            120 | 114 => 0, // x r
+            121 | 103 => 1, // y g
+            122 | 98 => 2, // z b
+            _ => 3,
+        }
+        n += 1
+        v = v >> 8
+    }
+    if v != 0 || n == 0 { vk_fail(mut p) }
+    (out, n)
+}
+fn vk_swizzle(mut p: VkSpv, v: VkValue) -> VkValue {
+    let (k, n) = vk_letters(mut p)
+    if n == 1 { return vk_part(mut p, v, k[0]) }
+    let w = [v.id, v.id, k[0], k[1], k[2], k[3]]
+    vk_do(mut p, 79, v.t & ~15u32 | n, w[0..(n + 2).to_u64()])
+}
+
+/// The values in parentheses.
+fn vk_args(mut p: VkSpv) -> Vec<VkValue> {
+    let out: Vec<VkValue> = []
+    vk_want(mut p, "(")
+    if vk_skip(mut p, ")") { return out }
+    while true {
+        out.push(vk_expr(mut p))
+        if vk_skip(mut p, ")") || p.failed { return out }
+        vk_want(mut p, ",")
+    }
+    out
+}
+
+/// Changes what kind of number a value is.
+fn vk_convert(mut p: VkSpv, v: VkValue, kind: u32) -> VkValue {
+    let n = v.t & 15
+    let t = kind << 4 | n
+    if v.t == t { return v }
+    if v.t >> 4 == 1 {
+        let yes = vk_const(mut p, t, if kind == 3 { 0x3F80_0000 } else { 1 })
+        let no = vk_const(mut p, t, 0)
+        return vk_do(mut p, 169, t, [v.id, yes.id, no.id])
+    }
+    if kind == 1 { vk_fail(mut p) }
+    vk_do(mut p, if kind == 3 { 111 } else { 110 }, t, [v.id])
+}
+/// `ivec4(...)`, `float(...)` and so on.
+fn vk_build(mut p: VkSpv, t: u32) -> VkValue {
+    let from = vk_args(mut p)
+    let kind = t >> 4
+    let n = t & 15
+    if from.len() == 0 {
+        vk_fail(mut p)
+        return VkValue { t, id: 0 }
+    }
+    if from.len() == 1 {
+        let v = vk_convert(mut p, from[0], kind)
+        let have = v.t & 15
+        if have == 1 || have == n { return vk_spread(mut p, v, n) }
+        if n == 1 { return vk_part(mut p, v, 0) }
+        let w = [v.id, v.id, 0, 1, 2, 3]
+        return vk_do(mut p, 79, t, w[0..(n + 2).to_u64()])
+    }
+    let w: Vec<u32> = []
+    let total: u32 = 0
+    for k in 0..from.len() {
+        let v = vk_convert(mut p, from[k], kind)
+        w.push(v.id)
+        total += v.t & 15
+    }
+    if total != n { vk_fail(mut p) }
+    vk_do(mut p, 80, t, w)
+}
+
+const VK_MATHS: [(str, u32, u32, u64); 11] = [
+    ("min", 37, 39, 2), ("max", 40, 42, 2), ("clamp", 81, 45, 3), ("abs", 4, 5, 1), ("sign", 6, 7, 1), ("floor", 8, 0, 1),
+    ("sqrt", 31, 0, 1), ("exp2", 29, 0, 1), ("pow", 26, 0, 2), ("mix", 46, 0, 3), ("step", 48, 0, 2),
+]
+/// Calls to what GLSL brings along. Nothing if `v` is none of it.
+fn vk_builtin(mut p: VkSpv, v: u64) -> Option<VkValue> {
+    // Name, instruction for floats, instruction for ints, how many arguments.
+    let real: u32 = 0
+    let whole: u32 = 0
+    let count: u64 = 0
+    for f in VK_MATHS {
+        if v == vk_name(f.0) {
+            real = f.1
+            whole = f.2
+            count = f.3
+        }
+    }
+    if real != 0 {
+        let a = vk_args(mut p)
+        if a.len() != count {
+            vk_fail(mut p)
+            return .None
+        }
+        let n: u32 = 1
+        for x in a { n = std.num.max(n, x.t & 15) }
+        let w: Vec<u32> = []
+        for k in 0..a.len() { w.push(vk_spread(mut p, a[k], n).id) }
+        let t = a[0].t & ~15u32 | n
+        return .Some(vk_glsl(mut p, if t >> 4 == 2 { whole } else { real }, t, w))
+    }
+    if v == vk_name("equal") || v == vk_name("notEqual") || v == vk_name("greaterThan") {
+        let a = vk_args(mut p)
+        if a.len() != 2 {
+            vk_fail(mut p)
+            return .None
+        }
+        return .Some(vk_binary(mut p, if v == vk_name("equal") { 0x3D3D } else if v == vk_name("notEqual") { 0x3D21 } else { 0x3E }, a[0], a[1]))
+    }
+    if v == vk_name("floatBitsToInt") {
+        let a = vk_args(mut p)
+        if a.len() != 1 { return .None }
+        return .Some(vk_do(mut p, 124, 0x20 | a[0].t & 15, [a[0].id]))
+    }
+    if v == vk_name("dFdx") || v == vk_name("dFdy") {
+        let a = vk_args(mut p)
+        if a.len() != 1 { return .None }
+        return .Some(vk_do(mut p, if v == vk_name("dFdx") { 207 } else { 208 }, a[0].t, [a[0].id]))
+    }
+    if v == vk_name("texelFetch") || v == vk_name("textureLod") || v == vk_name("texture") {
+        vk_want(mut p, "(")
+        let s = vk_find(p, vk_take(mut p).v)
+        if s.kind != VKN_SAMPLER { vk_fail(mut p) }
+        vk_want(mut p, ",")
+        let at = vk_expr(mut p)
+        let image = vk_load(mut p, VKT_SAMPLER, s.id)
+        if v == vk_name("texture") {
+            vk_want(mut p, ")")
+            return .Some(vk_do(mut p, 87, VKT_VEC4, [image.id, at.id]))
+        }
+        vk_want(mut p, ",")
+        let lod = vk_expr(mut p)
+        vk_want(mut p, ")")
+        if v == vk_name("textureLod") { return .Some(vk_do(mut p, 88, VKT_VEC4, [image.id, at.id, 2, lod.id])) }
+        // texelFetch looks at the image without its sampler.
+        let ty = vk_made(p.types, VKT_SAMPLER, 1, 0)
+        let bare = vk_id(mut p)
+        vk_op(mut p.body, 100, [ty, bare, image.id])
+        return .Some(vk_do(mut p, 95, VKT_VEC4, [bare, at.id, 2, lod.id]))
+    }
+    .None
+}
+
+fn vk_find(p: VkSpv, v: u64) -> VkName {
+    let k = p.names.len()
+    while k > 0 {
+        k -= 1
+        if p.names[k].v == v { return p.names[k] }
+    }
+    VkName { v, kind: 0, t: 0, id: 0, extra: 0 }
+}
+
+fn vk_primary(mut p: VkSpv) -> VkValue {
+    let x = vk_take(mut p)
+    match x.kind {
+        VKX_INT => return vk_const(mut p, VKT_INT, x.v.to_u32()),
+        VKX_FLOAT => return vk_const(mut p, VKT_FLOAT, x.v.to_u32()),
+        VKX_SIGN => {
+            let v = vk_expr(mut p)
+            if x.v != vk_name("(") { vk_fail(mut p) }
+            vk_want(mut p, ")")
+            return v
+        }
+        _ => (),
+    }
+    if x.v == vk_name("true") { return vk_const(mut p, VKT_BOOL, 1) }
+    if x.v == vk_name("false") { return vk_const(mut p, VKT_BOOL, 0) }
+    if vk_type_named(x) is .Some(t) { return vk_build(mut p, t) }
+    let n = vk_find(p, x.v)
+    match n.kind {
+        VKN_VAR => return vk_load(mut p, n.t, n.id),
+        VKN_BLOCK => {
+            vk_want(mut p, "[")
+            let i = vk_expr(mut p)
+            vk_want(mut p, "]")
+            return vk_member(mut p, n, i)
+        }
+        VKN_SINGLE => return vk_member(mut p, n, VkValue { t: VKT_INT, id: 0 }),
+        VKN_PUSH => {
+            let ty = vk_pointer(mut p, 9, n.t)
+            let k = vk_const(mut p, VKT_INT, n.extra)
+            let at = vk_id(mut p)
+            vk_op(mut p.body, 65, [ty, at, p.push_id, k.id])
+            return vk_load(mut p, n.t, at)
+        }
+        VKN_FUNC => return vk_use(mut p, n),
+        _ => (),
+    }
+    if vk_is(p, "(") { if vk_builtin(mut p, x.v) is .Some(v) { return v } }
+    vk_fail(mut p)
+    VkValue { t: VKT_INT, id: 0 }
+}
+/// Reads a vector of the uniform block; `i` has no id if it isn't in an array.
+fn vk_member(mut p: VkSpv, n: VkName, i: VkValue) -> VkValue {
+    let ty = vk_pointer(mut p, 2, n.t)
+    let k = vk_const(mut p, VKT_INT, n.extra)
+    let at = vk_id(mut p)
+    if i.id == 0 { vk_op(mut p.body, 65, [ty, at, n.id, k.id]) } else { vk_op(mut p.body, 65, [ty, at, n.id, k.id, i.id]) }
+    vk_load(mut p, n.t, at)
+}
+fn vk_use(mut p: VkSpv, n: VkName) -> VkValue {
+    let a = vk_args(mut p)
+    let sig = p.sigs[n.extra.to_u64()].clone()
+    if a.len() + 1 != sig.len() { vk_fail(mut p) }
+    let w: Vec<u32> = [n.id]
+    for k in 0..a.len() {
+        if k + 1 < sig.len() && a[k].t != sig[k + 1] { vk_fail(mut p) }
+        w.push(a[k].id)
+    }
+    vk_do(mut p, 57, n.t, w)
+}
+
+// ---- Statements ------------------------------------------------------------------------------------
+
+/// Leaves the shader: what is still to be done with its outputs, then the return.
+fn vk_leave(mut p: VkSpv) {
+    if p.in_main && !p.fragment && p.position != 0 {
+        // OpenGL's depths go from -1 to 1 and Vulkan's from 0.
+        let v = vk_load(mut p, VKT_VEC4, p.position)
+        let z = vk_part(mut p, v, 2)
+        let w = vk_part(mut p, v, 3)
+        let sum = vk_binary(mut p, 0x2B, z, w)
+        let half = vk_const(mut p, VKT_FLOAT, 0x3F00_0000)
+        let to = vk_binary(mut p, 0x2A, sum, half)
+        let r = vk_do(mut p, 82, VKT_VEC4, [to.id, v.id, 2])
+        let at = p.position
+        vk_store(mut p, at, r)
+    }
+    vk_op(mut p.body, 253, [])
+    p.done = true
+}
+
+fn vk_local(mut p: VkSpv, v: u64, t: u32) -> u32 {
+    let ty = vk_pointer(mut p, 7, t)
+    let id = vk_id(mut p)
+    vk_op(mut p.vars, 59, [ty, id, 7])
+    p.names.push(VkName { v, kind: VKN_VAR, t, id, extra: 0 })
+    id
+}
+
+fn vk_statement(mut p: VkSpv) {
+    if p.done {
+        // Never reached, but every instruction has to be in some block.
+        let l = vk_id(mut p)
+        vk_label(mut p, l)
+    }
+    if vk_skip(mut p, ";") { return }
+    if vk_skip(mut p, "{") {
+        let had = p.names.len()
+        while !vk_skip(mut p, "}") && !p.failed { vk_statement(mut p) }
+        p.names.truncate(had)
+        return
+    }
+    if vk_skip(mut p, "if") {
+        vk_want(mut p, "(")
+        let c = vk_expr(mut p)
+        vk_want(mut p, ")")
+        if c.t != VKT_BOOL { vk_fail(mut p) }
+        let yes = vk_id(mut p)
+        let no = vk_id(mut p)
+        let end = vk_id(mut p)
+        vk_op(mut p.body, 247, [end, 0])
+        vk_op(mut p.body, 250, [c.id, yes, no])
+        vk_label(mut p, yes)
+        vk_statement(mut p)
+        if !p.done { vk_op(mut p.body, 249, [end]) }
+        vk_label(mut p, no)
+        if vk_skip(mut p, "else") { vk_statement(mut p) }
+        if !p.done { vk_op(mut p.body, 249, [end]) }
+        vk_label(mut p, end)
+        return
+    }
+    if vk_skip(mut p, "return") {
+        if vk_skip(mut p, ";") {
+            vk_leave(mut p)
+            return
+        }
+        let v = vk_expr(mut p)
+        vk_want(mut p, ";")
+        vk_op(mut p.body, 254, [v.id])
+        p.done = true
+        return
+    }
+    if vk_skip(mut p, "discard") {
+        vk_want(mut p, ";")
+        vk_op(mut p.body, 252, [])
+        p.done = true
+        return
+    }
+    let x = vk_peek(p, 0)
+    if vk_type_named(x) is .Some(t) {
+        p.at += 1
+        while true {
+            let name = vk_take(mut p)
+            if name.kind != VKX_NAME { vk_fail(mut p) }
+            if vk_skip(mut p, "=") {
+                // The name isn't known in its own value.
+                let v = vk_expr(mut p)
+                if v.t != t { vk_fail(mut p) }
+                let id = vk_local(mut p, name.v, t)
+                vk_store(mut p, id, v)
+            } else { let _ = vk_local(mut p, name.v, t) }
+            if vk_skip(mut p, ";") || p.failed { return }
+            vk_want(mut p, ",")
+        }
+        return
+    }
+    let n = vk_find(p, x.v)
+    if n.kind == VKN_FUNC {
+        let _ = vk_expr(mut p)
+        vk_want(mut p, ";")
+        return
+    }
+    if n.kind != VKN_VAR {
+        vk_fail(mut p)
+        return
+    }
+    p.at += 1
+    vk_assign(mut p, n)
+    vk_want(mut p, ";")
+}
+
+@overflow(wrap)
+fn vk_assign(mut p: VkSpv, n: VkName) {
+    let to = [0u32, 1, 2, 3]
+    let count = n.t & 15
+    let some = vk_skip(mut p, ".")
+    if some {
+        let (k, c) = vk_letters(mut p)
+        to = k
+        count = c
+    }
+    let how = vk_take(mut p).v
+    let t = n.t & ~15u32 | count
+    // "+=" and so on: the operator without its "=".
+    let op = if how == 0x3D { 0 } else if how >> 16 != 0 { how & 0xFFFF } else { how & 255 }
+    let v = vk_expr(mut p)
+    if op != 0 {
+        let old = vk_load(mut p, n.t, n.id)
+        if some {
+            let w = [old.id, old.id, to[0], to[1], to[2], to[3]]
+            old = if count == 1 { vk_part(mut p, old, to[0]) } else { vk_do(mut p, 79, t, w[0..(count + 2).to_u64()]) }
+        }
+        v = vk_binary(mut p, op, old, v)
+    }
+    if v.t != t { vk_fail(mut p) }
+    if some && (n.t & 15) > 1 {
+        let old = vk_load(mut p, n.t, n.id)
+        if count == 1 { v = vk_do(mut p, 82, n.t, [v.id, old.id, to[0]]) } else {
+            // Each component comes from the old value or, counted from its size on, from the new one.
+            let all = n.t & 15
+            let w = [old.id, v.id, 0, 1, 2, 3]
+            for k in 0..count { w[(to[k.to_u64()] + 2).to_u64()] = all + k }
+            v = vk_do(mut p, 79, n.t, w[0..(all + 2).to_u64()])
+        }
+    }
+    vk_store(mut p, n.id, v)
+}
+
+// ---- Declarations ----------------------------------------------------------------------------------
+
+/// A variable outside the functions. Classes: 0 samplers and attachments, 1 input, 2 uniform block, 3 output.
+fn vk_global(mut p: VkSpv, class: u32, t: u32) -> u32 {
+    let ty = vk_pointer(mut p, class, t)
+    let id = vk_id(mut p)
+    vk_op(mut p.decls, 59, [ty, id, class])
+    if class == 1 || class == 3 { p.faces.push(id) }
+    id
+}
+
+/// `uniform U{...};`: arrays of vectors of four, and single ones, sixteen bytes each.
+@overflow(wrap)
+fn vk_block(mut p: VkSpv) {
+    let members: Vec<u32> = []
+    let block = vk_id(mut p)
+    let var_id = vk_id(mut p)
+    let at: u32 = 0
+    vk_want(mut p, "{")
+    while !vk_skip(mut p, "}") && !p.failed {
+        let t = vk_type_named(vk_take(mut p)) ?? 0
+        if (t & 15) != 4 { vk_fail(mut p) }
+        let ty = vk_type(mut p, t)
+        let name = vk_take(mut p).v
+        let k = members.len().to_u32()
+        let count: u32 = 1
+        if vk_skip(mut p, "[") {
+            count = vk_take(mut p).v.to_u32()
+            vk_want(mut p, "]")
+            let n = vk_const(mut p, VKT_INT, count)
+            let id = vk_id(mut p)
+            vk_op(mut p.decls, 28, [id, ty, n.id])
+            vk_op(mut p.marks, 71, [id, 6, 16])
+            members.push(id)
+            p.names.push(VkName { v: name, kind: VKN_BLOCK, t, id: var_id, extra: k })
+        } else {
+            members.push(ty)
+            p.names.push(VkName { v: name, kind: VKN_SINGLE, t, id: var_id, extra: k })
+        }
+        vk_op(mut p.marks, 72, [block, k, 35, at])
+        at += count * 16
+        vk_want(mut p, ";")
+    }
+    vk_want(mut p, ";")
+    let w: Vec<u32> = [block]
+    for m in members { w.push(m) }
+    vk_op(mut p.decls, 30, w)
+    vk_op(mut p.marks, 71, [block, 2])
+    let ptr = vk_id(mut p)
+    vk_op(mut p.decls, 32, [ptr, 2, block])
+    vk_op(mut p.decls, 59, [ptr, var_id, 2])
+    vk_op(mut p.marks, 71, [var_id, 34, 0])
+    vk_op(mut p.marks, 71, [var_id, 33, 0])
+}
+
+fn vk_decoration(mut p: VkSpv, id: u32, what: u32, v: u32) { vk_op(mut p.marks, 71, [id, what, v]) }
+
+/// Where a value passed between the shaders goes: `vz`, then `C0` and `C1`, then `V0` to `V7`.
+@overflow(wrap)
+fn vk_place(v: u64) -> u32 {
+    let k = (v >> 8 & 15).to_u32()
+    match (v & 255).to_u8() {
+        67 => 1 + k,
+        86 => 3 + k,
+        _ => 0,
+    }
+}
+
+/// `layout(...) in vec3 p;` and the like, up to the semicolon.
+@overflow(wrap)
+fn vk_declare(mut p: VkSpv) {
+    let place: Option<u32> = .None
+    let index: Option<u32> = .None
+    if vk_skip(mut p, "layout") {
+        vk_want(mut p, "(")
+        while !vk_skip(mut p, ")") && !p.failed {
+            let what = vk_take(mut p).v
+            if vk_skip(mut p, "=") {
+                let v = vk_take(mut p).v.to_u32()
+                if what == vk_name("location") { place = .Some(v) } else { index = .Some(v) }
+            }
+            let _ = vk_skip(mut p, ",")
+        }
+    }
+    let how = vk_take(mut p).v
+    if how == vk_name("uniform") {
+        if vk_is(p, "U") {
+            p.at += 1
+            vk_block(mut p)
+            return
+        }
+        let sampler = vk_skip(mut p, "sampler2D")
+        let t = if sampler { VKT_SAMPLER } else { vk_type_named(vk_take(mut p)) ?? 0 }
+        while !p.failed {
+            let v = vk_take(mut p).v
+            if sampler {
+                let id = vk_global(mut p, 0, t)
+                vk_decoration(mut p, id, 34, 1)
+                vk_decoration(mut p, id, 33, (v >> 8 & 15).to_u32())
+                p.names.push(VkName { v, kind: VKN_SAMPLER, t, id, extra: 0 })
+            } else {
+                if (t & 15) != 4 { vk_fail(mut p) }
+                p.names.push(VkName { v, kind: VKN_PUSH, t, id: 0, extra: p.push.len().to_u32() })
+                p.push.push(t)
+            }
+            if vk_skip(mut p, ";") { return }
+            vk_want(mut p, ",")
+        }
+        return
+    }
+    let t = vk_type_named(vk_take(mut p)) ?? 0
+    let v = vk_take(mut p).v
+    let both = how == vk_name("inout")
+    if t == 0 || !both && how != vk_name("in") && how != vk_name("out") { vk_fail(mut p) }
+    let id = vk_global(mut p, if how == vk_name("in") { 1 } else { 3 }, t)
+    vk_decoration(mut p, id, 30, place ?? vk_place(v))
+    if index is .Some(n) { vk_decoration(mut p, id, 32, n) }
+    p.names.push(VkName { v, kind: VKN_VAR, t, id, extra: 0 })
+    if both {
+        // The pixel is an input attachment.
+        let f = vk_type(mut p, VKT_FLOAT)
+        let image = vk_id(mut p)
+        vk_op(mut p.decls, 25, [image, f, 6, 0, 0, 0, 2, 0])
+        p.types.push(VkMade { a: VKT_SAMPLER, b: 3, c: 0, id: image })
+        let ptr = vk_id(mut p)
+        vk_op(mut p.decls, 32, [ptr, 0, image])
+        let from = vk_id(mut p)
+        vk_op(mut p.decls, 59, [ptr, from, 0])
+        vk_decoration(mut p, from, 34, 0)
+        vk_decoration(mut p, from, 33, 1)
+        vk_decoration(mut p, from, 43, 0)
+        p.fetch = from
+        p.out = id
+    }
+    vk_want(mut p, ";")
+}
+
+/// `int f(int a,bool b){...}` from its name on.
+fn vk_function(mut p: VkSpv, result: u32) {
+    let name = vk_take(mut p).v
+    let main = name == vk_name("main")
+    let sig: Vec<u32> = [result]
+    let given: Vec<u64> = []
+    vk_want(mut p, "(")
+    while !vk_skip(mut p, ")") && !p.failed {
+        sig.push(vk_type_named(vk_take(mut p)) ?? 0)
+        given.push(vk_take(mut p).v)
+        let _ = vk_skip(mut p, ",")
+    }
+    // Types may not be declared twice, so functions of the same kind share one.
+    let kind: u32 = 0
+    for k in 0..p.sigs.len() {
+        if p.sigs[k].len() == sig.len() {
+            let same = true
+            for q in 0..sig.len() { if p.sigs[k][q] != sig[q] { same = false } }
+            if same { kind = vk_made(p.types, 0xF000, k.to_u32(), 0) }
+        }
+    }
+    let ret = vk_type(mut p, result)
+    let slot = p.sigs.len().to_u32()
+    if kind == 0 {
+        let w: Vec<u32> = [0, ret]
+        for k in 1..sig.len() { w.push(vk_type(mut p, sig[k])) }
+        kind = vk_id(mut p)
+        w[0] = kind
+        vk_op(mut p.decls, 33, w)
+    }
+    p.types.push(VkMade { a: 0xF000, b: slot, c: 0, id: kind })
+    let id = vk_id(mut p)
+    if main { p.main = id }
+    p.sigs.push(sig.clone())
+    p.names.push(VkName { v: name, kind: VKN_FUNC, t: result, id, extra: slot })
+    let had = p.names.len()
+    p.vars.clear()
+    p.body.clear()
+    p.in_main = main
+    p.done = false
+    vk_op(mut p.code, 54, [ret, id, 0, kind])
+    for k in 0..given.len() {
+        let ty = vk_type(mut p, sig[k + 1])
+        let from = vk_id(mut p)
+        vk_op(mut p.code, 55, [ty, from])
+        let to = vk_local(mut p, given[k], sig[k + 1])
+        vk_store(mut p, to, VkValue { t: sig[k + 1], id: from })
+    }
+    if main && p.fetch != 0 {
+        let ty = vk_made(p.types, VKT_SAMPLER, 3, 0)
+        let image = vk_id(mut p)
+        vk_op(mut p.body, 61, [ty, image, p.fetch])
+        let here = vk_const(mut p, 0x22, 0)
+        let v = vk_do(mut p, 98, VKT_VEC4, [image, here.id])
+        let out = p.out
+        vk_store(mut p, out, v)
+    }
+    vk_want(mut p, "{")
+    while !vk_skip(mut p, "}") && !p.failed { vk_statement(mut p) }
+    if !p.done { if result == VKT_VOID { vk_leave(mut p) } else { vk_op(mut p.body, 255, []) } }
+    let l = vk_id(mut p)
+    vk_op(mut p.code, 248, [l])
+    for w in p.vars { p.code.push(w) }
+    for w in p.body { p.code.push(w) }
+    vk_op(mut p.code, 56, [])
+    p.names.truncate(had)
+}
+
+/// A variable the pipeline fills in or reads.
+fn vk_special(mut p: VkSpv, name: str, class: u32, t: u32, what: u32) -> u32 {
+    let v = vk_name(name)
+    let used = false
+    for x in p.toks { if x.v == v { used = true } }
+    if !used { return 0 }
+    let id = vk_global(mut p, class, t)
+    vk_decoration(mut p, id, 11, what)
+    p.names.push(VkName { v, kind: VKN_VAR, t, id, extra: 0 })
+    id
+}
+
+/// SPIR-V for a shader, or nothing if it has something unexpected in it.
+pub fn vk_compile(text: [u8], fragment: bool) -> Vec<u32> {
+    let p = VkSpv {
+        toks: vk_lex(text), at: 0, fragment, failed: false, next: 1, marks: [], decls: [], code: [], vars: [], body: [], done: false, in_main: false,
+        names: [], sigs: [], types: [], consts: [], faces: [], push: [], push_id: 0, glsl: 0, main: 0, depth: false, fetch: 0, out: 0, position: 0,
+    }
+    p.glsl = vk_id(mut p)
+    p.push_id = vk_id(mut p)
+    if fragment {
+        let _ = vk_special(mut p, "gl_FragCoord", 1, VKT_VEC4, 15)
+        p.depth = vk_special(mut p, "gl_FragDepth", 3, VKT_FLOAT, 22) != 0
+    } else {
+        p.position = vk_special(mut p, "gl_Position", 3, VKT_VEC4, 0)
+        let _ = vk_special(mut p, "gl_VertexIndex", 1, VKT_INT, 42)
+    }
+    while p.at < p.toks.len() {
+        let x = vk_peek(p, 0)
+        if x.v == vk_name("precision") {
+            while !vk_skip(mut p, ";") && !p.failed { p.at += 1 }
+        } else if vk_type_named(x) is .Some(t) {
+            p.at += 1
+            vk_function(mut p, t)
+        } else { vk_declare(mut p) }
+    }
+    let out: Vec<u32> = []
+    if p.failed || p.main == 0 { return out }
+    if p.push.len() != 0 {
+        let block = vk_id(mut p)
+        let w: Vec<u32> = [block]
+        for k in 0..p.push.len() {
+            w.push(vk_type(mut p, p.push[k]))
+            vk_op(mut p.marks, 72, [block, k.to_u32(), 35, k.to_u32() * 16])
+        }
+        vk_op(mut p.decls, 30, w)
+        vk_op(mut p.marks, 71, [block, 2])
+        let ptr = vk_id(mut p)
+        vk_op(mut p.decls, 32, [ptr, 9, block])
+        vk_op(mut p.decls, 59, [ptr, p.push_id, 9])
+    }
+    for w in [0x0723_0203u32, 0x0001_0000, 0, p.next, 0] { out.push(w) }
+    vk_op(mut out, 17, [1])
+    if p.fetch != 0 { vk_op(mut out, 17, [40]) }
+    // "GLSL.std.450" and "main".
+    vk_op(mut out, 11, [p.glsl, 0x4C53_4C47, 0x6474_732E, 0x3035_342E, 0])
+    vk_op(mut out, 14, [0, 1])
+    let entry: Vec<u32> = [if fragment { 4 } else { 0 }, p.main, 0x6E69_616D, 0]
+    for f in p.faces { entry.push(f) }
+    vk_op(mut out, 15, entry)
+    if fragment { vk_op(mut out, 16, [p.main, 7]) }
+    if p.depth { vk_op(mut out, 16, [p.main, 12]) }
+    for w in p.marks { out.push(w) }
+    for w in p.decls { out.push(w) }
+    for w in p.code { out.push(w) }
+    out
+}
