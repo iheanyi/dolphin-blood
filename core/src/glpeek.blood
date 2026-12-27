@@ -1,0 +1,165 @@
+/// Reading the framebuffer by the processor. As Dolphin does, a read brings back the square of 64 by 64 around
+/// the pixel, since games that read one pixel read others near it, and squares read in recent pictures are asked
+/// for before the game wants them (FramebufferManager::RefreshPeekCache), so that the GPU works on them while the
+/// game goes on. Dolphin asks when the game waits for the GPU to be done; here a copy of the framebuffer will do
+/// too, as that ends the pass anyway. What was asked for counts only until something may have changed it.
+namespace gekko
+
+const PK: u64 = 0x8000 // in the hardware renderer's block, up to 0x8200
+const PK_HOLDS: u64 = PK // what of the squares asked for is still so: 1 colours, 2 depths
+const PK_COUNT: u64 = PK + 4 // how many they are
+const PK_TICKET: u64 = PK + 8 // u64: what to wait for, 0 if that was done
+const PK_RECENT: u64 = PK + 16 // what was read in the last eight pictures: 1 colours, 2 depths
+const PK_CHANCE: u64 = PK + 20 // copies and waits for the GPU since the last picture
+const PK_FINAL: u64 = PK + 24 // the first of them after the last change to what games read, NONE until there is one
+const PK_GOOD: u64 = PK + 28 // the same when the game last read something: asking earlier is of no use
+const PK_ASKS: u64 = PK + 32 // times asked for this picture
+const PK_LIST: u64 = PK + 0x40 // u32 x PK_MOST: their numbers, 10 across and 9 down
+const PK_SEEN: u64 = PK + 0x100 // u8 x 90 for colours, then depths: a bit for each of the last eight pictures, if read in it
+const PK_MOST: u32 = 16
+const PK_SIZE: u64 = 0x8000 // bytes of each, colours and depths
+pub const PK_ROOM: u64 = 0x8_0000 // of all, after everything else that is handed back
+
+@inline(always) fn pk_wide(n: u32) -> i32 { std.num.min(64, EFB_W - (n % 10 * 64).to_i32()) }
+@inline(always) fn pk_high(n: u32) -> i32 { std.num.min(64, EFB_H - (n / 10 * 64).to_i32()) }
+@inline(always) @overflow(wrap)
+fn pk_tile(g: u64, n: u32, kind: u32) -> u64 { g + GL_TILES + (n / 32).to_u64() * 4 + (if kind == 2 { 20 } else { 0 }) }
+@inline(always) fn pk_here(g: u64, n: u32, kind: u32) -> bool needs { std.Unsafe } { (ld32(pk_tile(g, n, kind)) >> (n % 32) & 1) != 0 }
+
+/// Colours (1) or depths (2) on the GPU have changed: neither what the arrays have nor what was asked for counts.
+fn gl_unpeek(g: u64, what: u32) needs { std.Unsafe } {
+    st32(g + PK_HOLDS, ld32(g + PK_HOLDS) & ~what)
+    if (ld32(g + PK_RECENT) & what) != 0 { st32(g + PK_FINAL, NONE) }
+    if (ld32(g + GL_PEEKED) & what) == 0 { return }
+    st32(g + GL_PEEKED, ld32(g + GL_PEEKED) & ~what)
+    for kind in 1..3u32 { if (what & kind) != 0 { for k in 0..5u32 { st32(pk_tile(g, k * 32, kind), 0) } } }
+}
+
+/// Before the processor reads the colour or depth at (x, y): brings the square around it to the arrays.
+@overflow(wrap)
+pub fn gl_peek(c: Cpu, x: i32, y: i32, depth: bool) needs { std.Unsafe, Pool } {
+    let g = get64(c, GL_AT)
+    gl_flush(c)
+    if ld32(g + GL_CHECK) != 0 || ld32(g + GL_OWNER) != 1 { return }
+    let n = (y / 64 * 10 + x / 64).to_u32()
+    let kind: u32 = if depth { 2 } else { 1 }
+    let seen = g + PK_SEEN + (n + (kind - 1) * 90).to_u64()
+    st8(seen, ld8(seen) | 1)
+    st32(g + PK_RECENT, ld32(g + PK_RECENT) | kind)
+    // Read before any chance to ask, it can be asked for at the next one.
+    st32(g + PK_GOOD, std.num.min(ld32(g + PK_FINAL), ld32(g + PK_CHANCE) + 1))
+    if pk_here(g, n, kind) { return }
+    if !pk_take(c, g, n, kind) { vk_or_fetch(g, if depth { 0 } else { c.st + G_EFBC }, if depth { c.st + G_EFBZ } else { 0 }, ld32(g + GL_SIX), x & ~63i32, y & ~63i32, pk_wide(n), pk_high(n)) }
+    st32(pk_tile(g, n, kind), ld32(pk_tile(g, n, kind)) | 1u32 << (n % 32))
+    st32(g + GL_PEEKED, ld32(g + GL_PEEKED) | kind)
+}
+/// Has square `n` from those asked for, if it is among them and still as it was.
+@overflow(wrap)
+fn pk_take(c: Cpu, g: u64, n: u32, kind: u32) -> bool needs { std.Unsafe, Pool } {
+    if (ld32(g + PK_HOLDS) & kind) == 0 { return false }
+    for k in 0..ld32(g + PK_COUNT).to_u64() {
+        if ld32(g + PK_LIST + k * 4) != n { continue }
+        if ld64(g + PK_TICKET) != 0 {
+            vk_or_await(g, ld64(g + PK_TICKET))
+            st64(g + PK_TICKET, 0)
+        }
+        let at = k * PK_SIZE + (if kind == 2 { PK_SIZE / 2 } else { 0 })
+        vk_or_take(g, c.st + (if kind == 2 { G_EFBZ } else { G_EFBC }), kind == 1 && ld32(g + GL_SIX) != 0, at, (n % 10 * 64).to_i32(), (n / 10 * 64).to_i32(), pk_wide(n), pk_high(n))
+        return true
+    }
+    false
+}
+
+/// After a copy, to the screen or not, or when the game is about to wait for the GPU: asks for the squares read
+/// in recent pictures, unless that was of no use this early in the last one.
+@overflow(wrap)
+pub fn gl_ahead(c: Cpu, screen: bool) needs { std.Unsafe, Pool } {
+    let g = get64(c, GL_AT)
+    if ld32(g + PK_RECENT) == 0 || ld32(g + GL_CHECK) != 0 || !pk_can(g) { return }
+    gl_flush(c)
+    if screen {
+        let any: u32 = 0
+        for k in 0..180u64 {
+            st8(g + PK_SEEN + k, ld8(g + PK_SEEN + k) << 1)
+            if ld8(g + PK_SEEN + k) != 0 { any = any | (if k < 90 { 1 } else { 2 }) }
+        }
+        st32(g + PK_RECENT, any)
+        st32(g + PK_CHANCE, 0)
+        st32(g + PK_ASKS, 0)
+    } else { st32(g + PK_CHANCE, ld32(g + PK_CHANCE) + 1) }
+    let now = ld32(g + PK_CHANCE)
+    if ld32(g + PK_FINAL) == NONE { st32(g + PK_FINAL, now) }
+    if now < ld32(g + PK_GOOD) || ld32(g + PK_ASKS) == 2 || ld32(g + GL_OWNER) != 1 { return }
+    let what: u32 = 0
+    let list: [u32; 16] = [0; 16]
+    let count: u32 = 0
+    for n in 0..90u32 {
+        let want: u32 = 0
+        for kind in 1..3u32 { if ld8(g + PK_SEEN + (n + (kind - 1) * 90).to_u64()) != 0 && !pk_here(g, n, kind) { want = want | kind } }
+        if want == 0 || count == PK_MOST { continue }
+        list[count.to_u64()] = n
+        count += 1
+        what = what | want
+    }
+    // What was asked for before is still good, with its own list.
+    if (what & ~ld32(g + PK_HOLDS)) == 0 { return }
+    st32(g + PK_COUNT, count)
+    for k in 0..count.to_u64() {
+        let n = list[k]
+        st32(g + PK_LIST + k * 4, n)
+        vk_or_ask(g, what, k * PK_SIZE, ld32(g + GL_SIX), (n % 10 * 64).to_i32(), (n / 10 * 64).to_i32(), pk_wide(n), pk_high(n))
+    }
+    st64(g + PK_TICKET, vk_or_hand_over(g))
+    st32(g + PK_HOLDS, what)
+    st32(g + PK_ASKS, ld32(g + PK_ASKS) + 1)
+}
+
+// ---- Asking the GPU -------------------------------------------------------------------------------
+
+/// Whether the renderer can go on while the GPU reads. OpenGL here can't.
+fn pk_can(g: u64) -> bool needs { std.Unsafe } {
+    if std.os.target() is .MacOs { if mtl_on(g) { return true } }
+    ld64(g + GL_VK) != 0
+}
+/// Has the GPU write a rectangle, colours (1) and depths (2), to place `at` of the room for squares.
+@overflow(wrap)
+fn vk_or_ask(g: u64, what: u32, at: u64, six: u32, x: i32, y: i32, w: i32, h: i32) needs { std.Unsafe, Pool } {
+    let v = ld64(g + GL_VK)
+    if v != 0 {
+        vk_do_note(v, VKC_FETCH, [what, x.to_u32(), y.to_u32(), w.to_u32(), h.to_u32(), (VK_BACK + at).to_u32(), (PK_SIZE / 2).to_u32()])
+        return
+    }
+    if std.os.target() is .MacOs { mtl_ask(ld64(g + GL_METAL), six, x, y, w, h, MT_BACK_SIZE + at, PK_SIZE / 2) }
+}
+/// Gives the GPU all it was asked and returns what to wait for.
+fn vk_or_hand_over(g: u64) -> u64 needs { std.Unsafe, Pool } {
+    let v = ld64(g + GL_VK)
+    if v != 0 {
+        vk_post(v)
+        return ld64(v + VKO_POSTED)
+    }
+    if std.os.target() is .MacOs {
+        mtl_commit(ld64(g + GL_METAL))
+        return ld64(ld64(g + GL_METAL) + MT_NOW) - 1
+    }
+    0
+}
+fn vk_or_await(g: u64, ticket: u64) needs { std.Unsafe, Pool } {
+    let v = ld64(g + GL_VK)
+    if v != 0 {
+        vk_retire(v, ticket)
+        vk_visible(v)
+        return
+    }
+    if std.os.target() is .MacOs { mtl_wait(ld64(g + GL_METAL), ticket) }
+}
+/// Copies a rectangle the GPU wrote to place `at` to the array `to`.
+@overflow(wrap)
+fn vk_or_take(g: u64, to: u64, six: bool, at: u64, x: i32, y: i32, w: i32, h: i32) needs { std.Unsafe, Pool } {
+    let v = ld64(g + GL_VK)
+    if v != 0 {
+        vk_give(to, ld64(v + VKO_BACK + 16) + VK_BACK + at, six, x, y, w, h)
+        return
+    }
+    if std.os.target() is .MacOs { mtl_take(to, ld64(ld64(g + GL_METAL) + MT_BACKP) + MT_BACK_SIZE + at, x, y, w, h) }
+}

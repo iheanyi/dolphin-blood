@@ -453,15 +453,20 @@ fn load_bp(c: Cpu, r: u32, raw: u32) needs { std.Unsafe, Pool } {
     gx_dirty(c)
     match r {
         0x45 => {
-            if (v & 0xFF) == 2 { pe_raise(c, 2) }
+            if (v & 0xFF) == 2 {
+                if gl_on(c) { gl_ahead(c, false) }
+                pe_raise(c, 2)
+            }
         }
         0x47 | 0x48 => {
             put(c, G_PETOK, v & 0xFFFF)
+            if gl_on(c) { gl_ahead(c, false) }
             pe_raise(c, if r == 0x48 { 1 } else { 0 })
         }
         0x52 => {
             gpu_wait(c)
             efb_copy(c, v)
+            if gl_on(c) { gl_ahead(c, (v >> 14 & 1) != 0) }
             cache_stale(c)
         }
         0x66 => cache_stale(c),
