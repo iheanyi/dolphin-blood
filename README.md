@@ -31,7 +31,7 @@ It is not a complete port of Dolphin: Dolphin is about 500,000 lines and this is
 | GPU renderer, Vulkan (the Android app's default) | Vulkan 1.1, written in Blood, including its SPIR-V compiler. `--renderer vulkan` and `vulkan-fast` in `gekko`; on a Mac that needs `brew install molten-vk vulkan-loader` | 14 of 2,501 random scenes differ for no known excuse when it can read the framebuffer, 59 on this Mac's driver, which lacks logic operations; with vertices on the GPU, as in `vulkan-fast`, 77 and 115; both games' openings on the Android emulator |
 | GPU renderer, OpenGL | OpenGL and OpenGL ES, at 1 to 4 times the resolution. `--renderer gl` is the exact one, `gl-fast` keeps framebuffer copies and vertices on the GPU | 2,289 of 2,501 random scenes close to the software renderer, 27 differ for no known excuse; with vertices on the GPU 2,184 and 90; Metroid Prime to its first gameplay, at most 1.4% of pixels visibly off |
 | Mac app | window, sound, four gamepads, keyboard, loading screen (`--no-splash` skips it) | - |
-| Android app | touch controls, gamepads, sound, save states, GPU drawing, loading screen | on the emulator: Metroid Prime's opening; changing discs, cheats, settings, and moving saves with test discs |
+| Android app | touch controls, gamepads, sound, save states, GPU drawing, loading screen | on the emulator: Metroid Prime's opening; changing discs, cheats, settings, and moving saves with test discs; 16:9 with the widescreen hack in Twilight Princess, kept after a restart |
 
 ## What does not
 
@@ -74,6 +74,11 @@ Android app needs a JDK and the Android SDK with its build tools, platform 36 an
 
 `--filter nearest|linear` forces how textures are filtered and `--anisotropy 2` to `16` keeps slanted ones sharp, both
 in the fast renderers only; `--vertices cpu` keeps vertices off the GPU.
+
+`--aspect 4:3|auto|16:9|stretch` sets the picture's shape. `--widescreen-hack on` shows more of the world in a wider one
+instead of stretching it. It has the faults it has in Dolphin: things may be missing at the sides, and what a game draws
+from a copy of its own picture is narrowed twice, such as the sun in Twilight Princess. The apps have both in their
+graphics settings.
 
 `FILE` is a disc image or a DOL. Saves go to `~/.dolphin-blood`. F5 saves the state, F7 loads it, F9 resets,
 F11 is fullscreen, Tab runs at full speed and Esc quits. F1, or a gamepad's back button, opens a menu
