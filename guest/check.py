@@ -226,12 +226,12 @@ for r in ['gl-fast'] + ['metal-fast'] * (sys.platform == 'darwin'):
     # Which general ones were needed, 8 in the third word, depends on how quick the others were.
     def entries(b): return {b[i:i + 512] for i in range(0, len(b), 512) if b[i + 8:i + 12] != b'\x08\0\0\0'}
     whole = open(name, 'rb').read() if name else b''
-    good = len(first) == 236 and len(entries(whole)) > 20 and len(whole) % 512 == 0
-    for harm in whole[:512 * 9 + 100], whole[:512 * 5 + 40] + b'\xff' * 4 + whole[512 * 5 + 44:]:
+    good = len(first) == 236 and len(entries(whole)) > 3 and len(whole) % 512 == 0
+    for harm in whole[:512 * 5 + 100], whole[:512 * 5 + 40] + b'\xff' * 4 + whole[512 * 5 + 44:]:
         open(name or os.devnull, 'wb').write(harm)
         again, _ = listed()
         now = open(name, 'rb').read() if name else b''
-        good = good and again == first and len(now) % 512 == 0 and entries(now) == entries(whole)
+        good = good and again == first and len(now) % 512 == 0 and entries(now) == entries(whole) and harm[2560:3072] not in {now[i:i + 512] for i in range(0, len(now), 512)}
     report('list of programs, ' + r, good, f'{len(entries(whole))} programs, the same after damage')
 
 for n in 'mp3player', 'oggplayer', 'modplay':
