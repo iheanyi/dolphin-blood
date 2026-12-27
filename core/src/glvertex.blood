@@ -26,7 +26,7 @@ const GL_LASTX: u64 = 0xE8 // i32 x 2: the offset of its scissor rectangle, whic
 const GL_LASTC: u64 = 0xB8 // what it culls, as in the register
 const GL_FROZEN: u64 = 0xBC // zfreeze has been used, so every batch has to leave its slope
 const GL_WHY: u64 = 0xC0 // u32 x 9: draws by what `gl_why` says
-const GL_CROWDED: u64 = 0xE4 // the vertex has more parts than programs are sure to have inputs for
+const GL_CROWDED: u64 = 0xE4 // the vertex has more parts than programs are sure to have inputs for, or PG_NO_COLOR
 const GL_FORM: u64 = 0x4000 // the key's words from GLK_VERT on, for the current registers
 const GL_VREC: u64 = 0x5000 // the program's numbers, for the batch
 const GL_VNEXT: u64 = 0x6000 // and for the current registers
@@ -48,6 +48,7 @@ const GLV_COLOR: u32 = 8 // two bits: r, g, b, a bytes
 const GLV_COORD: u32 = 32 // eight bits: f32 x 2
 const GLV_LAYOUT: u32 = 0x1FFF
 const GLV_PERSP: u32 = 1 << 13
+const GLV_WHOLE: u32 = 1 << 15 // PG_ROUND at a higher resolution
 const GLV_DUAL: u32 = 1 << 14 // coordinates go through a second matrix
 const GLV_OWN: u32 = 1 << 16 // nine bits: the vertex chooses the matrix for its position, and for each coordinate
 const GLV_SNAP: u32 = 1 << 25 // corners go to sixteenths of a pixel
@@ -121,6 +122,7 @@ fn gl_form(c: Cpu, g: u64, vat: u32) needs { std.Unsafe } {
         if a.array >= 4 { has |= 1 << (a.array - 4) }
     }
     let w = GLV_ON
+    let bare = false // a colour is looked at that the vertex lacks and that isn't white
     if (need & SP_NORMAL) != 0 { w |= GLV_LIT }
     if (need & SP_TANGENTS) != 0 { w |= GLV_BENT }
     let normals = (need & SP_NORMAL) != 0
@@ -164,15 +166,16 @@ fn gl_form(c: Cpu, g: u64, vat: u32) needs { std.Unsafe } {
         gl_put(f, GLK_CHAN - GLK_VERT + ch.to_u64(), cc | ac << 15 | 1 << 31)
         // The material or the ambient colour may be the vertex's.
         let looks = ((cc | ac) & 1) != 0 || ((cc & 2) != 0 && (cc >> 6 & 1) != 0) || ((ac & 2) != 0 && (ac >> 6 & 1) != 0)
-        if looks && (has >> (10 + ch) & 1) != 0 { w |= GLV_COLOR << ch }
+        if looks && (has >> (10 + ch) & 1) != 0 { w |= GLV_COLOR << ch } else if looks && pg_get(c, PG_NO_COLOR) != NONE { bare = true }
     }
     if own != 0 { w |= GLV_IDX | GLV_OWN * own }
     if xf(c, 0x1026) == 0 { w |= GLV_PERSP }
     if (xf(c, 0x1012) & 1) != 0 { w |= GLV_DUAL }
     if ld32(g + GL_SCALE) == 1 { w |= if ld32(g + GL_FAST) != 0 { GLV_SNAP } else { GLV_SNAP | GLV_SLIP } }
+    if ld32(g + GL_SCALE) > 1 && pg_on(c, PG_ROUND) { w |= GLV_WHOLE }
     gl_put(f, 0, w)
     let parts = 1 + (w & GLV_IDX) * 3 + (w >> 1 & 1) + (w >> 2 & 1) * 2 + (w >> 3 & 3).popcount() + (w >> 5 & 255).popcount()
-    st32(g + GL_CROWDED, if parts > 16 && !mtl_on(g) { 1 } else { 0 })
+    st32(g + GL_CROWDED, if bare || parts > 16 && !mtl_on(g) { 1 } else { 0 })
 
     // The attributes that are looked at, with places in the decoded vertex.
     let count: u32 = 0
@@ -726,6 +729,7 @@ fn gl_vertex_body(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
     let depth = if (gl_get(k, GLK_FLAGS) & GLF_ES) != 0 { "X[1].z*(q.z+q.w)+(X[1].w-X[1].z)*q.w" } else { "fma(q.z,X[1].z,q.w*X[1].w)" }
     // The console's grid is a sixteenth of a pixel off.
     b.push_str("P=vec4(q.xy*X[2].xy+q.w*(X[2].zw+at.xy-0.0625*part),$depth,q.w);\n")
+    if (w & GLV_WHOLE) != 0 { b.push_str(PG_WHOLE) }
     if (w & GLV_SNAP) != 0 { b.push_str("if(q.w>0.0)P.xy=(floor((P.xy/q.w+0.0625)*16.0+0.5)-1.0)*0.0625*q.w;\n") }
     if (w & GLV_SLIP) != 0 { b.push_str("S=vec3(P.xy-(q.xy*X[2].xy+q.w*(X[2].zw+at.xy)),max(abs(q.x),abs(q.y))>q.w||q.z>0.0||near<0.0?1.0:0.0);\n") }
     if (w & GLV_STILL) != 0 {

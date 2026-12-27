@@ -94,8 +94,7 @@ pub fn host_fpcr(fpscr: u32) -> u32 {
     mode << 22 | (fpscr >> 2 & 1) << 24
 }
 fn set_fpscr(c: Cpu, v: u32) needs { std.Unsafe } {
-    let r = v & 0x9FFF_FFFF
-    if (r & 0x01F8_0700) != 0 { r |= 0x2000_0000 }
+    let r = pg_summary(v)
     put(c, O_FPSCR, r)
     put(c, O_FPCR, host_fpcr(r))
 }
@@ -311,7 +310,7 @@ pub fn exec(c: Cpu, i: u32) needs { std.Unsafe, Pool } {
     let d = rd(i)
     match i >> 26 {
         3 => trap_if(c, d, gpr(c, a), sx16(i)),
-        4 => exec4(c, i),
+        4 | 59 | 63 => pg_exec_fp(c, i),
         7 => set_gpr(c, d, gpr(c, a) * sx16(i)),
         8 => {
             let x = gpr(c, a)
@@ -406,14 +405,12 @@ pub fn exec(c: Cpu, i: u32) needs { std.Unsafe, Pool } {
             psq_load(c, d, (i & 0x8000) != 0, i >> 12 & 7, ea)
             if i >> 26 == 57 && get(c, O_EXC) == 0 { set_gpr(c, a, ea) }
         }
-        59 => exec59(c, i),
         60 | 61 => {
             let off = ((i << 20).to_i32() >> 20).to_u32()
             let ea = (if a == 0 && i >> 26 == 60 { 0 } else { gpr(c, a) }) + off
             psq_store(c, d, (i & 0x8000) != 0, i >> 12 & 7, ea)
             if i >> 26 == 61 && get(c, O_EXC) == 0 { set_gpr(c, a, ea) }
         }
-        63 => exec63(c, i),
         _ => bad_opcode(c, i),
     }
 }

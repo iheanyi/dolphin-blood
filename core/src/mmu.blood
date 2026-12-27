@@ -156,9 +156,6 @@ pub fn mmu_enable(c: Cpu, on: bool) needs { std.Unsafe, Pool } {
     mmu_refresh(c)
 }
 
-/// Turns the MMU on if the disc whose name is in memory needs it.
-pub fn mmu_pick(c: Cpu) needs { std.Unsafe, Pool } { if (rt_game_flags(c) & RT_MMU) != 0 { mmu_enable(c, true) } }
-
 /// Points the interpreter and translated code at the tables for the current MSR[IR] and MSR[DR].
 @overflow(wrap)
 fn mmu_mode(c: Cpu) needs { std.Unsafe } {
