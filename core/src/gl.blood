@@ -129,9 +129,13 @@ pub fn gl_start(c: Cpu, how: u32, scale: u32, mode: u32, dir: [u8]) -> bool need
     st32(g + GL_CHECK, mode & 1)
     st32(g + GL_FAST, mode >> 1 & 1)
     st32(g + GL_KEEP, mode >> 2 & 1)
-    // GEKKO_VERTICES=cpu leaves transforming and lighting to `vertex.blood`.
-    let theirs = glx_env(c"GEKKO_VERTICES") is .Some(_)
-    st32(g + GL_HARD, if (caps & GLC_HARD) != 0 && !theirs { 1 } else { 0 })
+    // The exact renderers leave transforming and lighting to `vertex.blood`, which the software one uses too.
+    // GEKKO_VERTICES=cpu or gpu decides for all.
+    let ours = match glx_env(c"GEKKO_VERTICES") {
+        .Some(w) => w == "gpu",
+        .None => (mode & 2) != 0,
+    }
+    st32(g + GL_HARD, if (caps & GLC_HARD) != 0 && ours { 1 } else { 0 })
     put64(c, GL_AT, g)
     gx_dirty(c)
     true
