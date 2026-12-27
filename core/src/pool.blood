@@ -14,6 +14,11 @@ pub extern service Pool {
     // Not about threads, but wanted wherever guest code runs: see `mmu.blood`.
     fn view_map(mem: u64, ea: u32, at: u32, len: u64, writable: i32) -> i32 = "host_arena_map";
     fn zero_again(p: u64, len: u64) -> i32 = "host_zero_again";
+    // Code that decodes vertices, see vloader.blood.
+    fn sp_code_map(len: u64) -> u64 = "host_code_map";
+    fn sp_writable(on: i32) = "host_code_writable";
+    fn sp_flush(p: u64, n: u64) = "host_code_flush";
+    @indirect fn sp_decode(f: u64, from: u64, to: u64, n: u32, arrays: u64, mem: u64) -> u64;
     // Vulkan, see vk.blood: finding its functions and calling them.
     fn vk_open_library(name: u64, how: i32) -> u64 = "dlopen";
     fn vk_symbol(library: u64, name: u64) -> u64 = "dlsym";

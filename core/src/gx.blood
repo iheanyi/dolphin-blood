@@ -147,28 +147,28 @@ fn at_breakpoint(c: Cpu) -> bool needs { std.Unsafe } { (r16(c, 0x0002) & 0x2) !
 @overflow(wrap)
 fn rt_gpu_run(c: Cpu, slot: u32, ctrl: u32) -> u32 needs { std.Unsafe, Pool } {
     let ticks = slot.to_i32() + get(c, RT_TICKS).to_i32()
+    // What is left of the commands stays where it is until the slot ends.
+    let from: u32 = 0
     while (ctrl & 1) != 0 && ticks >= 0 && cp32(c, 0x30) != 0 && !at_breakpoint(c) {
         let rp = cp32(c, 0x38)
         let len = get(c, G_LEN)
         if len + 32 > CMDS_CAP { len = 0 }
-        for k in 0..4u64 { st64(c.st + G_CMDS + len.to_u64() + k * 8, ld64(phys(c, rp) + k * 8)) }
+        if from + len + 32 > CMDS_CAP {
+            blit(c.st + G_CMDS, c.st + G_CMDS + from.to_u64(), len)
+            from = 0
+        }
+        for k in 0..4u64 { st64(c.st + G_CMDS + (from + len).to_u64() + k * 8, ld64(phys(c, rp) + k * 8)) }
         len += 32
         put(c, RT_BUSY, 0)
-        let used = decode(c, c.st + G_CMDS, len)
+        let used = decode(c, c.st + G_CMDS + from.to_u64(), len)
         ticks -= get(c, RT_BUSY).to_i32()
         let rest = len - used
-        if used != 0 {
-            // The unused tail moves to the front; source is always ahead of the destination.
-            let k: u32 = 0
-            while k < rest {
-                st8(c.st + G_CMDS + k.to_u64(), ld8(c.st + G_CMDS + (used + k).to_u64()))
-                k += 1
-            }
-        }
+        from = if rest == 0 { 0 } else { from + used }
         put(c, G_LEN, rest)
         set_cp32(c, 0x38, if rp == cp32(c, 0x24) { cp32(c, 0x20) } else { rp + 32 })
         set_cp32(c, 0x30, cp32(c, 0x30) - 32)
     }
+    if from != 0 { blit(c.st + G_CMDS, c.st + G_CMDS + from.to_u64(), get(c, G_LEN)) }
     put(c, RT_MARKS, get(c, RT_MARKS) & ~0x10u32 | (if at_breakpoint(c) { 0x10u32 } else { 0 }))
     rt_fifo_marks(c)
     put(c, RT_TICKS, std.num.min(ticks, 0).to_u32())
@@ -374,7 +374,8 @@ fn decode(c: Cpu, p: u64, len: u32) -> u32 needs { std.Unsafe, Pool } {
                 if left < 6 { break }
                 rt_spend(c, 12)
                 let r = G_CP + ld8(q + 1).to_u64() * 4
-                if get(c, r) != be32p(q + 2) { put(c, SP_FORM, 0) }
+                // Where the arrays are doesn't matter to the form.
+                if (ld8(q + 1) & 0xF0) != 0xA0 && get(c, r) != be32p(q + 2) { put(c, SP_FORM, 0) }
                 put(c, r, be32p(q + 2))
                 at += 6
             }
@@ -428,6 +429,10 @@ fn load_xf(c: Cpu, addr: u32, n: u32, p: u64) needs { std.Unsafe } {
     }
 }
 
+fn sp_bp_acts(r: u32) -> bool {
+    r == 0x45 || r == 0x47 || r == 0x48 || r == 0x52 || r >= 0x55 && r <= 0x57 || r == 0x63 || r == 0x65 || r == 0x66
+}
+
 @overflow(wrap)
 fn load_bp(c: Cpu, r: u32, raw: u32) needs { std.Unsafe, Pool } {
     let v = raw
@@ -440,21 +445,28 @@ fn load_bp(c: Cpu, r: u32, raw: u32) needs { std.Unsafe, Pool } {
             put(c, G_MASK, 0xFF_FFFF)
         }
     }
+    // As in Dolphin, writing the same again only matters where the write itself does something.
+    if bp(c, r) == v && !sp_bp_acts(r) { return }
     // The number of coordinates and colours, and the sizes of textures.
     if (r == 0 || (r & 0xF0) == 0x30) && bp(c, r) != v { put(c, SP_FORM, 0) }
     put(c, G_BP + r.to_u64() * 4, v)
     gx_dirty(c)
     match r {
         0x45 => {
-            if (v & 0xFF) == 2 { pe_raise(c, 2) }
+            if (v & 0xFF) == 2 {
+                if gl_on(c) { gl_ahead(c, false) }
+                pe_raise(c, 2)
+            }
         }
         0x47 | 0x48 => {
             put(c, G_PETOK, v & 0xFFFF)
+            if gl_on(c) { gl_ahead(c, false) }
             pe_raise(c, if r == 0x48 { 1 } else { 0 })
         }
         0x52 => {
             gpu_wait(c)
             efb_copy(c, v)
+            if gl_on(c) { gl_ahead(c, (v >> 14 & 1) != 0) }
             cache_stale(c)
         }
         0x66 => cache_stale(c),

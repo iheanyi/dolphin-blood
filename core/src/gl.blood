@@ -24,7 +24,7 @@ const GL_FOUND: u64 = 0x40 // i32 x 4: bounding box read back
 const GL_KEEP: u64 = 52 // keep copies of the framebuffer on the GPU, see glcopy.blood
 const GL_STAMP: u64 = 56 // copies made
 const GL_TILES: u64 = 0x3C0 // u32 x 2 x 5: squares of colours and depths the arrays have too although the GPU owns them, a bit each
-const GL_PEEKED: u64 = 0x3E8 // any of those is set
+const GL_PEEKED: u64 = 0x3E8 // whether any of those is set: 1 colours, 2 depths
 const GL_LOGGED: u64 = 0x3A0 // u32 batches, then u64 passes and ticks when the log last told
 const GL_SAMPLES: u64 = 0x3F0 // of each pixel: 1, 2, 4 or 8
 const GL_EACH: u64 = 0x3F4 // work out the colour for each of them, not only the edges of triangles
@@ -545,7 +545,7 @@ pub fn gl_flush(c: Cpu) needs { std.Unsafe, Pool } {
     vk_or_draw(g, r, g + GL_VERTS, n, GLU_WORDS.to_u32() * 4)
     st32(g + GL_INDICES, 0)
     st32(g + GL_BATCHES, ld32(g + GL_BATCHES) + 1)
-    gl_owns(g)
+    gl_owns(g, (if gl_get(r, GLR_MASK) != 0 { 1 } else { 0 }) | (if gl_get(r, GLR_DEPTH) >> 8 != 0 { 2 } else { 0 }))
     st32(g + GL_BOXED, 1)
 }
 
@@ -555,9 +555,10 @@ fn gl_ready(c: Cpu, six: u32) needs { std.Unsafe, Pool } {
     if ld32(g + GL_OWNER) == 0 {
         vk_or_store(g, c.st + G_EFBC, c.st + G_EFBZ, six)
         st32(g + GL_OWNER, 2)
+        gl_unpeek(g, 3)
     } else if ld32(g + GL_SIX) != six {
         vk_or_reformat(g, six)
-        gl_unpeek(g)
+        gl_unpeek(g, 3)
     }
     st32(g + GL_SIX, six)
 }
@@ -668,17 +669,11 @@ fn gl_spread(o: u64, stride: u64, f0: f32, f1: f32, f2: f32, e: Edges, dx: [f32;
 
 // ---- Framebuffer ----------------------------------------------------------------------------------
 
-/// The GPU has drawn, so the arrays in the state block are old.
-fn gl_owns(g: u64) needs { std.Unsafe } {
+/// The GPU has changed colours (1) or depths (2), so those in the state block are old.
+fn gl_owns(g: u64, what: u32) needs { std.Unsafe } {
     st32(g + GL_OWNER, 1)
-    gl_unpeek(g)
+    gl_unpeek(g, what)
 }
-fn gl_unpeek(g: u64) needs { std.Unsafe } {
-    if ld32(g + GL_PEEKED) == 0 { return }
-    st32(g + GL_PEEKED, 0)
-    for k in 0..10u64 { st32(g + GL_TILES + k * 4, 0) }
-}
-
 /// Brings the arrays in the state block up to date, for a write by the processor, a save state or a change of renderer.
 pub fn gl_finish(c: Cpu) needs { std.Unsafe, Pool } {
     let g = get64(c, GL_AT)
@@ -688,23 +683,6 @@ pub fn gl_finish(c: Cpu) needs { std.Unsafe, Pool } {
     if ld32(g + GL_OWNER) != 1 { return }
     vk_or_fetch(g, c.st + G_EFBC, c.st + G_EFBZ, ld32(g + GL_SIX), 0, 0, EFB_W, EFB_H)
     st32(g + GL_OWNER, 2)
-}
-/// Before the processor reads the colour or depth at (x, y): brings the square of 64 by 64 around it to the
-/// arrays, as Dolphin does, since games that read one pixel read others near it.
-@overflow(wrap)
-pub fn gl_peek(c: Cpu, x: i32, y: i32, depth: bool) needs { std.Unsafe, Pool } {
-    let g = get64(c, GL_AT)
-    gl_flush(c)
-    if ld32(g + GL_CHECK) != 0 || ld32(g + GL_OWNER) != 1 { return }
-    // 10 across and 9 down.
-    let n = (y / 64 * 10 + x / 64).to_u32()
-    let at = g + GL_TILES + (n / 32).to_u64() * 4 + (if depth { 20 } else { 0 })
-    if (ld32(at) >> (n % 32) & 1) != 0 { return }
-    let left = x & ~63i32
-    let top = y & ~63i32
-    vk_or_fetch(g, if depth { 0 } else { c.st + G_EFBC }, if depth { c.st + G_EFBZ } else { 0 }, ld32(g + GL_SIX), left, top, std.num.min(64, EFB_W - left), std.num.min(64, EFB_H - top))
-    st32(at, ld32(at) | 1u32 << (n % 32))
-    st32(g + GL_PEEKED, 1)
 }
 /// As `gl_finish`, after which the state block may be replaced: the GPU takes the framebuffer from it again.
 pub fn gl_leave(c: Cpu) needs { std.Unsafe, Pool } {
@@ -815,7 +793,7 @@ fn gl_clear(c: Cpu, left: i32, top: i32, right: i32, bottom: i32, color: u32, z:
     gl_ready(c, if six { 1 } else { 0 })
     let what = bm >> 3 & 1 | (if six { bm >> 4 & 1 } else { 0 }) << 1 | (bp(c, 0x40) >> 4 & 1) << 2
     vk_or_clear(g, left, top, right - left, bottom - top, gl_shade(color, six), z, what)
-    gl_owns(g)
+    gl_owns(g, 3)
     true
 }
 /// RRGGBBAA as the framebuffer would give it back.
@@ -832,4 +810,5 @@ fn gl_poke(c: Cpu, x: i32, y: i32, color: u32, z: u32, what: u32) needs { std.Un
     let six = (bp(c, 0x43) & 7) == 1
     gl_ready(c, if six { 1 } else { 0 })
     vk_or_clear(g, x, y, 1, 1, gl_shade(color, six), z, if six { what } else { what & ~2u32 })
+    gl_unpeek(g, 3)
 }

@@ -114,9 +114,12 @@ fn vk_stream(s: u64, n: u64, unit: u32) -> u32 needs { std.Unsafe } {
     st32(s + VKS_USED, at + n.to_u32())
     at
 }
-/// Makes what the GPU wrote for reading back visible.
+/// Waits for the GPU and makes what it wrote for reading back visible.
 fn vk_look(v: u64) needs { std.Unsafe, Pool } {
     vk_sync(v)
+    vk_visible(v)
+}
+fn vk_visible(v: u64) needs { std.Unsafe, Pool } {
     let _ = vk_dev(v, VKF_INVALIDATE, 1, vk_put(v + VKO_SCRATCH, [6, 0, ld64(v + VKO_BACK + 8), 0, 0xFFFF_FFFF_FFFF_FFFF]), 0)
 }
 
@@ -267,20 +270,22 @@ fn vk_or_fetch(g: u64, color: u64, depth: u64, six: u32, x: i32, y: i32, w: i32,
         return
     }
     if w <= 0 || h <= 0 { return }
-    vk_do_note(v, VKC_FETCH, [(if color != 0 { 1u32 } else { 0 }) | (if depth != 0 { 2 } else { 0 }), x.to_u32(), y.to_u32(), w.to_u32(), h.to_u32()])
+    vk_do_note(v, VKC_FETCH, [(if color != 0 { 1u32 } else { 0 }) | (if depth != 0 { 2 } else { 0 }), x.to_u32(), y.to_u32(), w.to_u32(), h.to_u32(), 0, (VK_BACK / 2).to_u32()])
     vk_look(v)
-    for k in 0..2u64 {
-        let to = if k == 0 { color } else { depth }
-        if to == 0 { continue }
-        let p = ld64(v + VKO_BACK + 16) + k * 640 * 1024 * 4
-        for j in 0..h {
-            let line = to + ((y + j) * EFB_W + x).to_u64() * 4
-            for i in 0..w.to_u64() {
-                let q = ld32(p + i * 4)
-                st32(line + i * 4, if six != 0 && k == 0 { (q >> 2 & 63) << 18 | (q >> 10 & 63) << 12 | (q >> 18 & 63) << 6 | q >> 26 } else { (q & 255) << 16 | q & 0xFF00 | q >> 16 & 255 })
-            }
-            p += w.to_u64() * 4
+    if color != 0 { vk_give(color, ld64(v + VKO_BACK + 16), six != 0, x, y, w, h) }
+    if depth != 0 { vk_give(depth, ld64(v + VKO_BACK + 16) + VK_BACK / 2, false, x, y, w, h) }
+}
+/// Copies a rectangle the GPU wrote at `from` to the array `to`, as the console has it.
+@overflow(wrap)
+fn vk_give(to: u64, from: u64, six: bool, x: i32, y: i32, w: i32, h: i32) needs { std.Unsafe } {
+    let p = from
+    for j in 0..h {
+        let line = to + ((y + j) * EFB_W + x).to_u64() * 4
+        for i in 0..w.to_u64() {
+            let q = ld32(p + i * 4)
+            st32(line + i * 4, if six { (q >> 2 & 63) << 18 | (q >> 10 & 63) << 12 | (q >> 18 & 63) << 6 | q >> 26 } else { (q & 255) << 16 | q & 0xFF00 | q >> 16 & 255 })
         }
+        p += w.to_u64() * 4
     }
 }
 

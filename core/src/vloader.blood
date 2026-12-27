@@ -1,0 +1,324 @@
+/// Machine code that decodes vertices, made for each format when it is first used, like Dolphin's
+/// VertexLoaderARM64. It reads `n` vertices as the game wrote them and packs what a table of attributes asks for
+/// into vertices of its own; `glvertex.blood` says how those look. Vertices whose position index is all ones
+/// are left out. The code knows everything but where the arrays are, and calls nothing.
+namespace gekko
+
+const SP_LOADERS: u64 = SP_DRAW + 0xFF8 // host address of the memory below, 0 until it is needed
+const SP_L_BYTES: u64 = 0x10_0000
+const SP_L_NEXT: u64 = 0 // offset of the first free byte of code
+const SP_L_COUNT: u64 = 8
+const SP_L_KEYS: u64 = 16 // keys, each followed by the offset of its code, or by 0 if there is none; placed by hash
+const SP_L_KEY: u64 = 640 // size, stride, indices, attributes, then those as SpAttr and the size of an array's entry
+const SP_L_MOST: u64 = 512
+const SP_L_CODE: u64 = SP_L_KEYS + SP_L_MOST * (SP_L_KEY + 8)
+
+// Registers: x0 vertex, x1 decoded vertex, w2 vertices left, x4 memory, w5 to w16 the arrays. These are free:
+const SP_LR: u32 = 17 // address of an attribute, then its value
+const SP_LS: u32 = 3
+const SP_LT: u32 = 19
+const SP_LU: u32 = 20
+// Loads and stores at any offset below 256.
+const SP_LDB: u32 = 0x3840_0000
+const SP_LDH: u32 = 0x7840_0000
+const SP_LDW: u32 = 0xB840_0000
+const SP_STB: u32 = 0x3800_0000
+const SP_STW: u32 = 0xB800_0000
+const SP_STX: u32 = 0xF800_0000
+const SP_LDVB: u32 = 0x3C40_0000
+const SP_LDVH: u32 = 0x7C40_0000
+const SP_LDVS: u32 = 0xBC40_0000
+const SP_LDVD: u32 = 0xFC40_0000
+const SP_STVS: u32 = 0xBC00_0000
+const SP_STVD: u32 = 0xFC00_0000
+const SP_STVQ: u32 = 0x3C80_0000
+
+@inline(always) @overflow(wrap)
+fn sp_w(mut p: u64, w: u32) needs { std.Unsafe } {
+    st32(p, w)
+    p += 4
+}
+@inline(always) fn sp_mem(mut p: u64, op: u32, t: u32, n: u32, at: u32) needs { std.Unsafe } { sp_w(mut p, op | at << 12 | n << 5 | t) }
+
+/// The code for vertices of `size` bytes with the matrix indices `lo` (bits 0-8), from which the `count`
+/// attributes at `attrs` go into vertices of `stride` bytes. The matrix indices go after the position.
+@overflow(wrap)
+fn sp_loader(c: Cpu, attrs: u64, count: u32, size: u32, stride: u32, lo: u32) -> u64 needs { std.Unsafe, Pool } {
+    let m = get64(c, SP_LOADERS)
+    if m == 0 {
+        m = Pool.sp_code_map(SP_L_BYTES)
+        if m == 0 { return 0 }
+        put64(c, SP_LOADERS, m)
+        Pool.sp_writable(1)
+        st64(m + SP_L_NEXT, SP_L_CODE)
+        Pool.sp_writable(0)
+    }
+    let key = [0u32; 160]
+    key[0] = size
+    key[1] = stride
+    key[2] = lo & 0x1FF
+    key[3] = count
+    for k in 0..count.to_u64() {
+        for i in 0..8u64 { key[4 + k * 9 + i] = ld32(attrs + k * 32 + i * 4) }
+        key[12 + k * 9] = cp(c, 0xB0 + sp_attr(attrs + k * 32).array) & 0xFF
+    }
+    let used = (4 + count * 9).to_u64()
+    let h: u64 = 0
+    for k in 0..used { h = stir(h, key[k].to_u64()) }
+    let e: u64 = 0
+    while true {
+        e = m + SP_L_KEYS + h % SP_L_MOST * (SP_L_KEY + 8)
+        if ld64(e + SP_L_KEY) == 0 { break }
+        let k: u64 = 0
+        while k < used && ld32(e + k * 4) == key[k] { k += 1 }
+        if k == used { return m + ld64(e + SP_L_KEY) }
+        h += 1
+    }
+    Pool.sp_writable(1)
+    let n = ld64(m + SP_L_COUNT)
+    if n > SP_L_MOST / 2 || ld64(m + SP_L_NEXT) > SP_L_BYTES - 0x2000 {
+        for k in 0..SP_L_MOST { st64(m + SP_L_KEYS + k * (SP_L_KEY + 8) + SP_L_KEY, 0) }
+        st64(m + SP_L_NEXT, SP_L_CODE)
+        n = 0
+    }
+    for k in 0..used { st32(e + k * 4, key[k]) }
+    st64(e + SP_L_KEY, ld64(m + SP_L_NEXT))
+    st64(m + SP_L_COUNT, n + 1)
+    let code = m + ld64(m + SP_L_NEXT)
+    let end = sp_l_make(c, code, attrs, count, size, stride, lo & 0x1FF)
+    st64(m + SP_L_NEXT, end - m + 15 & ~15)
+    Pool.sp_writable(0)
+    Pool.sp_flush(code, end - code)
+    code
+}
+
+/// Decodes `n` vertices at `p` to `to` with code from `sp_loader` and returns how many weren't left out.
+@inline(always) @overflow(wrap)
+fn sp_load(c: Cpu, code: u64, p: u64, n: u32, to: u64, stride: u32) -> u32 needs { std.Unsafe, Pool } {
+    if n == 0 { return 0 }
+    ((Pool.sp_decode(code, p, to, n, c.st + G_CP + 0xA0 * 4, c.mem) - to) / stride.to_u64()).to_u32()
+}
+
+@overflow(wrap)
+fn sp_l_make(c: Cpu, code: u64, attrs: u64, count: u32, size: u32, stride: u32, lo: u32) -> u64 needs { std.Unsafe } {
+    let p = code
+    sp_w(mut p, 0xA9BF_53F3) // stp x19, x20, [sp, #-16]!
+    for k in 0..count.to_u64() {
+        let a = sp_attr(attrs + k * 32)
+        if a.kind != 1 { sp_w(mut p, a64.ldr(5 + a.array, 3, a.array.to_u64() * 4)) }
+    }
+    let top = p
+    let skip: u64 = 0
+    if count == 0 { sp_l_indices(mut p, lo) }
+    for k in 0..count.to_u64() {
+        let a = sp_attr(attrs + k * 32)
+        let from: u32 = 0
+        let at = a.at
+        if a.kind != 1 {
+            from = SP_LR
+            at = a.skip
+            sp_mem(mut p, if a.kind == 2 { SP_LDB } else { SP_LDH }, SP_LR, 0, a.at)
+            if a.array == 0 {
+                sp_w(mut p, a64.movz(SP_LS, if a.kind == 2 { 0xFF } else { 0xFFFF }))
+                sp_w(mut p, a64.r3(a64.SUBS, a64.ZR, SP_LR, SP_LS))
+                skip = p
+                sp_w(mut p, a64.b_cond(a64.EQ))
+            }
+            if a.kind == 3 { sp_w(mut p, a64.r2(a64.REV16, SP_LR, SP_LR)) }
+            sp_w(mut p, a64.movz(SP_LS, cp(c, 0xB0 + a.array) & 0xFF))
+            sp_w(mut p, a64.r4(0x1B00_0000, SP_LR, SP_LR, SP_LS, 5 + a.array)) // madd
+            sp_w(mut p, a64.ANDI | (a64.bitmask(0x01FF_FFFF) ?? 0) | SP_LR << 5 | SP_LR)
+            sp_w(mut p, a64.r3(a64.ADD | a64.X, SP_LR, 4, SP_LR))
+        }
+        if a.format >= SP_COLOR { sp_l_color(mut p, a.format - SP_COLOR, from, at, a.to) } else { sp_l_numbers(mut p, a, from, at, stride) }
+        if k == 0 { sp_l_indices(mut p, lo) }
+    }
+    sp_w(mut p, a64.imm12(a64.ADDI | a64.X, 1, 1, stride))
+    if skip != 0 { st32(skip, a64.aim(ld32(skip), skip, p)) }
+    sp_w(mut p, a64.imm12(a64.ADDI | a64.X, 0, 0, size))
+    sp_w(mut p, a64.imm12(a64.SUBSI, 2, 2, 1))
+    sp_w(mut p, a64.aim(a64.b_cond(a64.NE), p, top))
+    sp_w(mut p, a64.mov(0, 1) | a64.X)
+    sp_w(mut p, 0xA8C1_53F3) // ldp x19, x20, [sp], #16
+    sp_w(mut p, a64.RET)
+    p
+}
+
+/// Nine bytes for the matrices the vertex chooses, and three of nothing.
+@overflow(wrap)
+fn sp_l_indices(mut p: u64, lo: u32) needs { std.Unsafe } {
+    if lo == 0 { return }
+    sp_mem(mut p, SP_STX, a64.ZR, 1, 12)
+    sp_mem(mut p, SP_STW, a64.ZR, 1, 20)
+    let at: u32 = 0
+    for k in 0..9u32 {
+        if (lo >> k & 1) == 0 { continue }
+        sp_mem(mut p, SP_LDB, SP_LR, 0, at)
+        sp_w(mut p, a64.ANDI | (a64.bitmask(63) ?? 0) | SP_LR << 5 | SP_LR)
+        sp_mem(mut p, SP_STB, SP_LR, 1, 12 + k)
+        at += 1
+    }
+}
+
+/// The numbers of attribute `a` at `at` from register `from`, up to three at a time in v0.
+@overflow(wrap)
+fn sp_l_numbers(mut p: u64, a: SpAttr, from: u32, at: u32, stride: u32) needs { std.Unsafe } {
+    let size = comp_size(a.format)
+    let k: u32 = 0
+    while k < a.n {
+        let n = std.num.min(a.n - k, 3)
+        let s = at + k * size
+        let o = a.to + k * 4
+        // Two of them, then the third in v1.
+        let pair = if size == 1 { SP_LDVH } else if size == 2 { SP_LDVS } else { SP_LDVD }
+        let one = if size == 1 { SP_LDVB } else if size == 2 { SP_LDVH } else { SP_LDVS }
+        sp_mem(mut p, if n == 1 { one } else { pair }, 0, from, s)
+        if n == 3 { sp_mem(mut p, one, 1, from, s + 2 * size) }
+        if size == 4 {
+            sp_w(mut p, 0x2E20_0800) // rev32 v0.8b, v0.8b
+            sp_mem(mut p, SP_STVD, 0, 1, o)
+            if n == 3 {
+                sp_w(mut p, 0x2E20_0821) // rev32 v1.8b, v1.8b
+                sp_mem(mut p, SP_STVS, 1, 1, o + 8)
+            }
+        } else {
+            if n == 3 { sp_w(mut p, if size == 1 { 0x6E05_0420 } else { 0x6E0A_0420 }) } // mov v0.b[2] or v0.h[2], v1
+            let unsigned = (1 - (a.format & 1)) << 29
+            if size == 2 { sp_w(mut p, 0x0E20_1800) } else { sp_w(mut p, 0x0F08_A400 | unsigned) } // rev16 v0.8b; sxtl v0.8h
+            sp_w(mut p, 0x0F10_A400 | unsigned) // sxtl v0.4s, v0.4h
+            // scvtf v0.4s, v0.4s, with as many bits after the point as the scale says
+            let bits = 127 - (a.scale.to_bits() >> 23)
+            sp_w(mut p, if bits == 0 { 0x4E21_D800 } else { 0x4F00_E400 | (64 - bits) << 16 })
+            if n < 3 {
+                sp_mem(mut p, SP_STVD, 0, 1, o)
+            } else if o + 16 <= stride {
+                sp_mem(mut p, SP_STVQ, 0, 1, o) // what follows is written later
+            } else {
+                sp_mem(mut p, SP_STVD, 0, 1, o)
+                sp_w(mut p, 0x5E14_0401) // mov s1, v0.s[2]
+                sp_mem(mut p, SP_STVS, 1, 1, o + 8)
+            }
+        }
+        k += 3
+    }
+    // Positions of two numbers lie in a plane.
+    if a.array == 0 && a.n == 2 { sp_mem(mut p, SP_STW, a64.ZR, 1, a.to + 8) }
+}
+
+/// The colour in format `f` at `at` from register `from`, as bytes r, g, b, a.
+@overflow(wrap)
+fn sp_l_color(mut p: u64, f: u32, from: u32, at: u32, to: u32) needs { std.Unsafe } {
+    match f {
+        0 | 3 => {
+            sp_mem(mut p, SP_LDH, SP_LR, from, at)
+            sp_w(mut p, a64.r2(a64.REV16, SP_LR, SP_LR))
+            sp_w(mut p, 0x52BF_E000 | SP_LS) // mov w3, #0xff000000
+            if f == 0 {
+                sp_l_part(mut p, 11, 5, 0)
+                sp_l_part(mut p, 5, 6, 8)
+                sp_l_part(mut p, 0, 5, 16)
+            } else {
+                for k in 0..4u32 { sp_l_part(mut p, 12 - k * 4, 4, k * 8) }
+            }
+        }
+        1 | 2 => {
+            sp_mem(mut p, SP_LDB, SP_LS, from, at + 2)
+            sp_mem(mut p, SP_LDH, SP_LR, from, at)
+            sp_w(mut p, a64.r3(a64.ORR | 16 << 10, SP_LS, SP_LR, SP_LS))
+            sp_w(mut p, a64.ORRI | (a64.bitmask(0xFF00_0000) ?? 0) | SP_LS << 5 | SP_LS)
+        }
+        4 => {
+            sp_mem(mut p, SP_LDB, SP_LS, from, at + 2)
+            sp_mem(mut p, SP_LDH, SP_LR, from, at)
+            sp_w(mut p, a64.r2(a64.REV16, SP_LR, SP_LR))
+            sp_w(mut p, a64.r3(a64.ORR | 8 << 10, SP_LR, SP_LS, SP_LR))
+            for k in 0..4u32 { sp_l_part(mut p, 18 - k * 6, 6, k * 8) }
+        }
+        _ => sp_mem(mut p, SP_LDW, SP_LS, from, at),
+    }
+    sp_mem(mut p, SP_STW, SP_LS, 1, to)
+}
+/// Widens the `n` bits at `at` of the value to eight, repeating the top ones, and puts them at `to`.
+@overflow(wrap)
+fn sp_l_part(mut p: u64, at: u32, n: u32, to: u32) needs { std.Unsafe } {
+    sp_w(mut p, a64.ubfm(SP_LT, SP_LR, at, at + n - 1))
+    sp_w(mut p, a64.ubfm(SP_LU, SP_LT, 24 + n, 23 + n)) // lsl by 8 - n
+    sp_w(mut p, a64.r3(a64.ORR | 1 << 22 | (2 * n - 8) << 10, SP_LU, SP_LU, SP_LT))
+    sp_w(mut p, a64.bfm(SP_LS, SP_LU, 32 - to & 31, 7))
+}
+
+// ---- Check ----------------------------------------------------------------------------------------
+
+/// Compares it with `gl_unpack` on `rounds` random formats with random vertices. Returns how many vertices were compared.
+@overflow(wrap)
+pub fn sp_loader_check(c: Cpu, rounds: u64, seed: u64) -> Option<u64> needs { std.Unsafe, std.sys.Stdio, Pool } {
+    let r = Rng { s: seed * 0x9E37_79B9_7F4A_7C15 | 1 }
+    let data = c.mem + 0x20_0000
+    // Out of reach of the largest index.
+    let table = c.mem + 0x150_0000
+    let ours = c.mem + 0x151_0000
+    let slow = c.mem + 0x153_0000
+    let kept = c.mem + 0x155_0000
+    let total: u64 = 0
+    for k in 0..0x4_0000u64 { st32(data + k * 4, next(mut r)) }
+    for round in 0..rounds {
+        let vat = pick(mut r, 8)
+        let lo = next(mut r) & 0x1_FFFF
+        if pick(mut r, 2) == 0 { lo &= ~0x1FF }
+        if (lo & 0x600) == 0 { lo |= 0x200 << pick(mut r, 2) }
+        put(c, G_CP + 0x50 * 4, lo)
+        put(c, G_CP + 0x60 * 4, next(mut r) & next(mut r) & 0xFFFF)
+        for k in [0x70u64, 0x80, 0x90] { put(c, G_CP + (k + vat.to_u64()) * 4, next(mut r)) }
+        // Arrays start anywhere in the data; what is above the address doesn't count.
+        for k in 0..12u64 {
+            put(c, G_CP + (0xA0 + k) * 4, 0x20_0000 + pick(mut r, 0x8_0000) | next(mut r) & 0xFE00_0000)
+            put(c, G_CP + (0xB0 + k) * 4, pick(mut r, 0x100) >> pick(mut r, 8))
+        }
+        sp_stale(c)
+        let size = vertex_size(c, vat)
+        let plan = sp_plan(c, vat)
+        let count: u32 = 0
+        let stride: u32 = 12 + (if (lo & 0x1FF) != 0 { 12 } else { 0 })
+        for k in 0..ld32(plan + SP_COUNT) {
+            let a = sp_attr(plan + SP_ATTRS + k.to_u64() * 32)
+            if a.array != 0 && pick(mut r, 4) == 0 { continue }
+            if a.n == 9 && pick(mut r, 2) == 0 { a.n = 3 }
+            a.to = if a.array == 0 { 0 } else { stride }
+            std.ffi.MutPtr.from_raw<SpAttr>(table + count.to_u64() * 32).write(a)
+            count += 1
+            if a.array != 0 { stride += if a.format >= SP_COLOR { 4 } else { std.num.max(a.n, 2) * 4 } }
+        }
+        let n = 1 + pick(mut r, 40)
+        let from = data + pick(mut r, 0xE_0000).to_u64()
+        // Some vertices to leave out.
+        let position = sp_attr(table)
+        if position.kind != 1 {
+            for i in 0..n { if pick(mut r, 6) == 0 { st16(from + (i * size + position.at).to_u64(), 0xFFFF) } }
+        }
+        for k in 0..0x800u64 {
+            st64(ours + k * 8, 0x5555_5555_5555_5555)
+            st64(slow + k * 8, 0x5555_5555_5555_5555)
+        }
+        let code = sp_loader(c, table, count, size, stride, lo)
+        if code == 0 { return .None }
+        let a = sp_load(c, code, from, n, ours, stride)
+        let b = gl_unpack(c, table, count, lo & 0x1FF, from, n, size, slow, stride, kept)
+        let bad = a != b
+        // One vertex more, to see that nothing is written past the end. The slow way makes NaNs quiet.
+        for k in 0..((a + 1) * stride / 4).to_u64() {
+            let x = ld32(ours + k * 4)
+            let y = ld32(slow + k * 4)
+            if (x & 0x7F80_0000) == 0x7F80_0000 && (x & 0x7F_FFFF) != 0 && x != y { x |= 0x40_0000 }
+            if x != y && !bad {
+                std.sys.Stdio.eprintln("word $k of a vertex of $stride bytes: ${hex(x.to_u64())} and ${hex(y.to_u64())}")
+                bad = true
+            }
+        }
+        if bad {
+            std.sys.Stdio.eprintln("round $round: ${a} and $b of $n vertices, vcd ${hex(lo.to_u64())} ${hex(cp(c, 0x60).to_u64())} vat ${hex(cp(c, 0x70 + vat).to_u64())} ${hex(cp(c, 0x80 + vat).to_u64())} ${hex(cp(c, 0x90 + vat).to_u64())}")
+            return .None
+        }
+        total += a.to_u64()
+    }
+    .Some(total)
+}

@@ -255,6 +255,16 @@ if sys.platform == 'darwin':
         near_dolphin = sum(got.get(k) in (sw[k], metal[k]) for k in sw)
         report('framebuffer access, ' + r, len(sw) == 236 and not bad and near_dolphin == 222, f"{len(bad)} differ from the software renderer {bad[:6]}, {near_dolphin} are one of Dolphin's answers")
 
+# Reads between draws, copies, clears and writes in random order. Metal and Vulkan ask for squares before the game reads
+# them, which must not show. OpenGL doesn't, and its fast mode rounds depths differently.
+# Nothing here covers part of a pixel, so antialiasing must not show either.
+def reads(how): return bench(run('--fields', 2000, '--renderer', *how.split(), dol('peektest.dol')))
+want = reads('software')
+for r in ['gl', 'vulkan-fast', 'vulkan-fast --msaa 4'] + (['metal', 'metal-fast', 'metal-fast --msaa 4'] if sys.platform == 'darwin' else []):
+    got = reads(r)
+    bad = [k for k in want if want[k] != got.get(k)]
+    report('framebuffer read ahead of time, ' + r, len(want) == 256 and not bad, f'{len(want)} results, {len(bad)} differ from the software renderer {bad[:6]}')
+
 # Every scene of the graphics test drawn by both renderers and compared at each copy, five to a scene. A scene
 # is close if under 1% of the pixels are more than 8 of 255 off, and 256 steps in depth. Bit 0 of the note
 # marks programs using what the pixel drawn before left behind, bit 1 mipmaps after those of one pixel: a GPU
@@ -384,6 +394,8 @@ t = run('--lockstep', 100000, dol('bench.dol'))
 report('translator against interpreter', 'ok' in t.lower() and 'mismatch' not in t.lower(), t.strip().splitlines()[-1][:120])
 t = run('--fuzz', 1000, 7, dol('bench.dol'))
 report('random instructions', 'fuzz ok' in t, t.strip().splitlines()[-1][:120])
+t = run('--fuzz-vertices', 20000, 3, dol('bench.dol'))
+report('random vertices', 'fuzz ok' in t, t.strip().splitlines()[-1][:120])
 t = run('--cheats', dol('pgtest.ini'), '--fuzz', 3000, 7, dol('bench.dol'))
 report('random instructions, FPSCR in full', 'fuzz ok' in t, t.strip().splitlines()[-1][:120])
 t = run('--mmu', '--fuzz', 10000, 5, dol('bench.dol'))

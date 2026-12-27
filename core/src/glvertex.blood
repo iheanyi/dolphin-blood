@@ -25,6 +25,7 @@ const GL_LASTO: u64 = 0xB0
 const GL_LASTX: u64 = 0xE8 // i32 x 2: the offset of its scissor rectangle, which may have wrapped around
 const GL_LASTC: u64 = 0xB8 // what it culls, as in the register
 const GL_FROZEN: u64 = 0xBC // zfreeze has been used, so every batch has to leave its slope
+const GL_CODE: u64 = 0xF0 // u64 host address of the code from `vloader.blood` for GL_ATTR, or 0
 const GL_WHY: u64 = 0xC0 // u32 x 9: draws by what `gl_why` says
 const GL_CROWDED: u64 = 0xE4 // the vertex has more parts than programs are sure to have inputs for, or PG_NO_COLOR
 const GL_FORM: u64 = 0x4000 // the key's words from GLK_VERT on, for the current registers
@@ -106,7 +107,7 @@ fn gl_stride(l: u32) -> u32 {
 /// Works out the key's words about vertices and where in a decoded vertex each attribute goes. `sp_setup` has
 /// worked out what is needed.
 @overflow(wrap)
-fn gl_form(c: Cpu, g: u64, vat: u32) needs { std.Unsafe } {
+fn gl_form(c: Cpu, g: u64, vat: u32) needs { std.Unsafe, Pool } {
     st32(g + GL_FORMED, 1)
     st32(g + GL_MOVED, 1)
     st32(g + GL_FRESH, 1)
@@ -214,7 +215,10 @@ fn gl_form(c: Cpu, g: u64, vat: u32) needs { std.Unsafe } {
         count += 1
     }
     st32(g + GL_ATTRS, count)
+    st64(g + GL_CODE, sp_loader(c, g + GL_ATTR, count, vertex_size(c, vat), gl_stride(w), gl_own(c, w)))
 }
+/// Which matrix indices the vertices of layout `l` get, as bits 0-8.
+@inline(always) fn gl_own(c: Cpu, l: u32) -> u32 needs { std.Unsafe } { if (l & GLV_IDX) != 0 { cp(c, 0x50) & 0x1FF } else { 0 } }
 
 /// Where the program's numbers are, as vectors of four; NONE for what it doesn't look at.
 @derive(Copy) struct GlSlots { place: u32, every: u32, turns: u32, turn: u32, still: u32, chan: [u32; 2], lights: u32, mask: u32, tex: [u32; 8], post: [u32; 8], size: u32, n: u32 }
@@ -450,32 +454,17 @@ fn gl_vertices(c: Cpu, prim: u32, vat: u32, p: u64, n: u32, size: u32) -> bool n
     gl_join(c, g, 1)
     // Before `raster_in` draws into the arrays too, if it does.
     if ld32(g + GL_OWNER) == 0 { gl_ready(c, gl_get(g + GL_REC, GLR_SIX)) }
-    let from = p
-    let count = n
-    let position = sp_attr(g + GL_ATTR)
-    if position.kind != 1 {
-        let gone = false
-        for i in 0..n { gone = gone || gl_skipped(p + (i * size).to_u64(), position) }
-        if gone {
-            count = 0
-            for i in 0..n {
-                let s = p + (i * size).to_u64()
-                if gl_skipped(s, position) { continue }
-                blit(g + GL_KEPT + (count * size).to_u64(), s, size)
-                count += 1
-            }
-            from = g + GL_KEPT
-        }
-    }
-    if count < 3 { return true }
+    // Less than a triangle must not touch the last batch, see `gl_settle`.
+    if !gl_enough(p, sp_attr(g + GL_ATTR), n, size) { return true }
     let stride = ld32(g + GL_STRIDE)
-    if (ld32(g + GL_COUNT) + count) * stride > GL_ROOM || ld32(g + GL_COUNT) + count > 0xFFFF || ld32(g + GL_INDICES) + count * 3 > GL_INDEX_ROOM { gl_flush(c) }
+    if (ld32(g + GL_COUNT) + n) * stride > GL_ROOM || ld32(g + GL_COUNT) + n > 0xFFFF || ld32(g + GL_INDICES) + n * 3 > GL_INDEX_ROOM { gl_flush(c) }
     let first = ld32(g + GL_COUNT)
     let to = g + GL_VERTS + (first * stride).to_u64()
-    if (gl_get(g + GL_REC, GLR_LAYOUT) & GLV_IDX) != 0 { gl_indices(c, from, count, size, to + 12, stride) }
-    for k in 0..ld32(g + GL_ATTRS).to_u64() {
-        let a = sp_attr(g + GL_ATTR + k * 32)
-        gl_decode(c, a, from + a.at.to_u64(), count, size.to_u64(), to + a.to.to_u64(), stride.to_u64())
+    let code = ld64(g + GL_CODE)
+    let count = if code != 0 {
+        sp_load(c, code, p, n, to, stride)
+    } else {
+        gl_unpack(c, g + GL_ATTR, ld32(g + GL_ATTRS), gl_own(c, gl_get(g + GL_REC, GLR_LAYOUT)), p, n, size, to, stride, g + GL_KEPT)
     }
     st32(g + GL_COUNT, first + count)
     st32(g + GL_INDICES, gl_assemble(g + GL_INDEX, ld32(g + GL_INDICES), prim, first, count))
@@ -491,6 +480,18 @@ fn gl_vertices(c: Cpu, prim: u32, vat: u32, p: u64, n: u32, size: u32) -> bool n
 fn gl_skipped(p: u64, a: SpAttr) -> bool needs { std.Unsafe } {
     let s = p + a.at.to_u64()
     if a.kind == 2 { ld8(s) == 0xFF } else { ld16(s) == 0xFFFF }
+}
+
+/// Whether at least three of `n` vertices aren't left out.
+@inline(always) @overflow(wrap)
+fn gl_enough(p: u64, a: SpAttr, n: u32, size: u32) -> bool needs { std.Unsafe } {
+    let kept: u32 = 0
+    let i: u32 = 0
+    while i < n && kept < 3 {
+        if a.kind == 1 || !gl_skipped(p + (i * size).to_u64(), a) { kept += 1 }
+        i += 1
+    }
+    kept == 3
 }
 
 /// Turns a primitive into triangles, in the order `draw` makes them. Returns how many indices there are then.
@@ -539,6 +540,35 @@ fn gl_corners(mut o: u64, a: u32, b: u32, d: u32) needs { std.Unsafe } {
 }
 
 // ---- Decoding -------------------------------------------------------------------------------------
+
+/// What code from `sp_loader` does, for where there can't be any and to check it. `kept` has room for the
+/// vertices without those left out.
+@overflow(wrap)
+fn gl_unpack(c: Cpu, attrs: u64, many: u32, own: u32, p: u64, n: u32, size: u32, to: u64, stride: u32, kept: u64) -> u32 needs { std.Unsafe } {
+    let from = p
+    let count = n
+    let position = sp_attr(attrs)
+    if position.kind != 1 {
+        let gone = false
+        for i in 0..n { gone = gone || gl_skipped(p + (i * size).to_u64(), position) }
+        if gone {
+            count = 0
+            for i in 0..n {
+                let s = p + (i * size).to_u64()
+                if gl_skipped(s, position) { continue }
+                blit(kept + (count * size).to_u64(), s, size)
+                count += 1
+            }
+            from = kept
+        }
+    }
+    if own != 0 { gl_indices(c, from, count, size, to + 12, stride) }
+    for k in 0..many.to_u64() {
+        let a = sp_attr(attrs + k * 32)
+        gl_decode(c, a, from + a.at.to_u64(), count, size.to_u64(), to + a.to.to_u64(), stride.to_u64())
+    }
+    count
+}
 
 /// The matrices each vertex chooses: for its position and for eight coordinates.
 @overflow(wrap)
