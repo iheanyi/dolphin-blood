@@ -324,6 +324,7 @@ fn sp_setup(c: Cpu, vat: u32) needs { std.Unsafe } {
     put(c, SP_FORM, 1)
     put(c, SP_VAT, vat)
     put(c, SP_MATRICES, 0)
+    gl_unform(c)
     sp_defaults(c)
     let need = sp_needs(c)
     put(c, SP_NEED, need)
@@ -699,6 +700,12 @@ pub fn draw(c: Cpu, prim: u32, vat: u32, p: u64, n: u32, size: u32) needs { std.
     let nk = cp(c, 0x50) >> 11 & 3
     let m: u32 = 0 // vertices that weren't skipped
     if get(c, SP_FORM) == 0 || get(c, SP_VAT) != vat { sp_setup(c, vat) }
+    // The GPU may do all of the below. When comparing it is done here as well.
+    if gl_on(c) && gl_vertices(c, prim, vat, p, n, size) && gl_alone(c) {
+        if nk != 0 { save_normals(c, vat, p + ((n - 1) * size).to_u64()) }
+        gpu_kick(c)
+        return
+    }
     if get(c, SP_MATRICES) == 0 { sp_matrices(c) }
     if (bp(c, 0) >> 19 & 1) != 0 { sp_settle(c) }
     let lo = cp(c, 0x50)

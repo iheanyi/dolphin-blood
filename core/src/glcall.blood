@@ -79,7 +79,9 @@ const GLX_TEXTURE_BARRIER: u64 = 528
 const GLX_GET_BINARY: u64 = 536
 const GLX_BINARY: u64 = 544
 const GLX_PROGRAM_PARAMETER: u64 = 552
-const GLX_NAMES: [(u64, str); 70] = [
+const GLX_CULL_FACE: u64 = 560
+const GLX_ELEMENTS: u64 = 568
+const GLX_NAMES: [(u64, str); 72] = [
     (GLX_ACTIVE_TEXTURE, "ActiveTexture"), (GLX_ATTACH_SHADER, "AttachShader"), (GLX_BEGIN_QUERY, "BeginQuery"),
     (GLX_BIND_BUFFER, "BindBuffer"), (GLX_BIND_BUFFER_RANGE, "BindBufferRange"), (GLX_BIND_FRAMEBUFFER, "BindFramebuffer"),
     (GLX_BIND_SAMPLER, "BindSampler"), (GLX_BIND_TEXTURE, "BindTexture"), (GLX_BIND_VERTEX_ARRAY, "BindVertexArray"),
@@ -103,6 +105,7 @@ const GLX_NAMES: [(u64, str); 70] = [
     (GLX_UNMAP_BUFFER, "UnmapBuffer"), (GLX_USE_PROGRAM, "UseProgram"), (GLX_ATTRIBUTE, "VertexAttribPointer"),
     (GLX_VIEWPORT, "Viewport"), (GLX_LOGIC_OP, "LogicOp"), (GLX_TEXTURE_BARRIER, "TextureBarrierNV"),
     (GLX_GET_BINARY, "GetProgramBinary"), (GLX_BINARY, "ProgramBinary"), (GLX_PROGRAM_PARAMETER, "ProgramParameteri"),
+    (GLX_CULL_FACE, "CullFace"), (GLX_ELEMENTS, "DrawElementsBaseVertex"),
 ]
 // EGL: the same, found by `glx_open_egl`.
 const GLX_EGL: u64 = 0x240
@@ -248,6 +251,8 @@ fn glx_find_all(d: u64) -> bool needs { std.Unsafe, Pool } {
         }
         st64(d + n.0, p)
     }
+    // Part of OpenGL ES only since 3.2.
+    for name in ["EXT", "OES"] { if ld64(d + GLX_ELEMENTS) == 0 { st64(d + GLX_ELEMENTS, glx_find(d, "glDrawElementsBaseVertex$name")) } }
     true
 }
 @overflow(wrap)

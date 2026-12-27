@@ -502,6 +502,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             } }
             gpu_finish(c)
             if hash { std.sys.Stdio.eprintln("gpu draws ${get(c, G_DRAWS)} pixels ${get(c, G_PERF + 16)}") }
+            if hash && gl_on(c) { std.sys.Stdio.eprintln(gl_report(c)) }
             if hash { std.sys.Stdio.eprintln("state ${state_hash(c)}") }
             let ms = (std.perf.now_ns() - t0) / 1_000_000
             std.sys.Stdio.eprintln("ran ${cycles(c) / 1_000_000}M cycles in $ms ms, ${get(c, H_FRAMES)} fields, pc ${get(c, O_PC)}")

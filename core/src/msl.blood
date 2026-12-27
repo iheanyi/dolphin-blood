@@ -34,6 +34,7 @@ struct Set{ivec4 a,b;vec4 c;};
 /// The names, and the vertex function of key `k`: positions are in pixels of the console with the top row first.
 @overflow(wrap)
 fn mtl_vertex(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
+    if gl_hard_key(k) { return mtl_vertex_hard(k) }
     let b = gl_text()
     let gen = gl_get(k, GLK_GEN)
     let nt = gen & 15
@@ -54,6 +55,51 @@ fn mtl_vertex(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
         let q = 3 + nc * 4 + i * 3
         b.push_str("o.V$i=vec3(f[$q],f[${q + 1}],f[${q + 2}]);")
     }
+    b.push_str("return o;}\n")
+    b
+}
+
+/// As `mtl_vertex`, for vertices the program transforms: see `gl_vertex_body`.
+@overflow(wrap)
+fn mtl_vertex_hard(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
+    let b = gl_text()
+    let gen = gl_get(k, GLK_GEN)
+    let w = gl_get(k, GLK_VERT)
+    b.push_str(MSL_NAMES)
+    b.push_str("static inline $GL_WHOLE")
+    let across = gl_text()
+    for v in gl_varyings(k) { across.push_str("${v.kind} ${v.name};") }
+    b.push_str("struct V{vec4 P [[position,invariant]];")
+    b.push_bytes(across.view_of())
+    b.push_str("};\nstruct Clipped{vec4 P [[position,invariant]];")
+    b.push_bytes(across.view_of())
+    b.push_str("float clip [[clip_distance]] [2];};\nvertex Clipped v(uint id [[vertex_id]],device const uint* words [[buffer(0)]],constant vec2& at [[buffer(1)]],constant vec4* X [[buffer(2)]]){\n")
+    b.push_str("device const uint* W=words+id*${gl_stride(w) / 4};device const float* F=(device const float*)W;const float part=1.0/${std.num.max(gl_get(k, GLK_FLAGS) >> 8, 1)}.0;vec3 p=vec3(F[0],F[1],F[2]);\n")
+    gl_vertex_names(mut b, k)
+    let at: u32 = 3
+    if (w & GLV_IDX) != 0 {
+        b.push_str("float m[9];for(int j=0;j<9;j++)m[j]=float(W[3+j/4]>>(j%4*8)&255);\n")
+        at += 3
+    }
+    for i in 0..3u32 {
+        if (w & (if i == 0 { GLV_NORMAL } else { GLV_TANGENTS })) == 0 { continue }
+        b.push_str("n$i=vec3(F[$at],F[${at + 1}],F[${at + 2}]);")
+        at += 3
+    }
+    for i in 0..2u32 {
+        if (w & GLV_COLOR << i) == 0 { continue }
+        b.push_str("vec4 c$i=vec4(uvec4(W[$at],W[$at]>>8,W[$at]>>16,W[$at]>>24)&255);")
+        at += 1
+    }
+    for i in 0..8u32 {
+        if (w & GLV_COORD << i) == 0 { continue }
+        b.push_str("vec2 t$i=vec2(F[$at],F[${at + 1}]);")
+        at += 2
+    }
+    b.push_str("\n")
+    b.push_bytes(gl_vertex_body(k).view_of())
+    b.push_str("Clipped o;o.P=vec4(P.x*(2.0/640.0)-P.w,P.w-P.y*(2.0/528.0),P.z/16777216.0,P.w);o.clip[0]=near;o.clip[1]=far;\n")
+    for v in gl_varyings(k) { b.push_str("o.${v.name}=${v.name};") }
     b.push_str("return o;}\n")
     b
 }
@@ -86,9 +132,12 @@ fn mtl_finish_text(mut b: std.bytes.Bytes, k: u64) needs { std.Unsafe } {
         set.push_str("p.s$n.t=t$n;p.s$n.s=${if fast { "z$n" } else { "plain" }};")
     }
     b.push_str("){\nPixel p;p.I=u.I;p.K=u.K;p.L=u.L;p.N=u.N;p.G=u.G;p.F=u.F;p.Q=u.Q;p.M=u.M;p.T=u.T;\n")
-    b.push_str("p.at=vec4(0.0,0.0,1.0/${std.num.max(flags >> 8, 1)}.0,0.0);p.gl_FragCoord=i.P;p.o=o;p.vz=i.vz;p.gl_FragDepth=0.0;p.mark=${if boxed { "mark" } else { "0.0" }};\n")
-    for n in 0..gen >> 4 & 15 { b.push_str("p.C$n=i.C$n;") }
-    for n in 0..gen & 15 { b.push_str("p.V$n=i.V$n;") }
+    b.push_str("p.at=vec4(0.0,0.0,1.0/${std.num.max(flags >> 8, 1)}.0,0.0);p.gl_FragCoord=i.P;p.o=o;p.gl_FragDepth=0.0;p.mark=${if boxed { "mark" } else { "0.0" }};\n")
+    if gl_hard_key(k) { b.push_bytes(gl_pixel_start(k, "i.", "p.", "i.P", "dfdx", "dfdy").view_of()) } else {
+        b.push_str("p.vz=i.vz;")
+        for n in 0..gen >> 4 & 15 { b.push_str("p.C$n=i.C$n;") }
+        for n in 0..gen & 15 { b.push_str("p.V$n=i.V$n;") }
+    }
     b.push_bytes(set.view_of())
     b.push_str("p.go();\nOut r;r.o=p.o;${if boxed { "r.mark=p.mark;" } else { "" }}${if depth { "r.z=p.gl_FragDepth;" } else { "" }}return r;}\n")
 }
