@@ -83,7 +83,9 @@ enum Far {
     Floats { site: u64, back: u64, pc: u32, v: u32, pair: bool, flush: bool },
     /// Whole-instruction fallback for float accesses to devices, and in MMU mode for all accesses.
     Interp { site: u64, back: u64, pc: u32, inst: u32, forms: [u8; 32], after: u8 },
-    /// The same for an instruction with several sites.
+    /// Makes a paired multiply-add in v0 that is halfway between two singles round the right way.
+    Halfway { site: u64, back: u64, pc: u32, inst: u32, forms: [u8; 32] },
+    /// The same as `Interp` for an instruction with several sites.
     Interps { sites: Vec<u64>, back: u64, pc: u32, inst: u32, forms: [u8; 32], after: u8 },
     /// The interpreter raised an exception: leaves through the address in NPC.
     Leave { site: u64, n: u32, forms: [u8; 32] },
@@ -915,11 +917,10 @@ fn paired(mut j: Jit, pc: u32, i: u32) -> bool needs { std.Unsafe } {
     true
 }
 
-/// `paired` for the arithmetic opcodes when an input may not be a pair of singles.
-fn sp_pair_doubles(mut j: Jit, pc: u32, i: u32, op: u32) needs { std.Unsafe } {
-    let d = i >> 21 & 31
+/// Puts the inputs frA, frC and frB of a paired instruction, as pairs of doubles, in the registers returned; v1 to
+/// v3 take those that aren't in one already.
+fn sp_pair_inputs(mut j: Jit, i: u32, op: u32) -> (u32, u32, u32) needs { std.Unsafe } {
     let m = i >> 6 & 31
-    let forms = j.forms
     let vm: u32 = 3
     if op != 18 && op != 20 && op != 21 {
         vm = sp_qsrc(mut j, m, 3)
@@ -936,6 +937,21 @@ fn sp_pair_doubles(mut j: Jit, pc: u32, i: u32, op: u32) needs { std.Unsafe } {
     }
     let va = sp_qsrc(mut j, i >> 16 & 31, 1)
     let vb = if op == 25 || op == 12 || op == 13 { 2 } else { sp_qsrc(mut j, i >> 11 & 31, 2) }
+    (va, vm, vb)
+}
+/// Sets the halves of v1 where v0 is halfway between two singles. Uses v2.
+fn sp_halfway(mut j: Jit) needs { std.Unsafe } {
+    e(mut j, a64.shl_2d(1, 0, 35))
+    e(mut j, 0x6F04_E402) // movi v2.2d, #0xff00000000000000
+    e(mut j, a64.shl_2d(2, 2, 7))
+    e(mut j, 0x6EE2_8C21) // cmeq v1.2d, v1.2d, v2.2d
+}
+
+/// `paired` for the arithmetic opcodes when an input may not be a pair of singles.
+fn sp_pair_doubles(mut j: Jit, pc: u32, i: u32, op: u32) needs { std.Unsafe } {
+    let d = i >> 21 & 31
+    let forms = j.forms
+    let (va, vm, vb) = sp_pair_inputs(mut j, i, op)
     let site: u64 = 0
     match op {
         18 => e(mut j, a64.r3(a64.FDIV_2D, 0, va, vb)),
@@ -964,10 +980,7 @@ fn sp_pair_doubles(mut j: Jit, pc: u32, i: u32, op: u32) needs { std.Unsafe } {
             e(mut j, a64.r3(a64.FMLA_2D, 0, va, vm))
             if op >= 30 { e(mut j, a64.r2(a64.FNEG_2D, 0, 0)) }
             // As in `scalar_arith`, a result halfway between two singles needs more care.
-            e(mut j, a64.shl_2d(1, 0, 35))
-            e(mut j, 0x6F04_E402) // movi v2.2d, #0xff00000000000000
-            e(mut j, a64.shl_2d(2, 2, 7))
-            e(mut j, 0x6EE2_8C21) // cmeq v1.2d, v1.2d, v2.2d
+            sp_halfway(mut j)
             e(mut j, 0x6EA1_A421) // umaxp v1.4s, v1.4s, v1.4s
             e(mut j, a64.r2(a64.FMOV_XD, 0, 1))
             site = hole(mut j, a64.cbnz(0) | a64.X)
@@ -975,7 +988,47 @@ fn sp_pair_doubles(mut j: Jit, pc: u32, i: u32, op: u32) needs { std.Unsafe } {
     }
     e(mut j, a64.r2(a64.FCVTN, sp_fdst(d), 0))
     sp_put_singles(mut j, d, sp_fdst(d), FS)
-    if site != 0 { j.far.push(.Interp { site, back: j.p, pc, inst: i, forms, after: FS }) }
+    if site != 0 { j.far.push(.Halfway { site, back: j.p, pc, inst: i, forms }) }
+}
+
+/// Moves the halves of v0 that are halfway between two singles towards the exact result by one bit, like `madd`
+/// in `fp.blood`, and goes on at `on`. NaNs are for the interpreter, which goes on at `back`. Host flags stay.
+fn sp_nudge(mut j: Jit, pc: u32, i: u32, on: u64, back: u64) needs { std.Unsafe } {
+    let op = i >> 1 & 31
+    if op >= 30 { e(mut j, a64.r2(a64.FNEG_2D, 0, 0)) }
+    let (va, vm, vb) = sp_pair_inputs(mut j, i, op)
+    if va != 1 { e(mut j, a64.mov_v(1, va)) }
+    if vm != 3 { e(mut j, a64.mov_v(3, vm)) }
+    if op == 28 || op == 30 { e(mut j, a64.r2(a64.FNEG_2D, 2, vb)) } else if vb != 2 { e(mut j, a64.mov_v(2, vb)) }
+    for k in 0..2u32 { e(mut j, a64.str_q(4 + k, ST, SP_O_SPARE + (k * 16).to_u64())) }
+    // v4 = what rounding lost.
+    e(mut j, a64.r3(a64.FSUB_2D, 4, 2, 0))
+    e(mut j, a64.r3(a64.FADD_2D, 5, 0, 4))
+    e(mut j, a64.r3(a64.FSUB_2D, 5, 2, 5))
+    e(mut j, a64.r3(a64.FMLA_2D, 4, 1, 3))
+    e(mut j, a64.r3(a64.FADD_2D, 4, 4, 5))
+    e(mut j, a64.r3(0x4E60_E400, 5, 4, 4)) // fcmeq: not a NaN
+    e(mut j, a64.r3(0x6EA0_AC00, 5, 5, 5)) // uminp v5.4s
+    e(mut j, a64.r2(a64.FMOV_XD, 0, 5))
+    e(mut j, a64.r3(a64.ORN | a64.X, 0, a64.ZR, 0))
+    let odd = hole(mut j, a64.cbnz(0) | a64.X)
+    // One up if it has the sign of the result, else one down.
+    sp_halfway(mut j)
+    e(mut j, a64.r2(0x4EE0_D800, 5, 4)) // fcmeq v5.2d, v4.2d, #0.0
+    e(mut j, a64.r3(0x4E60_1C00, 1, 1, 5)) // bic
+    e(mut j, a64.r3(0x6E20_1C00, 4, 4, 0)) // eor
+    e(mut j, a64.r2(0x4F41_0400, 4, 4)) // sshr v4.2d, v4.2d, #63
+    e(mut j, a64.r3(0x4E20_1C00, 5, 1, 4)) // and
+    e(mut j, a64.r3(0x4E60_1C00, 1, 1, 4))
+    e(mut j, a64.r3(0x4EE0_8400, 0, 0, 5)) // add
+    e(mut j, a64.r3(0x6EE0_8400, 0, 0, 1)) // sub
+    for k in 0..2u32 { e(mut j, a64.ldr_q(4 + k, ST, SP_O_SPARE + (k * 16).to_u64())) }
+    if op >= 30 { e(mut j, a64.r2(a64.FNEG_2D, 0, 0)) }
+    go(mut j, a64.B, on)
+    patch(odd, j.p)
+    for k in 0..2u32 { e(mut j, a64.ldr_q(4 + k, ST, SP_O_SPARE + (k * 16).to_u64())) }
+    fallback(mut j, pc, i, FS)
+    go(mut j, a64.B, back)
 }
 
 /// Moves, sign changes and shuffles of opcode 4, which don't round.
@@ -1449,6 +1502,7 @@ fn op31(mut j: Jit, pc: u32, i: u32) -> bool needs { std.Unsafe } {
             done(mut j, rd, d)
         }
         54 | 246 | 278 | 758 | 598 | 854 => ()
+        470 => supervisor(mut j, pc, i)
         86 => {
             // dcbf counts as a sign of new code, if there is translated code nearby.
             address(mut j, i, true, false)
@@ -1965,6 +2019,11 @@ fn emit_far(mut j: Jit, f: Far) needs { std.Unsafe } {
             fallback(mut j, pc, inst, after)
             go(mut j, a64.B, back)
         }
+        .Halfway { site, back, pc, inst, forms } => {
+            patch(site, j.p)
+            j.forms = forms
+            sp_nudge(mut j, pc, inst, site + 4, back)
+        }
         .Interps { sites, back, pc, inst, forms, after } => {
             for site in sites { patch(site, j.p) }
             j.forms = forms
@@ -2038,7 +2097,7 @@ fn compile(mut j: Jit, from: u32, forms: [u8; 32]) -> u64 needs { std.Unsafe, Ho
     let at = pc
     let n: u32 = 0
     let ended = false
-    let far_size: u64 = if j.mmu { 256 } else { 80 }
+    let far_size: u64 = if j.mmu { 256 } else { 240 }
     while !ended && n < MAX_BLOCK && at.to_u64() <= limit && at >= pc && j.p - code + j.far.len() * far_size < MAX_REACH {
         if text == 0 || (at & 31) == 0 || n == 0 { mmu_mark(j.c, at) }
         // Where there is no memory, the interpreter gets an instruction that doesn't exist.
