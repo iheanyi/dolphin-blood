@@ -359,7 +359,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         return 0
     }
     if path == "" {
-        std.sys.Stdio.eprintln("usage: gekko [--interp] [--mmu] [--pal] [--component] [--language 0-5] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--sram FILE] [--import-save FILE.gci]... [--export-saves PREFIX] [--disc2 FILE] [--cheats FILE.ini] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--renderer software|gl|gl-fast|both|metal|metal-fast|metal-both|metal-both-fast] [--scale N] [--programs DIR] [--hash] [--dsp hle|lle] [--about] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
+        std.sys.Stdio.eprintln("usage: gekko [--interp] [--mmu] [--pal] [--component] [--language 0-5] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--sram FILE] [--import-save FILE.gci]... [--export-saves PREFIX] [--disc2 FILE] [--cheats FILE.ini] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--renderer software|gl|gl-fast|both|vulkan|vulkan-fast|vulkan-both|metal|metal-fast|metal-both|metal-both-fast] [--scale N] [--programs DIR] [--hash] [--dsp hle|lle] [--about] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
         return 2
     }
     if about {
@@ -392,15 +392,16 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             if renderer != "software" {
                 // "both" draws with each and compares; "gl-fast" leaves filtering textures to the hardware.
                 let metal = renderer.starts_with("metal")
-                let kind = if metal { "gl${renderer[5..]}" } else { renderer.clone() }
+                let vulkan = renderer.starts_with("vulkan")
+                let kind = if metal { "gl${renderer[5..]}" } else if vulkan { "gl${renderer[6..]}" } else { renderer.clone() }
                 let mode = match kind {
                     "gl-fast" => 6u32,
                     "both" | "gl-both" => 1,
                     "both-fast" | "gl-both-fast" => 3,
                     _ => 0,
-                } | (if metal { 16 } else { 0 })
+                } | (if metal { 16 } else if vulkan { 8 } else { 0 })
                 if !gl_start(c, 0, scale, mode, std.bytes.of_str(programs)) {
-                    std.sys.Stdio.eprintln(if metal { "no usable Metal" } else { "no usable OpenGL" })
+                    std.sys.Stdio.eprintln("no usable ${if metal { "Metal" } else if vulkan { "Vulkan" } else { "OpenGL" }}")
                     return 1
                 }
             }
@@ -504,6 +505,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             if hash { std.sys.Stdio.eprintln("gpu draws ${get(c, G_DRAWS)} pixels ${get(c, G_PERF + 16)}") }
             if hash && gl_on(c) { std.sys.Stdio.eprintln(gl_report(c)) }
             if hash { std.sys.Stdio.eprintln("state ${state_hash(c)}") }
+            if vk_close(c) != 0 {
+                std.sys.Stdio.eprintln("Vulkan's validation layers complained")
+                return 3
+            }
             let ms = (std.perf.now_ns() - t0) / 1_000_000
             std.sys.Stdio.eprintln("ran ${cycles(c) / 1_000_000}M cycles in $ms ms, ${get(c, H_FRAMES)} fields, pc ${get(c, O_PC)}")
         }

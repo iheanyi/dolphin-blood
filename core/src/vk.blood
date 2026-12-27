@@ -1,0 +1,945 @@
+/// Vulkan for the hardware renderer: finding it, the device, memory, and pipelines made on threads of their
+/// own. `gl.blood` still decides what to draw and `glsl.blood` writes the shaders; `vkgate.blood` takes what
+/// they ask for, on the machine's thread, and `vkplay.blood` hands it to the GPU on another.
+///
+/// Vulkan's structures are written as 64-bit words, two 32-bit fields to a word where they share one. The
+/// environment variable GEKKO_VK changes choices for testing: validate, sync, surface, nofetch, nodual,
+/// nologic, noclamp, nodynamic, fetch, zero. Where reads of the framebuffer have no order, fetch makes a pass per triangle.
+namespace gekko
+
+// Vulkan's block, at the address in GL_VK of the hardware renderer's.
+const VKO_LIB: u64 = 0
+const VKO_INSTANCE: u64 = 8
+const VKO_PHYSICAL: u64 = 16
+const VKO_DEVICE: u64 = 24
+const VKO_QUEUE: u64 = 32
+const VKO_FAMILY: u64 = 40
+const VKO_SCALE: u64 = 44
+const VKO_CAPS: u64 = 48
+const VKO_USES: u64 = 52 // VKU_*
+const VKO_ALIGN: u64 = 56 // of uniform blocks
+const VKO_BAD: u64 = 60 // complaints by the validation layers
+const VKO_MESSENGER: u64 = 64
+const VKO_CACHE: u64 = 72
+const VKO_LAYOUT: u64 = 80 // of pipelines
+const VKO_SET0: u64 = 88 // layouts of descriptor sets
+const VKO_SET1: u64 = 96
+const VKO_PLAIN: u64 = 104 // samplers
+const VKO_SMOOTH: u64 = 112
+const VKO_LOST: u64 = 120 // the device gave up
+const VKO_WORKERS: u64 = 124
+const VKO_PROGS: u64 = 128
+const VKO_PIPES: u64 = 132
+const VKO_EARLY: u64 = 136 // pipelines known from earlier runs
+const VKO_SAVED: u64 = 140 // pipelines when the files were last written
+const VKO_SCREENS: u64 = 144 // copies to the screen since then
+const VKO_SIX: u64 = 148 // pixel format of the framebuffer
+const VKO_OPEN: u64 = 152 // a slot is being filled
+const VKO_FULL: u64 = 156 // said that there is no room
+const VKO_BACK: u64 = 160 // buffer for reading back: handle, memory, address, size
+const VKO_WINDOW: u64 = 192
+const VKO_SURFACE: u64 = 200
+const VKO_FORMAT: u64 = 208 // of the window
+const VKO_MAKING: u64 = 216 // u64 raised for every job
+const VKO_STALE: u64 = 0x150 // u64: the surface is lost, though the window may look the same
+const VKO_QUIT: u64 = 224
+const VKO_COUNTED: u64 = 232 // u64 x 3
+const VKO_MAIN: u64 = 256 // "main"
+const VKO_GONE: u64 = 264 // threads that have ended, 8 bytes each
+const VKO_MINE: u64 = 0x180 // pictures compared: where, how many
+const VKO_POSTED: u64 = 0x200 // u64 slots handed over
+const VKO_DONE: u64 = 0x280 // u64 slots recorded
+const VKO_RETIRED: u64 = 0x300 // u64 slots the GPU has finished
+const VKO_DIR: u64 = 0x400
+const VKO_REC: u64 = 0x800 // what vkplay.blood remembers
+const VKO_FN: u64 = 0x1000
+const VKO_SCRATCH: u64 = 0x2000 // for the machine's thread
+const VKO_PLAYING: u64 = 0x6000 // and the recording one
+const VKO_SLOTS: u64 = 0xA000
+const VKO_PASSES: u64 = 0xC000
+const VKO_PIPE: u64 = 0x64_0000
+const VKO_RINGS: u64 = 0x7C_0000
+const VKO_RING: u64 = 0x84_0000 // u64 tail of each
+const VKO_TABLE: u64 = 0x86_0000 // u32 x 0x1_0000: pipelines + 1, by hash
+const VKO_IMAGES: u64 = 0x8A_0000
+const VKO_FREE: u64 = 0x8F_0000
+const VKO_BLOCKS: u64 = 0x91_0000
+const VKO_HOLES: u64 = 0x91_4000
+const VKO_SAMPLERS: u64 = 0x93_0000
+const VKO_SETS: u64 = 0x93_4000
+const VKO_DESK: u64 = 0x94_0000 // 256 KiB for each worker
+const VKO_PROG: u64 = 0xA0_0000
+const VKO_SIZE: u64 = VKO_PROG + VK_MOST_PROGS.to_u64() * VK_PROG_SIZE
+
+// What this device is used with.
+const VKU_ORDERED: u32 = 1 // reads the framebuffer through VK_EXT_rasterization_order_attachment_access
+const VKU_DYNAMIC: u32 = 2 // sets depth tests while recording
+const VKU_ZERO: u32 = 4 // the driver gets a combiner wrong whose first or second input is a constant 0
+const VKU_EXACT: u32 = 8 // queries count pixels
+const VKU_HEADLESS: u32 = 16 // presents to a surface that shows nothing
+
+const VK_SLOTS: u64 = 4
+const VKS_SIZE: u64 = 0x800
+const VKS_FENCE: u64 = 0
+const VKS_POOL: u64 = 8
+const VKS_EARLY: u64 = 16 // command buffers: uploads, then the rest
+const VKS_LATE: u64 = 24
+const VKS_STREAM: u64 = 32 // buffer for vertices, uniforms and texels
+const VKS_BYTES: u64 = 48 // its address
+const VKS_LIST: u64 = 56 // address of the operations
+const VKS_LEN: u64 = 64
+const VKS_USED: u64 = 68 // bytes of the stream
+const VKS_QUERIES: u64 = 72 // query pool
+const VKS_ASKED: u64 = 80 // queries used
+const VKS_ACQUIRE: u64 = 88 // semaphore
+const VKS_SETS: u64 = 96 // descriptor sets with the uniforms, one for each colour half
+const VKS_TAKEN: u64 = 112 // sets of textures taken from the pools
+const VKS_POOLS: u64 = 128 // descriptor pools
+const VKS_GROUP: u64 = 0x400 // u8 for each query: whose counter
+const VK_STREAM: u64 = 0x100_0000
+const VK_LIST: u64 = 0x20_0000
+const VK_QUERIES: u32 = 1024
+const VK_POOL_SETS: u32 = 512
+
+const VK_PROG_SIZE: u64 = 8 + GLK_WORDS * 4 // hash, key
+const VK_MOST_PROGS: u32 = 16384
+const VK_PIPE_SIZE: u64 = 48
+const VK_MOST_PIPES: u32 = 32768
+const VKJ_STATE: u64 = 0 // u64: 1 wanted, 2 made, 3 refused
+const VKJ_HANDLE: u64 = 8
+const VKJ_WHAT: u64 = 16 // program | target << 16, vertices and blending, factors, depth
+const VKJ_SAVE: u32 = 0xFFFF_FFFF
+
+// Pipelines draw to the framebuffer, the bounding box's marks, a plain picture or the window.
+const VKD_EFB: u32 = 0
+const VKD_MARKS: u32 = 1
+const VKD_PLAIN: u32 = 2
+const VKD_WINDOW: u32 = 3
+
+const VKF_GET_DEVICE: u64 = 0
+const VKF_ENUM_DEVICES: u64 = 1
+const VKF_PROPS2: u64 = 2
+const VKF_FEATURES2: u64 = 3
+const VKF_FAMILIES: u64 = 4
+const VKF_MEMORY: u64 = 5
+const VKF_EXTENSIONS: u64 = 6
+const VKF_CREATE_DEVICE: u64 = 7
+const VKF_DESTROY_INSTANCE: u64 = 8
+const VKF_FORMAT: u64 = 9
+const VKF_INSTANCE_MOST: u64 = 9
+const VKF_CAPABILITIES: u64 = 10
+const VKF_FORMATS: u64 = 11
+const VKF_MODES: u64 = 12
+const VKF_SUPPORT: u64 = 13
+const VKF_ANDROID: u64 = 14
+const VKF_HEADLESS: u64 = 15
+const VKF_DESTROY_SURFACE: u64 = 16
+const VKF_MESSENGER: u64 = 17
+const VKF_DESTROY_MESSENGER: u64 = 18
+const VK_INSTANCE_FNS: [str; 19] = [
+    "vkGetDeviceProcAddr", "vkEnumeratePhysicalDevices", "vkGetPhysicalDeviceProperties2", "vkGetPhysicalDeviceFeatures2",
+    "vkGetPhysicalDeviceQueueFamilyProperties", "vkGetPhysicalDeviceMemoryProperties", "vkEnumerateDeviceExtensionProperties",
+    "vkCreateDevice", "vkDestroyInstance", "vkGetPhysicalDeviceFormatProperties", "vkGetPhysicalDeviceSurfaceCapabilitiesKHR",
+    "vkGetPhysicalDeviceSurfaceFormatsKHR", "vkGetPhysicalDeviceSurfacePresentModesKHR", "vkGetPhysicalDeviceSurfaceSupportKHR",
+    "vkCreateAndroidSurfaceKHR", "vkCreateHeadlessSurfaceEXT", "vkDestroySurfaceKHR", "vkCreateDebugUtilsMessengerEXT",
+    "vkDestroyDebugUtilsMessengerEXT",
+]
+const VKF_DEVICE: u64 = 32 // where the functions of the device start
+const VKF_GET_QUEUE: u64 = 32
+const VKF_DESTROY_DEVICE: u64 = 33
+const VKF_IDLE: u64 = 34
+const VKF_ALLOCATE: u64 = 35
+const VKF_FREE: u64 = 36
+const VKF_MAP: u64 = 37
+const VKF_INVALIDATE: u64 = 38
+const VKF_BUFFER: u64 = 39
+const VKF_DESTROY_BUFFER: u64 = 40
+const VKF_BUFFER_NEEDS: u64 = 41
+const VKF_BIND_BUFFER: u64 = 42
+const VKF_IMAGE: u64 = 43
+const VKF_DESTROY_IMAGE: u64 = 44
+const VKF_IMAGE_NEEDS: u64 = 45
+const VKF_BIND_IMAGE: u64 = 46
+const VKF_VIEW: u64 = 47
+const VKF_DESTROY_VIEW: u64 = 48
+const VKF_SAMPLER: u64 = 49
+const VKF_DESTROY_SAMPLER: u64 = 50
+const VKF_PASS: u64 = 51
+const VKF_DESTROY_PASS: u64 = 52
+const VKF_TARGET: u64 = 53
+const VKF_DESTROY_TARGET: u64 = 54
+const VKF_SET_LAYOUT: u64 = 55
+const VKF_DESTROY_SET_LAYOUT: u64 = 56
+const VKF_LAYOUT: u64 = 57
+const VKF_DESTROY_LAYOUT: u64 = 58
+const VKF_SET_POOL: u64 = 59
+const VKF_DESTROY_SET_POOL: u64 = 60
+const VKF_RESET_SETS: u64 = 61
+const VKF_SETS: u64 = 62
+const VKF_WRITE_SETS: u64 = 63
+const VKF_MODULE: u64 = 64
+const VKF_DESTROY_MODULE: u64 = 65
+const VKF_CACHE: u64 = 66
+const VKF_CACHE_DATA: u64 = 67
+const VKF_DESTROY_CACHE: u64 = 68
+const VKF_PIPELINES: u64 = 69
+const VKF_DESTROY_PIPELINE: u64 = 70
+const VKF_COMMAND_POOL: u64 = 71
+const VKF_DESTROY_COMMAND_POOL: u64 = 72
+const VKF_RESET_COMMANDS: u64 = 73
+const VKF_COMMANDS: u64 = 74
+const VKF_BEGIN: u64 = 75
+const VKF_END: u64 = 76
+const VKF_FENCE: u64 = 77
+const VKF_DESTROY_FENCE: u64 = 78
+const VKF_RESET_FENCES: u64 = 79
+const VKF_WAIT_FENCES: u64 = 80
+const VKF_SEMAPHORE: u64 = 81
+const VKF_DESTROY_SEMAPHORE: u64 = 82
+const VKF_QUERY_POOL: u64 = 83
+const VKF_DESTROY_QUERY_POOL: u64 = 84
+const VKF_ANSWERS: u64 = 85
+const VKF_SUBMIT: u64 = 86
+const VKF_CMD_PASS: u64 = 87
+const VKF_CMD_END_PASS: u64 = 88
+const VKF_CMD_PIPELINE: u64 = 89
+const VKF_CMD_SETS: u64 = 90
+const VKF_CMD_VERTICES: u64 = 91
+const VKF_CMD_VIEWPORT: u64 = 92
+const VKF_CMD_SCISSOR: u64 = 93
+const VKF_CMD_PUSH: u64 = 94
+const VKF_CMD_DRAW: u64 = 95
+const VKF_CMD_CLEAR: u64 = 96
+const VKF_CMD_BARRIER: u64 = 97
+const VKF_CMD_UPLOAD: u64 = 98
+const VKF_CMD_READ: u64 = 99
+const VKF_CMD_RESET_QUERIES: u64 = 100
+const VKF_CMD_ASK: u64 = 101
+const VKF_CMD_ASKED: u64 = 102
+const VKF_DEVICE_MOST: u64 = 102
+const VKF_SWAPCHAIN: u64 = 103
+const VKF_DESTROY_SWAPCHAIN: u64 = 104
+const VKF_SWAP_IMAGES: u64 = 105
+const VKF_NEXT: u64 = 106
+const VKF_PRESENT: u64 = 107
+const VKF_CMD_TEST: u64 = 108
+const VKF_CMD_WRITE: u64 = 109
+const VKF_CMD_COMPARE: u64 = 110
+const VK_DEVICE_FNS: [str; 79] = [
+    "vkGetDeviceQueue", "vkDestroyDevice", "vkDeviceWaitIdle", "vkAllocateMemory", "vkFreeMemory", "vkMapMemory",
+    "vkInvalidateMappedMemoryRanges", "vkCreateBuffer", "vkDestroyBuffer", "vkGetBufferMemoryRequirements", "vkBindBufferMemory",
+    "vkCreateImage", "vkDestroyImage", "vkGetImageMemoryRequirements", "vkBindImageMemory", "vkCreateImageView", "vkDestroyImageView",
+    "vkCreateSampler", "vkDestroySampler", "vkCreateRenderPass", "vkDestroyRenderPass", "vkCreateFramebuffer", "vkDestroyFramebuffer",
+    "vkCreateDescriptorSetLayout", "vkDestroyDescriptorSetLayout", "vkCreatePipelineLayout", "vkDestroyPipelineLayout",
+    "vkCreateDescriptorPool", "vkDestroyDescriptorPool", "vkResetDescriptorPool", "vkAllocateDescriptorSets", "vkUpdateDescriptorSets",
+    "vkCreateShaderModule", "vkDestroyShaderModule", "vkCreatePipelineCache", "vkGetPipelineCacheData", "vkDestroyPipelineCache",
+    "vkCreateGraphicsPipelines", "vkDestroyPipeline", "vkCreateCommandPool", "vkDestroyCommandPool", "vkResetCommandPool",
+    "vkAllocateCommandBuffers", "vkBeginCommandBuffer", "vkEndCommandBuffer", "vkCreateFence", "vkDestroyFence", "vkResetFences",
+    "vkWaitForFences", "vkCreateSemaphore", "vkDestroySemaphore", "vkCreateQueryPool", "vkDestroyQueryPool", "vkGetQueryPoolResults",
+    "vkQueueSubmit", "vkCmdBeginRenderPass", "vkCmdEndRenderPass", "vkCmdBindPipeline", "vkCmdBindDescriptorSets",
+    "vkCmdBindVertexBuffers", "vkCmdSetViewport", "vkCmdSetScissor", "vkCmdPushConstants", "vkCmdDraw", "vkCmdClearAttachments",
+    "vkCmdPipelineBarrier", "vkCmdCopyBufferToImage", "vkCmdCopyImageToBuffer", "vkCmdResetQueryPool", "vkCmdBeginQuery",
+    "vkCmdEndQuery", "vkCreateSwapchainKHR", "vkDestroySwapchainKHR", "vkGetSwapchainImagesKHR", "vkAcquireNextImageKHR",
+    "vkQueuePresentKHR", "vkCmdSetDepthTestEnableEXT", "vkCmdSetDepthWriteEnableEXT", "vkCmdSetDepthCompareOpEXT",
+]
+
+// ---- Calling --------------------------------------------------------------------------------------
+
+@inline(always) @overflow(wrap) fn vk_two(a: u32, b: u32) -> u64 { a.to_u64() | b.to_u64() << 32 }
+@inline(always) @overflow(wrap) fn vk_has(v: u64, what: u32) -> bool needs { std.Unsafe } { (ld32(v + VKO_USES) & what) != 0 }
+/// Writes words one after the other and returns where they start.
+@overflow(wrap)
+fn vk_put(p: u64, words: [u64]) -> u64 needs { std.Unsafe } {
+    for k in 0..words.len() { st64(p + k * 8, words[k]) }
+    p
+}
+@overflow(wrap)
+fn vk_put32(p: u64, words: [u32]) -> u64 needs { std.Unsafe } {
+    for k in 0..words.len() { st32(p + k * 4, words[k]) }
+    p
+}
+/// Calls function `f` with up to eight whole numbers or addresses.
+@inline(always) @overflow(wrap)
+fn vk_run(v: u64, f: u64, a: u64, b: u64, c: u64, d: u64, e: u64, g: u64, h: u64, i: u64) -> u32 needs { std.Unsafe, Pool } {
+    (Pool.vk_call(ld64(v + VKO_FN + f * 8), a, b, c, d, e, g, h, i) & 0xFFFF_FFFF).to_u32()
+}
+/// The same for functions that start with the device and have few others.
+@inline(always)
+fn vk_dev(v: u64, f: u64, a: u64, b: u64, c: u64) -> u32 needs { std.Unsafe, Pool } { vk_run(v, f, ld64(v + VKO_DEVICE), a, b, c, 0, 0, 0, 0) }
+/// Makes an object from the description at `info`; 0 if that fails. The word before it is written to.
+@overflow(wrap)
+fn vk_make(v: u64, f: u64, info: u64) -> u64 needs { std.Unsafe, Pool } {
+    let e = vk_dev(v, f, info, 0, info - 8)
+    if e != 0 {
+        vk_tell("vulkan: ${VK_DEVICE_FNS[f - VKF_DEVICE]} gave ${e.to_i32()}")
+        return 0
+    }
+    ld64(info - 8)
+}
+fn vk_drop(v: u64, f: u64, handle: u64) needs { std.Unsafe, Pool } { if handle != 0 { let _ = vk_dev(v, f, handle, 0, 0) } }
+
+/// Writes a line to the game's log, and where the system's messages go.
+fn vk_tell(s: str) needs { std.Unsafe, Pool } {
+    let b = std.bytes.of_str(s)
+    Pool.vk_log(b)
+    let _ = Pool.vk_print(2, std.bytes.of_str("$s\n"))
+}
+/// Whether the environment asks for `what`.
+@overflow(wrap)
+fn vk_wish(v: u64, what: str) -> bool needs { std.Unsafe, Pool } {
+    let p = Pool.vk_env(vk_text(v + VKO_DIR - 16, "GEKKO_VK"))
+    if p == 0 { return false }
+    let w: Vec<u8> = []
+    let k: u64 = 0
+    while true {
+        let b = ld8(p + k)
+        if b == 0 || b == 44 {
+            if std.text.from_utf8_lossy(w) == what { return true }
+            w.clear()
+            if b == 0 { return false }
+        } else { w.push(b) }
+        k += 1
+    }
+    false
+}
+/// Puts `s` and a zero at `to` and returns it.
+@overflow(wrap)
+fn vk_text(to: u64, s: str) -> u64 needs { std.Unsafe } {
+    let b = std.bytes.of_str(s)
+    for k in 0..b.len() { st8(to + k, b[k]) }
+    st8(to + b.len(), 0)
+    to
+}
+/// The text at `p`.
+@overflow(wrap)
+fn vk_read(p: u64) -> str needs { std.Unsafe } {
+    let w: Vec<u8> = []
+    let k: u64 = 0
+    while ld8(p + k) != 0 && k < 4000 {
+        w.push(ld8(p + k))
+        k += 1
+    }
+    std.text.from_utf8_lossy(w)
+}
+/// Whether `name` is among the `n` descriptions of extensions at `p`.
+@overflow(wrap)
+fn vk_offers(p: u64, n: u32, name: str) -> bool needs { std.Unsafe } {
+    let b = std.bytes.of_str(name)
+    for i in 0..n.to_u64() {
+        let at = p + i * 260
+        let same = ld8(at + b.len()) == 0
+        for k in 0..b.len() {
+            if ld8(at + k) != b[k] {
+                same = false
+                break
+            }
+        }
+        if same { return true }
+    }
+    false
+}
+
+/// What the validation layers have to say.
+@c_fn("gekko_vk_says") @overflow(wrap)
+fn on_vk_says(how: u32, kind: u32, data: u64, v: u64) -> u32 {
+    provide { std.Unsafe } { provide { Pool } {
+        let what = vk_read(ld64(data + 40))
+        // The layers don't know this extension, but a device that has it must be made with it.
+        if !std.text.contains(what, "VK_KHR_portability_subset is not a known extension") {
+            st32(v + VKO_BAD, ld32(v + VKO_BAD) + 1)
+            if ld32(v + VKO_BAD) < 30 { vk_tell("vulkan: $what") }
+        }
+    } }
+    0
+}
+
+// ---- Starting -------------------------------------------------------------------------------------
+
+/// Starts Vulkan for the hardware renderer whose block is `g`. Returns its capabilities as `gl_open` does,
+/// or 0 if this device has no Vulkan that will do.
+@overflow(wrap)
+fn vk_open(g: u64, scale: u32, fast: bool, dir: [u8]) -> u32 needs { std.Unsafe, Host, Pool, PoolSym } {
+    let v = Host.zeroed(VKO_SIZE)
+    if v == 0 || dir.len() > 900 { return 0 }
+    st64(v + VKO_MINE, Host.zeroed(640 * 528 * 8))
+    let t = v + VKO_SCRATCH + 16
+    let _ = vk_text(v + VKO_MAIN, "main")
+    for k in 0..dir.len() { st8(v + VKO_DIR + k, dir[k]) }
+    for name in ["libvulkan.so", "libvulkan.so.1", "libvulkan.1.dylib", "/opt/homebrew/lib/libvulkan.1.dylib", "/usr/local/lib/libvulkan.1.dylib"] { if ld64(v) == 0 { st64(v, Pool.vk_open_library(vk_text(t, name), 2)) } }
+    if ld64(v) == 0 { return 0 }
+    if !vk_instance(v, t) || !vk_device(v, t, scale, fast) || !vk_objects(v, t) {
+        vk_shut(v)
+        return 0
+    }
+    vk_first(v, t)
+    let _ = Pool.vk_threads(std.ffi.CFn.raw(PoolSym.vk_play()), v, 0, 1)
+    let count = limit(Pool.cpus().to_i32() - 4, 1, 3).to_u32()
+    st32(v + VKO_WORKERS, count)
+    let _ = Pool.vk_threads(std.ffi.CFn.raw(PoolSym.vk_work()), v, 0, count)
+    st64(g + GL_VK, v)
+    ld32(v + VKO_CAPS)
+}
+
+@overflow(wrap)
+fn vk_instance(v: u64, t: u64) -> bool needs { std.Unsafe, Pool } {
+    let find = Pool.vk_symbol(ld64(v), vk_text(t, "vkGetInstanceProcAddr"))
+    if find == 0 { return false }
+    let make = Pool.vk_call(find, 0, vk_text(t, "vkCreateInstance"), 0, 0, 0, 0, 0, 0)
+    let list = Pool.vk_call(find, 0, vk_text(t, "vkEnumerateInstanceExtensionProperties"), 0, 0, 0, 0, 0, 0)
+    let _ = vk_put32(t, [60])
+    let _ = Pool.vk_call(list, 0, t, t + 8, 0, 0, 0, 0, 0)
+    let count = ld32(t)
+    let check = vk_wish(v, "validate") || vk_wish(v, "sync")
+    // The names, and a list of where they are.
+    let names = t + 0x3E00
+    let ptrs = t + 0x3D00
+    let n: u64 = 0
+    let flags: u32 = 0
+    let layers: u64 = 0
+    for e in ["VK_KHR_surface", "VK_KHR_android_surface", "VK_EXT_headless_surface", "VK_KHR_portability_enumeration", "VK_EXT_debug_utils"] {
+        if !vk_offers(t + 8, count, e) && !(check && e == "VK_EXT_debug_utils") { continue }
+        if e == "VK_EXT_debug_utils" && !check || e == "VK_EXT_headless_surface" && !vk_wish(v, "surface") { continue }
+        if e == "VK_KHR_portability_enumeration" { flags = 1 }
+        st64(ptrs + n * 8, vk_text(names + n * 48, e))
+        n += 1
+    }
+    if check {
+        layers = 1
+        st64(ptrs + 0x80, vk_text(names + 0x180, "VK_LAYER_KHRONOS_validation"))
+    }
+    let app = vk_put(t, [0, 0, v + VKO_MAIN, 0, v + VKO_MAIN, vk_two(0, 1 << 22 | 1 << 12)])
+    let sync = if vk_wish(v, "sync") { vk_put(t + 0x40, [1000247000, 0, 1, vk_put32(t + 0x80, [4]), 0, 0]) } else { 0 }
+    let info = vk_put(t + 0x100, [1, sync, flags.to_u64(), app, layers, ptrs + 0x80, n, ptrs])
+    let e = (Pool.vk_call(make, info, 0, v + VKO_INSTANCE, 0, 0, 0, 0, 0) & 0xFFFF_FFFF).to_u32()
+    if e != 0 {
+        vk_tell("vulkan: no instance (${e.to_i32()})")
+        return false
+    }
+    for k in 0..VK_INSTANCE_FNS.len() {
+        let f = Pool.vk_call(find, ld64(v + VKO_INSTANCE), vk_text(t, VK_INSTANCE_FNS[k]), 0, 0, 0, 0, 0, 0)
+        if f == 0 && k <= VKF_INSTANCE_MOST {
+            vk_tell("vulkan: no ${VK_INSTANCE_FNS[k]}")
+            return false
+        }
+        st64(v + VKO_FN + k * 8, f)
+    }
+    true
+}
+
+/// Picks the device and the way to blend, and loads the device's functions.
+@overflow(wrap)
+fn vk_device(v: u64, t: u64, scale: u32, fast: bool) -> bool needs { std.Unsafe, Host, Pool, PoolSym } {
+    if ld64(v + VKO_FN + VKF_MESSENGER * 8) != 0 && (vk_wish(v, "validate") || vk_wish(v, "sync")) {
+        // Warnings and errors, of every kind.
+        let _ = vk_put(t, [1000128004, 0, vk_two(0, 0x1100), 7, std.ffi.CFn.raw(PoolSym.vk_says()), v])
+        let _ = vk_run(v, VKF_MESSENGER, ld64(v + VKO_INSTANCE), t, 0, v + VKO_MESSENGER, 0, 0, 0, 0)
+    }
+    st32(t, 1)
+    let _ = vk_run(v, VKF_ENUM_DEVICES, ld64(v + VKO_INSTANCE), t, v + VKO_PHYSICAL, 0, 0, 0, 0, 0)
+    let gpu = ld64(v + VKO_PHYSICAL)
+    if gpu == 0 { return false }
+    // Which families of queues can draw?
+    st32(t, 16)
+    let _ = vk_run(v, VKF_FAMILIES, gpu, t, t + 8, 0, 0, 0, 0, 0)
+    let family = NONE
+    for k in 0..ld32(t) { if family == NONE && (ld32(t + 8 + k.to_u64() * 24) & 1) != 0 { family = k } }
+    if family == NONE { return false }
+    st32(v + VKO_FAMILY, family)
+    let list = Host.zeroed(0x4_0000)
+    st32(t, 1000)
+    let _ = vk_run(v, VKF_EXTENSIONS, gpu, 0, t, list, 0, 0, 0, 0)
+    let count = ld32(t)
+    let driver = vk_offers(list, count, "VK_KHR_driver_properties")
+    let props = vk_put(t, [1000059001, if driver { vk_put(t + 0x800, [1000196000, 0]) } else { 0 }]) + 16
+    let _ = vk_run(v, VKF_PROPS2, gpu, t, 0, 0, 0, 0, 0, 0)
+    let version = ld32(props + 4)
+    let vendor = ld32(props + 8)
+    let adreno = vendor == 0x5143
+    let limits = props + 296
+    st32(v + VKO_ALIGN, ld64(limits + 320).to_u32())
+    let times = limit(scale.to_i32(), 1, 8).to_u32()
+    while times > 1 && EFB_W.to_u32() * times > ld32(limits + 4) { times -= 1 }
+    st32(v + VKO_SCALE, times)
+    // The start of a pipeline cache made by this driver.
+    blit(v + VKO_REC + 0x700, props + 8, 8)
+    blit(v + VKO_REC + 0x708, props + 276, 16)
+    vk_tell("vulkan: ${vk_read(props + 20)}, vendor ${vendor}, driver ${version >> 22}.${version >> 12 & 1023}.${version & 4095} ${if driver { "${vk_read(t + 0x814)} ${vk_read(t + 0x914)}" } else { "" }}, Vulkan 1.${ld32(props) >> 12 & 1023}")
+
+    let f = t + 0x1000
+    let ordered_name = if vk_offers(list, count, "VK_EXT_rasterization_order_attachment_access") { "VK_EXT_rasterization_order_attachment_access" } else { "VK_ARM_rasterization_order_attachment_access" }
+    let ordered = vk_offers(list, count, ordered_name)
+    let dynamic = vk_offers(list, count, "VK_EXT_extended_dynamic_state")
+    let last = if ordered { vk_put(f + 0x200, [1000342000, 0, 0, 0]) } else { 0 }
+    let next = if dynamic { vk_put(f + 0x240, [1000267000, last, 0]) } else { last }
+    let _ = vk_put(f, [1000059000, next])
+    let _ = vk_run(v, VKF_FEATURES2, gpu, f, 0, 0, 0, 0, 0, 0)
+    ordered = ordered && ld32(f + 0x210) != 0
+    dynamic = dynamic && ld32(f + 0x250) != 0 && !vk_wish(v, "nodynamic")
+    let feature = f + 16
+    let dual = ld32(feature + 7 * 4) != 0 && !vk_wish(v, "nodual")
+    let logic = ld32(feature + 8 * 4) != 0 && !vk_wish(v, "nologic")
+    let clamp = ld32(feature + 11 * 4) != 0 && !vk_wish(v, "noclamp")
+    let exact = ld32(feature + 23 * 4) != 0
+    let reads = (ordered || vk_wish(v, "fetch")) && !vk_wish(v, "nofetch") && (!fast || !dual || vk_wish(v, "fetch"))
+    let caps = GLC_ES | (if reads { GLC_FETCH } else { 0 }) | (if dual { GLC_DUAL } else { 0 }) | (if logic { GLC_LOGIC } else { 0 }) | (if clamp { GLC_CLAMP } else { 0 })
+    let zero = adreno && version >= 0x802B_C000 || vk_wish(v, "zero")
+    st32(v + VKO_CAPS, caps)
+    st32(v + VKO_USES, (if reads && ordered { VKU_ORDERED } else { 0 }) | (if dynamic { VKU_DYNAMIC } else { 0 }) | (if zero { VKU_ZERO } else { 0 }) | (if exact { VKU_EXACT } else { 0 }) | (if vk_wish(v, "surface") { VKU_HEADLESS } else { 0 }))
+
+    for k in 0..55u64 { st32(feature + k * 4, 0) }
+    st32(feature + 7 * 4, if dual { 1 } else { 0 })
+    st32(feature + 8 * 4, if logic { 1 } else { 0 })
+    st32(feature + 11 * 4, if clamp { 1 } else { 0 })
+    st32(feature + 23 * 4, if exact { 1 } else { 0 })
+    st32(f + 0x214, 0)
+    st32(f + 0x218, 0)
+    let chain = if reads && ordered { f + 0x200 } else { 0 }
+    if dynamic {
+        st64(f + 0x248, chain)
+        chain = f + 0x240
+    }
+    st64(f + 8, chain)
+    let ptrs = f + 0x300
+    let n: u64 = 0
+    for e in ["VK_KHR_swapchain", "VK_KHR_portability_subset", if dynamic { "VK_EXT_extended_dynamic_state" } else { "" }, if reads && ordered { ordered_name.clone() } else { "" }] {
+        if e == "" || !vk_offers(list, count, e) { continue }
+        st64(ptrs + n * 8, vk_text(f + 0x400 + n * 64, e))
+        n += 1
+    }
+    let queue = vk_put(f + 0x600, [2, 0, vk_two(0, family), 1, vk_put32(f + 0x640, [0x3F80_0000])])
+    let info = vk_put(f + 0x680, [3, f, vk_two(0, 1), queue, 0, 0, n, ptrs, 0])
+    if vk_run(v, VKF_CREATE_DEVICE, gpu, info, 0, v + VKO_DEVICE, 0, 0, 0, 0) != 0 {
+        vk_tell("vulkan: no device")
+        return false
+    }
+    for k in 0..VK_DEVICE_FNS.len() {
+        let p = Pool.vk_call(ld64(v + VKO_FN), ld64(v + VKO_DEVICE), vk_text(t, VK_DEVICE_FNS[k]), 0, 0, 0, 0, 0, 0)
+        if p == 0 && k + VKF_DEVICE <= VKF_DEVICE_MOST {
+            vk_tell("vulkan: no ${VK_DEVICE_FNS[k]}")
+            return false
+        }
+        st64(v + VKO_FN + (VKF_DEVICE + k) * 8, p)
+    }
+    let _ = vk_dev(v, VKF_GET_QUEUE, family.to_u64(), 0, v + VKO_QUEUE)
+    vk_tell("vulkan: blends ${if reads { if ordered { "in shaders, by $ordered_name" } else { "in shaders" } } else if dual { "with two source colours" } else { "plainly" }}, logic operations ${logic}, depth clamp ${clamp}, dynamic depth ${dynamic}, exact counts ${exact}, avoids constant zeros ${zero}, ${times}x")
+    true
+}
+
+/// The type of memory with `want` among `allowed`, or NONE.
+@overflow(wrap)
+fn vk_memory_type(v: u64, t: u64, allowed: u32, want: u32) -> u32 needs { std.Unsafe, Pool } {
+    let _ = vk_run(v, VKF_MEMORY, ld64(v + VKO_PHYSICAL), t, 0, 0, 0, 0, 0, 0)
+    for k in 0..ld32(t) { if (allowed >> k & 1) != 0 && (ld32(t + 4 + k.to_u64() * 8) & want) == want { return k } }
+    NONE
+}
+/// Makes a buffer the processor can reach, with the first kind of memory in `wants` there is, and writes its
+/// handle, memory and address to `to`.
+@overflow(wrap)
+fn vk_buffer(v: u64, t: u64, to: u64, size: u64, usage: u32, wants: [u32]) -> bool needs { std.Unsafe, Pool } {
+    let b = vk_make(v, VKF_BUFFER, vk_put(t, [12, 0, 0, size, usage.to_u64(), 0, 0]))
+    if b == 0 { return false }
+    let _ = vk_dev(v, VKF_BUFFER_NEEDS, b, t, 0)
+    let need = ld64(t)
+    let allowed = ld32(t + 16)
+    let kind = NONE
+    for w in wants { if kind == NONE { kind = vk_memory_type(v, t, allowed, w) } }
+    let m = vk_make(v, VKF_ALLOCATE, vk_put(t, [5, 0, need, kind.to_u64()]))
+    if m == 0 { return false }
+    let _ = vk_dev(v, VKF_BIND_BUFFER, b, m, 0)
+    let _ = vk_run(v, VKF_MAP, ld64(v + VKO_DEVICE), m, 0, 0xFFFF_FFFF_FFFF_FFFF, 0, to + 16, 0, 0)
+    st64(to, b)
+    st64(to + 8, m)
+    ld64(to + 16) != 0
+}
+
+/// Everything that is made once.
+@overflow(wrap)
+fn vk_objects(v: u64, t: u64) -> bool needs { std.Unsafe, Host, Pool } {
+    let dev = ld64(v + VKO_DEVICE)
+    // Set 0 has the uniform block and the framebuffer's pixel, set 1 the textures.
+    let binds = t + 0x100
+    let _ = vk_put(binds, [vk_two(0, 8), vk_two(1, 16), 0, vk_two(1, 10), vk_two(1, 16), 0])
+    st64(v + VKO_SET0, vk_make(v, VKF_SET_LAYOUT, vk_put(t, [32, 0, vk_two(0, if (ld32(v + VKO_CAPS) & GLC_FETCH) != 0 { 2 } else { 1 }), binds])))
+    for k in 0..8u64 { let _ = vk_put(binds + k * 24, [vk_two(k.to_u32(), 1), vk_two(1, 16), 0]) }
+    st64(v + VKO_SET1, vk_make(v, VKF_SET_LAYOUT, vk_put(t, [32, 0, vk_two(0, 8), binds])))
+    // Three vectors that change with every draw, or pass.
+    let push = vk_put32(t + 0x80, [17, 0, 48])
+    st64(v + VKO_LAYOUT, vk_make(v, VKF_LAYOUT, vk_put(t, [30, 0, vk_two(0, 2), v + VKO_SET0, 1, push])))
+    st64(v + VKO_PLAIN, vk_sampler(v, t, 1 << 31))
+    st64(v + VKO_SMOOTH, vk_sampler(v, t, 0x30))
+    for k in 0..VKP_WINDOW { st64(v + VKO_PASSES + k * 8, vk_pass_kind(v, t, k.to_u32(), 37)) }
+    for k in 0..VK_SLOTS {
+        let s = v + VKO_SLOTS + k * VKS_SIZE
+        st64(s + VKS_FENCE, vk_make(v, VKF_FENCE, vk_put(t, [8, 0, 0])))
+        st64(s + VKS_ACQUIRE, vk_make(v, VKF_SEMAPHORE, vk_put(t, [9, 0, 0])))
+        st64(s + VKS_POOL, vk_make(v, VKF_COMMAND_POOL, vk_put(t, [39, 0, vk_two(1, ld32(v + VKO_FAMILY))])))
+        if vk_dev(v, VKF_COMMANDS, vk_put(t, [40, 0, ld64(s + VKS_POOL), vk_two(0, 2)]), s + VKS_EARLY, 0) != 0 { return false }
+        st64(s + VKS_QUERIES, vk_make(v, VKF_QUERY_POOL, vk_put(t, [11, 0, vk_two(0, 0), VK_QUERIES.to_u64()])))
+        if !vk_buffer(v, t, s + VKS_STREAM, VK_STREAM, 1 | 16 | 128, [7, 6]) { return false }
+        st64(s + VKS_LIST, Host.zeroed(VK_LIST))
+        if ld64(s + VKS_LIST) == 0 { return false }
+    }
+    if !vk_buffer(v, t, v + VKO_BACK, 640 * 1024 * 8, 2, [14, 10, 6]) { return false }
+    st64(v + VKO_BACK + 24, 640 * 1024 * 8)
+    // What the driver made of our shaders before, if it is the same driver.
+    let old: Vec<u8> = []
+    if ld8(v + VKO_DIR) != 0 { old = read_file("${vk_read(v + VKO_DIR)}/vulkan.cache") }
+    let ok = old.len() > 32 && old[0] == 32 && old[4] == 1
+    if ok { for k in 0..24u64 { if old[8 + k] != ld8(v + VKO_REC + 0x700 + k) { ok = false } } }
+    let from: u64 = 0
+    if ok {
+        from = Host.zeroed(old.len())
+        if from != 0 { Host.copy_in(from, old) }
+    }
+    st64(v + VKO_CACHE, vk_make(v, VKF_CACHE, vk_put(t, [17, 0, 0, if from != 0 { old.len() } else { 0 }, from])))
+    if ld64(v + VKO_CACHE) == 0 { st64(v + VKO_CACHE, vk_make(v, VKF_CACHE, vk_put(t, [17, 0, 0, 0, 0]))) }
+    vk_recorder(v, t)
+}
+
+/// A sampler for the word `gl_fixed` makes: wrap s and t, magnify, minify, between levels, least and most
+/// level of detail.
+@overflow(wrap)
+fn vk_sampler(v: u64, t: u64, w: u32) -> u64 needs { std.Unsafe, Pool } {
+    let wraps = [2u32, 0, 1, 2]
+    let plain = w >> 31 != 0
+    let s = if plain { 2 } else { wraps[(w & 3).to_u64()] }
+    let q = if plain { 2 } else { wraps[(w >> 2 & 3).to_u64()] }
+    let mips = if plain { 0 } else { w >> 6 & 3 }
+    // Without mipmaps a little room above 0 still tells near from far.
+    let least = if mips == 0 { 0.0f32 } else { (w >> 8 & 255).to_f32() / 16.0f32 }
+    let most = if plain { 16.0f32 } else if mips == 0 { 0.25f32 } else { std.num.max((w >> 16 & 255).to_f32() / 16.0f32, least) }
+    let _ = vk_put(t, [31, 0, vk_two(0, if plain { 0 } else { w >> 4 & 1 }), vk_two(if plain { 0 } else { w >> 5 & 1 }, if mips == 2 { 1 } else { 0 }), vk_two(s, q), vk_two(2, 0), vk_two(0, 0x3F80_0000), 0, vk_two(least.to_bits(), most.to_bits()), 0])
+    vk_make(v, VKF_SAMPLER, t)
+}
+
+// Render passes. The framebuffer's are numbered colour + 3 * depth + 9 * unwanted: 0 to load, 1 to clear and
+// 2 for what is about to be covered, and whether the depth can be dropped afterwards.
+const VKP_MARKS: u64 = 18
+const VKP_NO_MARKS: u64 = 19
+const VKP_READ: u64 = 20 // a picture to be read by the processor
+const VKP_COPY: u64 = 21 // or by shaders
+const VKP_SHOW: u64 = 22 // the window's stand-in
+const VKP_WINDOW: u64 = 23
+
+/// Makes render pass `k`. Between passes everything is ready to be read by shaders.
+@overflow(wrap)
+fn vk_pass_kind(v: u64, t: u64, k: u32, format: u32) -> u64 needs { std.Unsafe, Pool } {
+    let n = k.to_u64()
+    let reads = (ld32(v + VKO_CAPS) & GLC_FETCH) != 0 && n < VKP_MARKS
+    let depth = n < VKP_READ
+    let load = if n < VKP_MARKS { k % 3 } else if n == VKP_MARKS { 0 } else if n == VKP_NO_MARKS || n >= VKP_SHOW { 1 } else { 2 }
+    let zload = if n < VKP_MARKS { k / 3 % 3 } else { 0 }
+    let end: u32 = if n == VKP_READ || n == VKP_SHOW { 6 } else if n == VKP_WINDOW { 1000001002 } else { 5 }
+    let _ = vk_put32(t + 0x100, [0, format, 1, load, 0, 2, 1, if load == 0 || load == 1 && n < VKP_MARKS { 5 } else { 0 }, end])
+    let _ = vk_put32(t + 0x124, [0, 126, 1, zload, if n < VKP_MARKS && k / 9 != 0 { 1 } else { 0 }, 2, 1, if zload != 2 { 4 } else { 0 }, 4])
+    let here: u32 = if reads { 1 } else { 2 }
+    let color = vk_put32(t + 0x180, [0, here])
+    let deep = vk_put32(t + 0x188, [1, if n < VKP_MARKS { 3 } else { 4 }])
+    let sub = vk_put(t + 0x200, [vk_two(if reads && vk_has(v, VKU_ORDERED) { 16 } else { 0 }, 0), if reads { 1 } else { 0 }, color, 1, color, 0, if depth { deep } else { 0 }, 0, 0])
+    let deps = t + 0x280
+    // Whatever was drawn, read or uploaded before, and whoever reads this afterwards.
+    let draw: u32 = 0x780
+    let _ = vk_put32(deps, [0xFFFF_FFFF, 0, draw | 0x1000, draw, 0x500 | 0x1000, 0x7B0, 0])
+    let _ = vk_put32(deps + 28, [0, 0xFFFF_FFFF, draw, draw | 0x1000, 0x500, 0x7B0 | 0x800, 0])
+    vk_make(v, VKF_PASS, vk_put(t, [38, 0, vk_two(0, if depth { 2 } else { 1 }), t + 0x100, 1, sub, 2, deps]))
+}
+
+// ---- Programs and pipelines -----------------------------------------------------------------------
+
+const VK_KEYS: u32 = 0x564B_0002 // changes with the meaning of a key
+
+const VKP_FLAT_COLOR: u32 = 0x8000 // programs of our own, for passes over a rectangle
+const VKP_FLAT_DEPTH: u32 = 0x8001
+const VKP_FLAT_LOAD: u32 = 0x8002
+const VKP_FLAT_FORMAT: u32 = 0x8003
+const VKP_FLAT_COPY: u32 = 0x8004
+const VKP_FLAT_SCREEN: u32 = 0x8005
+const VKP_FLAT_SHOW: u32 = 0x8006
+const VKP_FLAT_YUYV: u32 = 0x8007
+const VKP_FLAT_FILL: u32 = 0x8008
+
+/// The pipelines of the passes, and those that earlier runs needed.
+@overflow(wrap)
+fn vk_first(v: u64, t: u64) needs { std.Unsafe, Host, Pool } {
+    for k in 0..9u32 {
+        // Loading, converting and filling draw to the framebuffer.
+        let efb = k == 2 || k == 3 || k == 8
+        let n = vk_pipe(v, 0x8000 + k | (if efb { VKD_EFB } else { VKD_PLAIN }) << 16, 0xF00, 0, if k == 2 { 0x171 } else { 0 })
+        if k == 8 { for m in 1..15u32 { let _ = vk_pipe(v, 0x8008, m << 8, 0, 0) } }
+    }
+    st32(v + VKO_EARLY, ld32(v + VKO_PIPES))
+    if ld8(v + VKO_DIR) == 0 { return }
+    let b = read_file("${vk_read(v + VKO_DIR)}/vulkan.keys")
+    if b.len() < 16 || vk_word(b, 0) != VK_KEYS || vk_word(b, 4) != (ld32(v + VKO_CAPS) | ld32(v + VKO_USES) << 8 | ld32(v + VKO_SCALE) << 16) { return }
+    let np = vk_word(b, 8)
+    let nq = vk_word(b, 12)
+    if np > VK_MOST_PROGS || nq > VK_MOST_PIPES || b.len() != 16 + np.to_u64() * VK_PROG_SIZE + nq.to_u64() * 16 { return }
+    Host.copy_in(v + VKO_PROG, b[16..16 + np.to_u64() * VK_PROG_SIZE])
+    st32(v + VKO_PROGS, np)
+    let at = 16 + np.to_u64() * VK_PROG_SIZE
+    for _ in 0..nq {
+        if (vk_word(b, at) & 0xFFFF) < np { let _ = vk_pipe(v, vk_word(b, at), vk_word(b, at + 4), vk_word(b, at + 8), vk_word(b, at + 12)) }
+        at += 16
+    }
+    st32(v + VKO_EARLY, ld32(v + VKO_PIPES))
+    st32(v + VKO_SAVED, ld32(v + VKO_PIPES))
+}
+/// Says once that no more programs or pipelines fit, after which what needs new ones isn't drawn.
+fn vk_full(v: u64, what: str) needs { std.Unsafe, Pool } {
+    if ld32(v + VKO_FULL) == 0 { vk_tell("vulkan: no room for more $what, so some things won't be drawn") }
+    st32(v + VKO_FULL, 1)
+}
+@overflow(wrap)
+fn vk_word(b: [u8], o: u64) -> u32 { b[o].to_u32() | b[o + 1].to_u32() << 8 | b[o + 2].to_u32() << 16 | b[o + 3].to_u32() << 24 }
+
+/// Number of the pipeline that draws with program `what & 0xFFFF` to target `what >> 16`, wanted from now on.
+/// `how` has the vertex layout, << 8 the channels written, << 12 a logic operation + 1 and << 17 whether to
+/// blend; `mix` the equation, source and destination factor in 4, 5 and 5 bits, then the same for alpha.
+@overflow(wrap)
+fn vk_pipe(v: u64, what: u32, how: u32, mix: u32, depth: u32) -> u32 needs { std.Unsafe, Pool } {
+    let n = ld32(v + VKO_PIPES)
+    let z = if vk_has(v, VKU_DYNAMIC) { 0 } else { depth }
+    let h = stir(stir(1, vk_two(what, how)), vk_two(mix, z))
+    let slot = v + VKO_TABLE + (h & 0xFFFF) * 4
+    while ld32(slot) != 0 {
+        let k = ld32(slot) - 1
+        let e = v + VKO_PIPE + k.to_u64() * VK_PIPE_SIZE
+        if ld32(e + VKJ_WHAT) == what && ld32(e + VKJ_WHAT + 4) == how && ld32(e + VKJ_WHAT + 8) == mix && ld32(e + VKJ_WHAT + 12) == z {
+            // One from an earlier run may still be waiting its turn.
+            if k < ld32(v + VKO_EARLY) && Pool.load(e + VKJ_STATE) == 1 { vk_job(v, k, k) }
+            return k
+        }
+        h += 1
+        slot = v + VKO_TABLE + (h & 0xFFFF) * 4
+    }
+    if n == VK_MOST_PIPES {
+        vk_full(v, "pipelines")
+        return NONE
+    }
+    st32(slot, n + 1)
+    let e = v + VKO_PIPE + n.to_u64() * VK_PIPE_SIZE
+    let _ = vk_put32(e + VKJ_WHAT, [what, how, mix, z])
+    st32(v + VKO_PIPES, n + 1)
+    Pool.store(e + VKJ_STATE, 1)
+    if ld32(v + VKO_WORKERS) != 0 { vk_job(v, n, n) }
+    n
+}
+/// Gives `job` to the worker that `n` belongs to. A pipeline always goes to the same one, so none is made twice.
+@overflow(wrap)
+fn vk_job(v: u64, job: u32, n: u32) needs { std.Unsafe, Pool } {
+    let w = (n % ld32(v + VKO_WORKERS)).to_u64()
+    let tail = ld64(v + VKO_RING + w * 128)
+    st32(v + VKO_RINGS + w * 0x2_0000 + tail % 32768 * 4, job)
+    Pool.store(v + VKO_RING + w * 128, tail + 1)
+    Pool.post(v + VKO_MAKING, ld64(v + VKO_MAKING) + 1)
+}
+
+/// Makes pipelines: those the game needs now, then those it needed in earlier runs.
+@c_fn("gekko_vk_work") @overflow(wrap)
+fn on_vk_work(v: u64, none: u64, w: u32, count: u32) {
+    provide { std.Unsafe } { provide { Host, Pool } {
+        let t = v + VKO_DESK + w.to_u64() * 0x4_0000 + 16
+        let ring = v + VKO_RINGS + w.to_u64() * 0x2_0000
+        let next: u64 = 0
+        let early = w
+        while Pool.load(v + VKO_QUIT) == 0 {
+            let seen = Pool.load(v + VKO_MAKING)
+            if next != Pool.load(v + VKO_RING + w.to_u64() * 128) {
+                let job = ld32(ring + next % 32768 * 4)
+                next += 1
+                if job == VKJ_SAVE { vk_save(v, t) } else { vk_forge(v, t, job) }
+            } else if early < ld32(v + VKO_EARLY) {
+                vk_forge(v, t, early)
+                early += count
+            } else { Pool.wait(v + VKO_MAKING, seen) }
+        }
+        Pool.post(v + VKO_GONE + w.to_u64() * 8, 1)
+    } }
+}
+
+@overflow(wrap)
+fn vk_module(v: u64, t: u64, code: Vec<u32>) -> u64 needs { std.Unsafe, Host, Pool } {
+    if code.len() == 0 || code.len() * 4 > 0x3_0000 { return 0 }
+    for k in 0..code.len() { st32(t + 0x4000 + k * 4, code[k]) }
+    vk_make(v, VKF_MODULE, vk_put(t, [16, 0, 0, code.len() * 4, t + 0x4000]))
+}
+/// `s` with every `from` made `to`.
+fn vk_replace(s: [u8], from: str, to: str) -> std.bytes.Bytes {
+    let a = std.bytes.of_str(from)
+    let b = std.bytes.of_str(to)
+    let out = std.bytes.Bytes.with_capacity(s.len() + 256)
+    let k: u64 = 0
+    let kept: u64 = 0
+    while k + a.len() <= s.len() {
+        let same = s[k] == a[0]
+        if same { for q in 1..a.len() { if s[k + q] != a[q] { same = false } } }
+        if !same {
+            k += 1
+            continue
+        }
+        out.push_bytes(s[kept..k])
+        out.push_bytes(b)
+        k += a.len()
+        kept = k
+    }
+    out.push_bytes(s[kept..s.len()])
+    out
+}
+
+/// Makes pipeline `n` unless that has been done.
+@overflow(wrap)
+fn vk_forge(v: u64, t: u64, n: u32) needs { std.Unsafe, Host, Pool } {
+    let e = v + VKO_PIPE + n.to_u64() * VK_PIPE_SIZE
+    if Pool.load(e + VKJ_STATE) != 1 { return }
+    let what = ld32(e + VKJ_WHAT)
+    let how = ld32(e + VKJ_WHAT + 4)
+    let mix = ld32(e + VKJ_WHAT + 8)
+    let z = ld32(e + VKJ_WHAT + 12)
+    let program = what & 0xFFFF
+    let target = what >> 16
+    let vs = gl_text()
+    let fs = gl_text()
+    if program >= 0x8000 {
+        vs.push_str("void main(){gl_Position=vec4(gl_VertexIndex==1?3.0:-1.0,gl_VertexIndex==2?3.0:-1.0,0.0,1.0);}\n")
+        fs.push_str(vk_flat(program, ld32(v + VKO_SCALE)))
+    } else {
+        let k = v + VKO_PROG + program.to_u64() * VK_PROG_SIZE + 8
+        vs.push_bytes(gl_vertex(k).view_of())
+        fs.push_bytes(gl_fragment(k).view_of())
+        if vk_has(v, VKU_ZERO) {
+            // `N.w` is always 0, but the driver can't know.
+            fs = vk_replace(vk_replace(fs.view_of(), "a=ivec4(ivec3(0),", "a=ivec4(N.www,").view_of(), "b=ivec4(ivec3(0),", "b=ivec4(N.www,")
+        }
+    }
+    let vm = vk_module(v, t, vk_compile(vs.view_of(), false))
+    let fm = vk_module(v, t, vk_compile(fs.view_of(), true))
+    if vm == 0 || fm == 0 {
+        vk_tell("vulkan: no shader from\n${std.text.from_utf8_lossy(fs.view_of())}")
+        Pool.post(e + VKJ_STATE, 3)
+        return
+    }
+    let stages = vk_put(t + 0x200, [18, 0, vk_two(0, 1), vm, v + VKO_MAIN, 0, 18, 0, vk_two(0, 16), fm, v + VKO_MAIN, 0])
+    // Position, colours, coordinates.
+    let nc = how & 15
+    let nt = how >> 4 & 15
+    let at = t + 0x300
+    let count: u32 = 0
+    if program < 0x8000 {
+        let _ = vk_put32(at, [0, 0, 106, 0])
+        for k in 0..nc { let _ = vk_put32(at + (1 + k).to_u64() * 16, [1 + k, 0, 109, 12 + k * 16]) }
+        for k in 0..nt { let _ = vk_put32(at + (1 + nc + k).to_u64() * 16, [3 + k, 0, 106, 12 + nc * 16 + k * 12]) }
+        count = 1 + nc + nt
+    }
+    let bind = vk_put32(t + 0x2F0, [0, 12 + nc * 16 + nt * 12, 0])
+    let inputs = vk_put(t + 0x400, [19, 0, vk_two(0, if count != 0 { 1 } else { 0 }), bind, count.to_u64(), at])
+    let shape = vk_put(t + 0x440, [20, 0, vk_two(0, 3), 0])
+    let view = vk_put(t + 0x480, [22, 0, vk_two(0, 1), 0, 1, 0])
+    let clamp: u32 = if (ld32(v + VKO_CAPS) & GLC_CLAMP) != 0 { 1 } else { 0 }
+    let raster = vk_put(t + 0x4C0, [23, 0, vk_two(0, clamp), 0, 0, 0, 0, vk_two(0x3F80_0000, 0)])
+    let samples = vk_put(t + 0x500, [24, 0, vk_two(0, 1), 0, 0, 0])
+    let depth = t + 0x540
+    for k in 0..13u64 { st64(depth + k * 8, 0) }
+    let _ = vk_put(depth, [25, 0, vk_two(0, z & 1), vk_two(z >> 8 & 1, z >> 4 & 7)])
+    let channels = how >> 8 & 15
+    let logic = how >> 12 & 31
+    let part = vk_put32(t + 0x5C0, [how >> 17 & 1, mix >> 4 & 31, mix >> 9 & 31, mix & 15, mix >> 18 & 31, mix >> 23 & 31, mix >> 14 & 15, channels])
+    let ordered: u32 = if target == VKD_EFB && vk_has(v, VKU_ORDERED) { 1 } else { 0 }
+    let blend = vk_put(t + 0x600, [26, 0, vk_two(ordered, if logic != 0 { 1 } else { 0 }), vk_two(if logic != 0 { logic - 1 } else { 0 }, 1), part, 0, 0])
+    let moving = vk_put32(t + 0x640, [0, 1, 1000267006, 1000267007, 1000267008])
+    let change = vk_put(t + 0x660, [27, 0, vk_two(0, if target <= VKD_MARKS && vk_has(v, VKU_DYNAMIC) { 5 } else { 2 }), moving])
+    let pass = [0u64, VKP_MARKS, VKP_READ, VKP_WINDOW][target.to_u64()]
+    let info = vk_put(t + 0x700, [28, 0, vk_two(0, 2), stages, inputs, shape, 0, view, raster, samples, depth, blend, change, ld64(v + VKO_LAYOUT), ld64(v + VKO_PASSES + pass * 8), 0, 0, 0])
+    let r = vk_run(v, VKF_PIPELINES, ld64(v + VKO_DEVICE), ld64(v + VKO_CACHE), 1, info, 0, e + VKJ_HANDLE, 0, 0)
+    vk_drop(v, VKF_DESTROY_MODULE, vm)
+    vk_drop(v, VKF_DESTROY_MODULE, fm)
+    if r != 0 { vk_tell("vulkan: pipeline refused (${r.to_i32()}):\n${std.text.from_utf8_lossy(fs.view_of())}") }
+    Pool.post(e + VKJ_STATE, if r == 0 { 2 } else { 3 })
+}
+
+/// Writes what the driver compiled and what for, so that the next run can start with it.
+@overflow(wrap)
+fn vk_save(v: u64, t: u64) needs { std.Unsafe, Host, Pool } {
+    if ld8(v + VKO_DIR) == 0 { return }
+    let dir = vk_read(v + VKO_DIR)
+    let p = t
+    if vk_dev(v, VKF_CACHE_DATA, ld64(v + VKO_CACHE), p, 0) != 0 { return }
+    // Other threads may add to it meanwhile.
+    st64(p, ld64(p) + 0x10_0000)
+    let to = Host.zeroed(ld64(p))
+    if to != 0 && vk_dev(v, VKF_CACHE_DATA, ld64(v + VKO_CACHE), p, to) == 0 { let _ = Host.file_write(std.bytes.of_str("$dir/vulkan.cache"), bytes_at(to, ld64(p))) }
+    // The table may grow while it is copied, but what is there never changes.
+    let np = ld32(v + VKO_PROGS)
+    let nq = ld32(v + VKO_PIPES)
+    let out: Vec<u8> = []
+    let mine: u32 = 0
+    for k in 0..nq { if (ld32(v + VKO_PIPE + k.to_u64() * VK_PIPE_SIZE + VKJ_WHAT) & 0xFFFF) < np { mine += 1 } }
+    for w in [VK_KEYS, ld32(v + VKO_CAPS) | ld32(v + VKO_USES) << 8 | ld32(v + VKO_SCALE) << 16, np, mine] { le32(mut out, w) }
+    for b in bytes_at(v + VKO_PROG, np.to_u64() * VK_PROG_SIZE) { out.push(b) }
+    for k in 0..nq {
+        let e = v + VKO_PIPE + k.to_u64() * VK_PIPE_SIZE + VKJ_WHAT
+        if (ld32(e) & 0xFFFF) < np { for q in 0..4u64 { le32(mut out, ld32(e + q * 4)) } }
+    }
+    let _ = Host.file_write(std.bytes.of_str("$dir/vulkan.keys"), out)
+}
+
+/// Shaders of the passes; each computes `o` for the pixel `p`.
+@overflow(wrap)
+fn vk_flat(program: u32, scale: u32) -> str {
+    let head = "uniform ivec4 a;uniform ivec4 b;uniform vec4 c;layout(location=0) out vec4 o;\n"
+    let b = gl_text()
+    b.push_str(head)
+    b.push_str(match program & 15 {
+        0 | 1 | 3 => "uniform sampler2D s0;",
+        8 => "",
+        _ => "uniform sampler2D s0;uniform sampler2D s1;",
+    })
+    if program == VKP_FLAT_COPY {
+        // As the texture would be decoded: `a` is where from and the last pixel, `b` the kind of copy, what the
+        // pixels are (0 colour, 1 with 6 bits a channel, 3 depth), whether to halve and to take the brightness.
+        b.push_str("ivec4 one(ivec2 p){ivec2 q=min(p,a.zw);if(b.y==3){int z=min(int(texelFetch(s1,q,0).r*16777216.0),16777215);return ivec4(z>>16,z>>8&255,z&255,255);}\n")
+        b.push_str("ivec4 t=ivec4(texelFetch(s0,q,0)*255.0+0.5);return b.y==1&&b.z==1?t>>2:t;}\n")
+    }
+    if program == VKP_FLAT_YUYV { b.push_str("vec3 one(ivec2 f,vec2 q,ivec2 e){ivec2 t=clamp(f+e,ivec2(0),a.zw-1);vec4 v=texelFetch(s0,ivec2(t.x>>1,t.y),0)*255.0;float y=1.164*((t.x&1)==0?v.r-16.0:v.b-16.0);float u=v.g-128.0;float w=v.a-128.0;vec2 m=mix(1.0-q,q,vec2(e));return m.x*m.y*clamp(vec3(y+1.596*w,y-0.391*u-0.813*w,y+2.018*u)/255.0,0.0,1.0);}\n") }
+    b.push_str("void main(){ivec2 p=ivec2(gl_FragCoord.xy);\n")
+    match program {
+        VKP_FLAT_COLOR => {
+            // Colours are averaged and depths taken from the middle.
+            b.push_str("p=p*$scale;vec4 t=vec4(0.0);")
+            for y in 0..scale { for x in 0..scale { b.push_str("t+=texelFetch(s0,p+ivec2($x,$y),0);") } }
+            b.push_str("o=t/${scale * scale}.0;")
+        }
+        VKP_FLAT_DEPTH => b.push_str("int z=min(int(texelFetch(s0,p*$scale+${scale / 2},0).r*16777216.0),16777215);o=vec4(ivec4(z>>16,z>>8,z,0)&255)/255.0;"),
+        VKP_FLAT_LOAD => b.push_str("p=p/$scale;ivec4 z=ivec4(texelFetch(s1,p,0)*255.0+0.5);o=texelFetch(s0,p,0);gl_FragDepth=float(z.r<<16|z.g<<8|z.b)/16777216.0;"),
+        // The same 24 bits read as the other pixel format: a.x is 1 when going to 6 bits per channel.
+        VKP_FLAT_FORMAT => {
+            b.push_str("ivec4 v=ivec4(texelFetch(s0,p,0)*255.0+0.5);\nif(a.x==1){int k=v.r<<16|v.g<<8|v.b;v=ivec4(k>>18,k>>12,k>>6,k)&63;v=v<<2|v>>4;}\n")
+            b.push_str("else{v=v>>2;int k=v.r<<18|v.g<<12|v.b<<6|v.a;v=ivec4(k>>16&255,k>>8&255,k&255,255);}o=vec4(v)/255.0;")
+        }
+        VKP_FLAT_COPY => {
+            b.push_str("p=a.xy+p*(b.z+1);ivec4 v=one(p);if(b.z==1){v+=one(p+ivec2(1,0))+one(p+ivec2(0,1))+one(p+ivec2(1,1));v=b.y==1?v+(v>>6)&255:v>>2;}if(b.y!=1)v.a=255;\n")
+            b.push_str("if(b.w==1)v.r=(4096+66*v.r+129*v.g+25*v.b)>>8&255;int i=v.r;int l=v.r;\n")
+            b.push_str("if(b.x==0){i=(v.r>>4)*17;l=i;}else if(b.x==2){i=(v.r>>4)*17;l=(v.a>>4)*17;}else if(b.x==3)l=v.a;\n")
+            b.push_str("else if(b.x==7){i=v.a;l=v.a;}else if(b.x==9){i=v.g;l=v.g;}else if(b.x==10){i=v.b;l=v.b;}else if(b.x==11)l=v.g;else if(b.x==12){i=v.g;l=v.b;}\n")
+            b.push_str("ivec4 w=ivec4(i,i,i,l);if(b.x==6)w=v;\n")
+            b.push_str("if(b.x==4){v=v>>ivec4(3,2,3,0);w=ivec4(v.r<<3|v.r>>2,v.g<<2|v.g>>4,v.b<<3|v.b>>2,255);}\n")
+            b.push_str("if(b.x==5){int A=v.a>>5;if(A==7){v=v>>3;w=v<<3|v>>2;w.a=255;}else{w=(v>>4)*17;w.a=A<<5|A<<2|A>>1;}}\no=vec4(w)/255.0;")
+        }
+        // `a` is where from, the scale and the lowest line, `b` the weights of the lines above, here and below
+        // and the highest line, `c` the lines per line, the exponent and the last line.
+        VKP_FLAT_SCREEN => {
+            b.push_str("int y=min(a.y+int(floor(float(p.y)*c.x+0.5)),b.w);int x=a.x+p.x;\n")
+            b.push_str("vec3 h=floor(texelFetch(s0,ivec2(x,y),0).rgb*255.0+0.5);vec3 u=h*float(b.x+b.y+b.z);\n")
+            b.push_str("if(a.z==1)u=h*float(b.y)+floor(texelFetch(s0,ivec2(x,max(y-1,a.w)),0).rgb*255.0+0.5)*float(b.x)+floor(texelFetch(s0,ivec2(x,min(y+1,int(c.z))),0).rgb*255.0+0.5)*float(b.z);\n")
+            b.push_str("u=min(floor(u/64.0),vec3(255.0));if(c.y!=1.0)u=floor(pow(u/255.0,vec3(c.y))*255.0+0.001);o=vec4(u/255.0,1.0);")
+        }
+        // Pictures on the window: `c` is the rectangle's left and top edge and size.
+        VKP_FLAT_SHOW => b.push_str("vec2 q=(gl_FragCoord.xy-c.xy)/c.zw;o=vec4(textureLod(s0,q,0.0).rgb,1.0);"),
+        VKP_FLAT_YUYV => {
+            b.push_str("vec2 q=(gl_FragCoord.xy-c.xy)/c.zw;q=q*vec2(a.zw)-0.5;ivec2 f=ivec2(floor(q));q=q-vec2(f);\n")
+            b.push_str("o=vec4(one(f,q,ivec2(0,0))+one(f,q,ivec2(1,0))+one(f,q,ivec2(0,1))+one(f,q,ivec2(1,1)),1.0);")
+        }
+        _ => b.push_str("o=c;"),
+    }
+    b.push_str("}\n")
+    std.text.from_utf8_lossy(b.view_of())
+}
