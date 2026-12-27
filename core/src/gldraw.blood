@@ -32,6 +32,7 @@ const GLE_VERTEX: u32 = 0x8B31
 const GLE_FRAGMENT: u32 = 0x8B30
 const GLE_RENDERER: u32 = 0x1F01
 const GLE_VERSION: u32 = 0x1F02
+const GLE_SAMPLES: u32 = 0x9100 // GL_TEXTURE_2D_MULTISAMPLE
 const GLE_ROW: u32 = 0x0CF2 // GL_UNPACK_ROW_LENGTH
 
 // In OpenGL's block, after what `glcall.blood` keeps there.
@@ -57,6 +58,14 @@ const GLD_UBO_AT: u64 = 0x84C
 const GLD_ALIGN: u64 = 0x850
 const GLD_IBO: u64 = 0x86C
 const GLD_IBO_AT: u64 = 0x88C
+// With several samples for each pixel everything draws to GLD_MANY_FBO, and `glx_settle` makes of that what is in
+// GLD_COLOR and GLD_DEPTH, for whatever looks at those.
+const GLD_MANY: u64 = 0x8FC // samples of each pixel
+const GLD_MANY_FBO: u64 = 0xFE0
+const GLD_DEPTHS: u64 = 0xFE4 // its depths
+const GLD_NEAREST: u64 = 0xFE8 // the program for depths
+const GLD_BEHIND: u64 = 0xFEC // what is out of date: 1 colours, 2 depths
+const GLD_MARKED: u64 = 0xFF0 // the framebuffer of GLD_MASK, if GLD_MASK_FBO has samples
 const GLD_EMPTY: u64 = 0x854 // a vertex array of nothing
 const GLD_PLAIN: u64 = 0x858 // samplers
 const GLD_SMOOTH: u64 = 0x85C
@@ -139,6 +148,90 @@ fn glx_new_framebuffer(d: u64, color: u32, depth: u32) -> u32 needs { std.Unsafe
     let s = Pool.glx_1u(ld64(d + GLX_CHECK_FRAMEBUFFER), GLE_FRAMEBUFFER)
     if s != 0x8CD5 { glx_tell(d, "gl: framebuffer ${glx_hex(s)}") }
     f
+}
+
+/// A framebuffer whose pixels have several samples, with depths `depth` or new ones.
+fn glx_new_many(d: u64, depth: u32) -> u32 needs { std.Unsafe, Pool } {
+    let f = glx_make(d, GLX_GEN_FRAMEBUFFERS)
+    glx2(d, GLX_BIND_FRAMEBUFFER, GLE_FRAMEBUFFER, f)
+    for q in [(0x8CE0u32, GLE_RGBA8), (0x8D00, 0x8CAC)] {
+        let t = if q.0 == 0x8D00 { depth } else { 0 }
+        if t == 0 {
+            t = glx_make(d, GLX_GEN_TEXTURES)
+            // One unit past those `glx_bind` knows, where the depths then stay.
+            glx1(d, GLX_ACTIVE_TEXTURE, GLE_TEXTURE0 + 9)
+            glx2(d, GLX_BIND_TEXTURE, GLE_SAMPLES, t)
+            Pool.glx_6(ld64(d + GLX_SAMPLED), GLE_SAMPLES, ld32(d + GLD_MANY), q.1, ld32(d + GLD_W), ld32(d + GLD_H), 1)
+            if q.0 == 0x8D00 { st32(d + GLD_DEPTHS, t) }
+        }
+        Pool.glx_5(ld64(d + GLX_ATTACH_TEXTURE), GLE_FRAMEBUFFER, q.0, GLE_SAMPLES, t, 0)
+    }
+    glx1(d, GLX_ACTIVE_TEXTURE, GLE_TEXTURE0 + 9)
+    glx2(d, GLX_BIND_TEXTURE, GLE_SAMPLES, ld32(d + GLD_DEPTHS))
+    let s = Pool.glx_1u(ld64(d + GLX_CHECK_FRAMEBUFFER), GLE_FRAMEBUFFER)
+    if s == 0x8CD5 { return f }
+    glx_tell(d, "gl: framebuffer with samples ${glx_hex(s)}")
+    0
+}
+/// Averages the samples of framebuffer `from` into `to`.
+fn glx_average(d: u64, from: u32, to: u32) needs { std.Unsafe, Pool } {
+    let w = glx_int(d, GLD_W)
+    let h = glx_int(d, GLD_H)
+    glx_unset(d)
+    glx_area(d, GLX_SCISSOR, 0, 0, w, h)
+    glx4(d, GLX_COLOR_MASK, 1, 1, 1, 1)
+    glx2(d, GLX_BIND_FRAMEBUFFER, 0x8CA8, from)
+    glx2(d, GLX_BIND_FRAMEBUFFER, 0x8CA9, to)
+    Pool.glx_blit(ld64(d + GLX_BLIT), 0, 0, w, h, 0, 0, w, h, 0x4000, GLE_NEAREST)
+}
+/// Brings the colours, and with `deep` the depths, that others read up to date. Changes what is bound.
+fn glx_settle(d: u64, deep: bool) needs { std.Unsafe, Pool } {
+    let behind = ld32(d + GLD_BEHIND)
+    let to = ld32(d + GLD_EFB + ld32(d + GLD_CUR).to_u64() * 4)
+    if (behind & 1) != 0 { glx_average(d, ld32(d + GLD_MANY_FBO), to) }
+    if deep && (behind & 2) != 0 {
+        glx_quiet(d)
+        glx4(d, GLX_COLOR_MASK, 0, 0, 0, 0)
+        glx1(d, GLX_ENABLE, GLE_DEPTH_TEST)
+        glx1(d, GLX_DEPTH_FUNC, 0x207) // GL_ALWAYS
+        glx1(d, GLX_DEPTH_MASK, 1)
+        glx_use(d, ld32(d + GLD_NEAREST))
+        glx_cover(d, to, 0, 0, glx_int(d, GLD_W), glx_int(d, GLD_H), glx_int(d, GLD_W), glx_int(d, GLD_H))
+        behind = behind & ~2u32
+    }
+    st32(d + GLD_BEHIND, behind & ~1u32)
+}
+/// Starts drawing with samples if they were asked for and can be had.
+@overflow(wrap)
+fn glx_start_many(g: u64, d: u64) needs { std.Unsafe, Pool } {
+    let es = (ld32(d + GLD_CAPS) & GLC_ES) != 0
+    let version = glx_integer(d, 0x821B) * 10 + glx_integer(d, 0x821C)
+    if es { st64(d + GLX_SAMPLED, glx_find(d, "glTexStorage2DMultisample")) }
+    let many = ld32(g + GL_SAMPLES)
+    // GL_MAX_COLOR_TEXTURE_SAMPLES, GL_MAX_DEPTH_TEXTURE_SAMPLES
+    let most = std.num.min(glx_integer(d, 0x910E), glx_integer(d, 0x910F))
+    while many > 1 && many > most { many /= 2 }
+    // Programs that read the framebuffer would need all of its samples.
+    if es && version < 31 || (ld32(d + GLD_CAPS) & GLC_FETCH) != 0 || ld64(d + GLX_SAMPLED) == 0 || ld64(d + GLX_BLIT) == 0 { many = 1 }
+    st32(d + GLD_MANY, many)
+    if many > 1 {
+        let head = if es { "#version 310 es\nprecision highp float;\nprecision highp int;\nprecision highp sampler2DMS;\n" } else { "#version 410 core\n" }
+        let least = gl_text()
+        for k in 1..many { least.push_str("z=min(z,texelFetch(s,p,$k).r);") }
+        // The nearest, as in Dolphin.
+        let fragment = "${head}uniform sampler2DMS s;void main(){ivec2 p=ivec2(gl_FragCoord.xy);float z=texelFetch(s,p,0).r;${std.text.from_utf8_lossy(least.view_of())}gl_FragDepth=z;}\n"
+        let p = glx_link(d, std.bytes.of_str("${head}void main(){gl_Position=vec4(gl_VertexID==1?3.0:-1.0,gl_VertexID==2?3.0:-1.0,0.0,1.0);}\n"), std.bytes.of_str(fragment))
+        if p != 0 {
+            glx_use(d, p)
+            glx2(d, GLX_UNIFORM_1I, glx_uniform(d, p, "s"), 9)
+            st32(d + GLD_NEAREST, p)
+            st32(d + GLD_MANY_FBO, glx_new_many(d, 0))
+        }
+        if ld32(d + GLD_MANY_FBO) == 0 { many = 1 }
+    }
+    st32(d + GLD_MANY, many)
+    st32(g + GL_SAMPLES, many)
+    if many == 1 || es && version < 32 { st32(g + GL_EACH, 0) }
 }
 
 fn glx_forget(d: u64) needs { std.Unsafe } {
@@ -390,6 +483,8 @@ fn glx_open(g: u64, how: u32, times: u32, dir: [u8]) -> u32 needs { std.Unsafe, 
     st64(g + GL_GLX, d)
     if dir.len() < 1024 { Pool.glx_put(d + GLD_DIR, dir) }
     let caps = glx_caps(d)
+    // Two source colours do nearly the same and leave each sample its own.
+    if ld32(g + GL_SAMPLES) > 1 && (caps & GLC_DUAL) != 0 { caps = caps & ~(GLC_FETCH | GLC_BARRIER) }
     st32(d + GLD_CAPS, caps)
     // GL_MAX_TEXTURE_MAX_ANISOTROPY
     if glx_has(d, "GL_EXT_texture_filter_anisotropic") { st32(g + GL_SHARPEST, gl_power(glx_integer(d, 0x84FF))) }
@@ -408,6 +503,7 @@ fn glx_open(g: u64, how: u32, times: u32, dir: [u8]) -> u32 needs { std.Unsafe, 
     let small = glx_new_texture(d, GLE_RGBA8, EFB_W, GL_SMALL_H, GLE_RGBA, GLE_BYTE)
     for k in 0..2u64 { st32(d + GLD_LOAD + k * 4, glx_new_texture(d, GLE_RGBA8, EFB_W, EFB_H, GLE_RGBA, GLE_BYTE)) }
     for k in 0..2u64 { st32(d + GLD_EFB + k * 4, glx_new_framebuffer(d, ld32(d + GLD_COLOR + k * 4), ld32(d + GLD_DEPTH))) }
+    glx_start_many(g, d)
     st32(d + GLD_SMALL_FBO, glx_new_framebuffer(d, small, 0))
     for q in [(GLD_VBO, GLE_VERTICES, GL_VBO_SIZE), (GLD_UBO, GLE_NUMBERS, GL_UBO_SIZE), (GLD_IBO, GLE_INDICES, GL_IBO_SIZE)] {
         st32(d + q.0, glx_make(d, GLX_GEN_BUFFERS))
@@ -611,7 +707,7 @@ fn glx_count_take(d: u64) needs { std.Unsafe, Pool } {
     let v = glx_ask(d, GLX_GET_QUERY, ld32(e), 0x8866)
     let scale = ld32(d + GLD_SCALE)
     // Without exact counts, any pixel at all reads as a screenful.
-    let n = if (ld32(d + GLD_CAPS) & GLC_COUNT) != 0 { v / (scale * scale) } else if v != 0 { 640 * 528 } else { 0 }
+    let n = if (ld32(d + GLD_CAPS) & GLC_COUNT) != 0 { v / (scale * scale * ld32(d + GLD_MANY)) } else if v != 0 { 640 * 528 } else { 0 }
     let to = d + GLD_COUNTED + ld32(e + 4).to_u64() * 8
     st64(to, ld64(to) + n.to_u64())
 }
@@ -736,7 +832,7 @@ fn glx_draw(g: u64, r: u64, vertices: u64, count: u32, uniform_bytes: u32) needs
         glx_rects(d, r, box, first, n)
         for k in [GLT_FRAME, GLT_BLEND, GLT_LOGIC, GLT_MASK, GLT_ZMASK] { st32(d + GLD_SET + k * 4, NONE) }
     }
-    if glx_new(d, GLT_FRAME, cur.to_u32()) { glx2(d, GLX_BIND_FRAMEBUFFER, GLE_FRAMEBUFFER, ld32(d + GLD_EFB + cur)) }
+    if glx_new(d, GLT_FRAME, cur.to_u32()) { glx2(d, GLX_BIND_FRAMEBUFFER, GLE_FRAMEBUFFER, glx_efb(d)) }
     let rgb = gl_get(r, GLR_MASK) & 1
     let a = gl_get(r, GLR_MASK) >> 1 & 1
     if gl_get(r, GLR_ALPHA) != 0 {
@@ -785,15 +881,21 @@ fn glx_draw(g: u64, r: u64, vertices: u64, count: u32, uniform_bytes: u32) needs
 
 // ---- Framebuffer ----------------------------------------------------------------------------------
 
-/// The colour half in use, as a texture and as a framebuffer.
+/// The colour half in use, as a texture and as the framebuffer to draw to.
 @inline(always) @overflow(wrap) fn glx_color(d: u64) -> u32 needs { std.Unsafe } { ld32(d + GLD_COLOR + ld32(d + GLD_CUR).to_u64() * 4) }
-@inline(always) @overflow(wrap) fn glx_efb(d: u64) -> u32 needs { std.Unsafe } { ld32(d + GLD_EFB + ld32(d + GLD_CUR).to_u64() * 4) }
+@inline(always) @overflow(wrap) fn glx_efb(d: u64) -> u32 needs { std.Unsafe } {
+    if ld32(d + GLD_MANY) == 1 { return ld32(d + GLD_EFB + ld32(d + GLD_CUR).to_u64() * 4) }
+    // Whatever draws forgets what is bound when it is done, or this comes from `glx_draw` once until something looks.
+    st32(d + GLD_BEHIND, 3)
+    ld32(d + GLD_MANY_FBO)
+}
 
 /// Writes the framebuffer's rectangle as 24-bit words of the console's pixel format to 640-wide arrays;
 /// either can be 0. `six` means 6 bits for each of four channels.
 @overflow(wrap)
 fn glx_fetch(g: u64, color: u64, depth: u64, six: u32, x: i32, y: i32, w: i32, h: i32) needs { std.Unsafe, Pool } {
     let d = ld64(g + GL_GLX)
+    glx_settle(d, depth != 0)
     glx_quiet(d)
     for k in 0..2u32 {
         let out = if k == 0 { color } else { depth }
@@ -859,6 +961,7 @@ fn glx_cover_all(d: u64) needs { std.Unsafe, Pool } {
 /// Reads the framebuffer's bits as the other pixel format.
 fn glx_reformat(g: u64, six: u32) needs { std.Unsafe, Pool } {
     let d = ld64(g + GL_GLX)
+    glx_settle(d, false)
     glx_quiet(d)
     glx_bind(d, 0, glx_color(d), ld32(d + GLD_PLAIN))
     let e = glx_small(d, GLS_FORMAT)
@@ -887,9 +990,10 @@ fn glx_clear(g: u64, x: i32, y: i32, w: i32, h: i32, color: u32, z: u32, what: u
 
 // ---- Copies that stay here ------------------------------------------------------------------------
 
-/// Gets ready to draw to image `n`, `w` by `h` of the console's pixels, from the framebuffer.
+/// Gets ready to draw to image `n`, `w` by `h` of the console's pixels, from the framebuffer, or its depths if `deep`.
 @overflow(wrap)
-fn glx_copy_to(d: u64, n: u32, w: i32, h: i32) needs { std.Unsafe, Pool } {
+fn glx_copy_to(d: u64, n: u32, w: i32, h: i32, deep: bool) needs { std.Unsafe, Pool } {
+    glx_settle(d, deep)
     let m = glx_at(d, n)
     glx_size_image(d, m, w * glx_int(d, GLD_SCALE), h * glx_int(d, GLD_SCALE), 0)
     glx2(d, GLX_BIND_FRAMEBUFFER, GLE_FRAMEBUFFER, ld32(d + GLD_COPY_FBO))
@@ -904,7 +1008,7 @@ fn glx_copy_to(d: u64, n: u32, w: i32, h: i32) needs { std.Unsafe, Pool } {
 fn glx_copy_texture(g: u64, n: u32, x: i32, y: i32, w: i32, h: i32, how: u32) needs { std.Unsafe, Pool } {
     let d = ld64(g + GL_GLX)
     let scale = glx_int(d, GLD_SCALE)
-    glx_copy_to(d, n, w, h)
+    glx_copy_to(d, n, w, h, (how >> 4 & 15) == 3)
     let e = glx_small(d, GLS_COPY)
     glx_4i(d, ld32(e + 4), x * scale, y * scale, glx_int(d, GLD_W) - 1, glx_int(d, GLD_H) - 1)
     glx_4i(d, ld32(e + 8), (how & 15).to_i32(), (how >> 4 & 15).to_i32(), (how >> 8 & 1).to_i32(), (how >> 9 & 1).to_i32())
@@ -916,7 +1020,7 @@ fn glx_copy_texture(g: u64, n: u32, x: i32, y: i32, w: i32, h: i32, how: u32) ne
 fn glx_copy_screen(g: u64, n: u32, x: i32, y: i32, w: i32, h: i32, lines: i32, weights: u32, first: i32, last: i32, ratio: f32, power: f32) needs { std.Unsafe, Pool } {
     let d = ld64(g + GL_GLX)
     let scale = glx_int(d, GLD_SCALE)
-    glx_copy_to(d, n, w, lines)
+    glx_copy_to(d, n, w, lines, false)
     let e = glx_small(d, GLS_SCREEN)
     glx_4i(d, ld32(e + 4), x * scale, y * scale, scale, first)
     glx_4i(d, ld32(e + 8), (weights & 255).to_i32(), (weights >> 8 & 255).to_i32(), (weights >> 16 & 255).to_i32(), (y + h) * scale - 1)
@@ -1034,7 +1138,10 @@ fn glx_box_start(g: u64) needs { std.Unsafe, Pool } {
     if ld32(d + GLD_MASK_FBO) == 0 {
         st32(d + GLD_MASK, glx_new_texture(d, GLE_RGBA8, w, h, GLE_RGBA, GLE_BYTE))
         st32(d + GLD_NOW_TEX, NONE)
-        st32(d + GLD_MASK_FBO, glx_new_framebuffer(d, ld32(d + GLD_MASK), ld32(d + GLD_DEPTH)))
+        if ld32(d + GLD_MANY) > 1 {
+            st32(d + GLD_MARKED, glx_new_framebuffer(d, ld32(d + GLD_MASK), 0))
+            st32(d + GLD_MASK_FBO, glx_new_many(d, ld32(d + GLD_DEPTHS)))
+        } else { st32(d + GLD_MASK_FBO, glx_new_framebuffer(d, ld32(d + GLD_MASK), ld32(d + GLD_DEPTH))) }
     }
     glx2(d, GLX_BIND_FRAMEBUFFER, GLE_FRAMEBUFFER, ld32(d + GLD_MASK_FBO))
     glx_area(d, GLX_SCISSOR, 0, 0, w, h)
@@ -1050,6 +1157,7 @@ fn glx_box(g: u64, out: u64) needs { std.Unsafe, Pool } {
     let top: i32 = 0xFFFF
     let bottom: i32 = 0
     if ld32(d + GLD_MASK_FBO) != 0 {
+        if ld32(d + GLD_MARKED) != 0 { glx_average(d, ld32(d + GLD_MASK_FBO), ld32(d + GLD_MARKED)) }
         glx_quiet(d)
         glx_bind(d, 0, ld32(d + GLD_MASK), ld32(d + GLD_PLAIN))
         let e = glx_small(d, GLS_COLOR)

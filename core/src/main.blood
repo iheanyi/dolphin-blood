@@ -195,7 +195,6 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let scale: u32 = 1
     let slow: u32 = 0 // 32 to have the processor transform vertices
     let window = (0i32, 0i32) // size of the hardware renderers' pictures, if not 640 x 480 times the scale
-    let nicer: Vec<(u32, u32)> = []
     let programs = ""
     let fields: u32 = 0
     let shot = ""
@@ -206,6 +205,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let interp = false
     let lock: u64 = 0
     let rounds: u64 = 0
+    let shapes: u64 = 0
     let seed: u64 = 1
     let told = "" // settings, from --set
     let k: u64 = 0
@@ -222,6 +222,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         }
         if args[k] == "--fuzz" && k + 2 < args.len() {
             rounds = std.num.parse_u64(args[k + 1]) ?? 0
+            seed = std.num.parse_u64(args[k + 2]) ?? 1
+            k += 3
+            continue
+        }
+        if args[k] == "--fuzz-vertices" && k + 2 < args.len() {
+            shapes = std.num.parse_u64(args[k + 1]) ?? 0
             seed = std.num.parse_u64(args[k + 2]) ?? 1
             k += 3
             continue
@@ -304,7 +310,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         }
         if k + 1 < args.len() {
             if gl_option(args[k], args[k + 1]) is .Some(s) {
-                nicer.push(s)
+                let _ = in_told(mut told, gl_told(s))
                 k += 2
                 continue
             }
@@ -465,7 +471,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     if games.len() != 0 { return 0 }
     if in_number(in_run(told), "Core.FallbackRegion") == 2 { pal = true }
     if path == "" {
-        std.sys.Stdio.eprintln("usage: gekko [--interp] [--mmu] [--pal] [--component] [--language 0-5] [--set NAME=VALUE]... [--list-settings] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--heard FILE] [--speed PERCENT,...] [--sound NAME=NUMBER]... [--card-a FILE] [--card-b FILE] [--folder-a DIR] [--folder-b DIR] [--folder-image FILE] [--device NAME VALUE]... [--keys USB,...] [--mic FILE] [--sram FILE] [--import-save FILE.gci]... [--export-saves PREFIX] [--disc2 FILE] [--cheats FILE.ini] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--renderer software|gl|gl-fast|both|vulkan|vulkan-fast|vulkan-both|metal|metal-fast|metal-both|metal-both-fast] [--scale N] [--window W H] [--vertices gpu|cpu] $GL_OPTIONS [--programs DIR] [--hash] [--dsp hle|lle] [--resets N] [--about] [--game ID[rREVISION]]... [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
+        std.sys.Stdio.eprintln("usage: gekko [--interp] [--mmu] [--pal] [--component] [--language 0-5] [--set NAME=VALUE]... [--list-settings] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--heard FILE] [--speed PERCENT,...] [--sound NAME=NUMBER]... [--card-a FILE] [--card-b FILE] [--folder-a DIR] [--folder-b DIR] [--folder-image FILE] [--device NAME VALUE]... [--keys USB,...] [--mic FILE] [--sram FILE] [--import-save FILE.gci]... [--export-saves PREFIX] [--disc2 FILE] [--cheats FILE.ini] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--renderer software|gl|gl-fast|both|vulkan|vulkan-fast|vulkan-both|metal|metal-fast|metal-both|metal-both-fast] [--scale N] [--window W H] [--vertices gpu|cpu] $GL_OPTIONS [--programs DIR] [--hash] [--dsp hle|lle] [--resets N] [--about] [--game ID[rREVISION]]... [--lockstep BLOCKS] [--fuzz ROUNDS SEED] [--fuzz-vertices ROUNDS SEED] FILE")
         return 2
     }
     if about {
@@ -517,13 +523,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                     "both" | "gl-both" => 1,
                     "both-fast" | "gl-both-fast" => 3,
                     _ => 0,
-                } | (if metal { 16 } else if vulkan { 8 } else { 0 }) | slow
+                } | (if metal { 16 } else if vulkan { 8 } else { 0 }) | slow | gl_first(in_run(told))
                 if !gl_start(c, 0, scale, mode, std.bytes.of_str(programs)) {
                     std.sys.Stdio.eprintln("no usable ${if metal { "Metal" } else if vulkan { "Vulkan" } else { "OpenGL" }}")
                     return 1
                 }
                 gl_apply(c, in_run(told))
-                for s in nicer { gl_set(c, s.0, s.1) }
             }
             // Test programs end with a software reset; `resets` of them are gone through before that.
             pe_end_on_reset(c, resets + 1)
@@ -556,6 +561,13 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             }
             let began = get(c, H_FRAMES)
             let codes = pg_codes(pg_game_text(c), mine)
+            if shapes != 0 {
+                if sp_loader_check(c, shapes, seed) is .Some(n) {
+                    std.sys.Stdio.eprintln("fuzz ok: $n vertices in $shapes formats")
+                    return 0
+                }
+                return 1
+            }
             if interp {
                 let sound: Vec<u8> = []
                 let heard: u32 = 0

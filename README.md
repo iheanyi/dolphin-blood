@@ -39,7 +39,7 @@ It is not a complete port of Dolphin: Dolphin is about 500,000 lines and this is
 - **Cheats**: switching one off doesn't undo what it already wrote to memory
 - **Two-disc games**: only tried with test discs, not with a real game
 - **Wii**: nothing at all; GameCube comes first
-- **Devices on Android**: only a folder as a memory card has been tried there. The app has no screen for them: they are set in `devices.txt`
+- **Devices on Android**: only a folder as a memory card has been tried there. They are set under Settings > Devices, except SD cards, cartridges and the broadband adapter's address: those go in `devices.txt`
 - Dolphin's built-in Game Boy Advance, netplay, debugger, x86-64
 
 ## Speed
@@ -51,8 +51,11 @@ on a busier Mac. Vulkan on a phone hasn't been measured.
 | Part of the game | Dolphin | This port |
 |---|---|---|
 | Metroid Prime, logos and title, first 20 s (median of 5) | 3.3 s | 2.5 s |
-| Metroid Prime, space cutscene, 50 s of 3D (median of 4) | 21.8 s | 20.7 s |
-| Twilight Princess, opening ride, 50 s of 3D (median of 4) | 6.6 s | 9.2 s |
+| Metroid Prime, space cutscene, 50 s of 3D (median of 5) | 22.3 s | 17.6 s |
+| Twilight Princess, opening ride, 50 s of 3D (median of 5) | 6.6 s | 6.7 s |
+
+The first start of a game is slower than this: Metal has to compile programs the Mac hasn't seen, or has
+forgotten. In Twilight Princess that is 4 to 7 s in all, which these numbers leave out as another process does it. It shows as stutter.
 
 Idle loops are skipped when one lap provably changes nothing. In 3D most of the time goes to the game's own translated code.
 
@@ -72,8 +75,9 @@ Android app needs a JDK and the Android SDK with its build tools, platform 36 an
     out/gekko --game GZ2E01                   # the settings, patches and codes a game gets
     out/desktop --import-save FILE.gci --export-saves DIR   # moves saves, with or without a game
 
-`--filter nearest|linear` forces how textures are filtered and `--anisotropy 2` to `16` keeps slanted ones sharp, both
-in the fast renderers only; `--vertices cpu` keeps vertices off the GPU.
+`--filter nearest|linear` forces how textures are filtered and `--anisotropy 2` to `16` keeps slanted ones sharp;
+`--msaa 2`, `4` or `8` smooths edges with that many samples a pixel, or as many as the GPU has, and `--ssaa on` smooths
+within textures too. All of these are for the fast renderers only. `--vertices cpu` keeps vertices off the GPU.
 
 `--aspect 4:3|auto|16:9|stretch` sets the picture's shape. `--widescreen-hack on` shows more of the world in a wider one
 instead of stretching it. It has the faults it has in Dolphin: things may be missing at the sides, and what a game draws
@@ -83,6 +87,10 @@ graphics settings.
 `FILE` is a disc image or a DOL. Saves go to `~/.dolphin-blood`. F5 saves the state, F7 loads it, F9 resets,
 F11 is fullscreen, Tab runs at full speed and Esc quits. F1, or a gamepad's back button, opens a menu
 for changing the disc and for cheats: Action Replay and Gecko codes in `~/.dolphin-blood/<game code>.ini`. On Android, "Open a game" picks a file, and Select or Back opens the menu; a gamepad is enough for everything.
+
+Controls, hotkeys and settings can be changed in both apps, for all games or for one. Holding Back on a gamepad makes its
+other buttons hotkeys: R1 saves the state and L1 loads it, left and right change the slot, of which there are 10 with
+pictures, R2 is fast forward and Start pauses.
 
 `devices.txt` beside the saves says what is plugged in, one `name = value` a line: `port1` to `port4` (`pad`, `keyboard`,
 `wheel`, `mat`, `bongos`, `gba`), `slot-a` and `slot-b` (`card`, `folder`, `mic`, `sd FILE`, `cartridge FILE`, `none`),

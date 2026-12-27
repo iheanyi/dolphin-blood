@@ -29,6 +29,8 @@ pub fn in_settings() -> Vec<InSetting> { [
     in_row("Graphics", "Video_Settings.wideScreenHack", "switch", "False", IN_NOW, IN_BOTH, "Widescreen hack", "Where the picture is wider than the game's, show more of the world instead of stretching it. Things may be missing at the sides"),
     in_row("Graphics", "Video_Enhancements.MaxAnisotropy", "0=Off|1=2x|2=4x|3=8x|4=16x", "0", IN_NOW, IN_BOTH, "Anisotropic filtering", "Keeps floors and walls sharp that are seen at an angle"),
     in_row("Graphics", "Video_Enhancements.ForceTextureFiltering", "0=As the game says|1=Nearest|2=Linear", "0", IN_NOW, IN_BOTH, "Texture filtering", "Nearest shows every texel, linear blurs them all"),
+    in_row("Graphics", "Video_Settings.MSAA", "1=Off|2=2 samples|4=4 samples|8=8 samples", "1", IN_START, IN_BOTH, "Antialiasing", "Smooth edges, or as smooth as this GPU can. Not while drawing is exact"),
+    in_row("Graphics", "Video_Settings.SSAA", "switch", "False", IN_START, IN_BOTH, "Antialiasing within textures too", "Works out the colour of every sample, which is much slower"),
     in_row("Graphics", "App.CpuVertices", "False=GPU|True=Processor", "False", IN_START, IN_BOTH, "Vertices", "Who moves them, unless drawing is exact"),
     in_row("Sound", "Core.DSPHLE", "True=High level, fast|False=Interpreted, exact but slow", "True", IN_START, IN_BOTH, "Sound processor", ""),
     in_row("Sound", "DSP.Volume", "0..100/5 %", "100", IN_NOW, IN_BOTH, "Volume", ""),

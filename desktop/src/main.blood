@@ -147,7 +147,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                 if o.renderer == "" { o.renderer = match gekko.in_text(cf, "App.Renderer") { "exact" => "metal", "software" => "software", _ => "metal-fast" } }
                 if o.scale == 0 { o.scale = gekko.in_number(cf, "Video_Settings.InternalResolution").to_u32() }
                 // 32 has the processor transform them.
-                if gekko.in_on(cf, "App.CpuVertices") { o.slow = 32 }
+                o.slow = (if gekko.in_on(cf, "App.CpuVertices") { 32 } else { 0 }) | gekko.gl_first(cf)
                 if (o.threads ?? 1) != 0 && o.renderer == "software" { gekko.gpu_threads(c, o.threads ?? 0) }
                 gekko.Jit.new(c)?
             } catch {
