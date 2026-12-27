@@ -228,6 +228,12 @@ pub fn in_label(cf: InConfig, s: InSetting) -> str {
     if in_range(s.values.split("|")[0]) is .Some((_, _, _, "%")) { "$v%" } else { v }
 }
 
+/// Whether the game has a value of its own.
+pub fn in_own(cf: InConfig, name: str) -> bool {
+    let (section, key) = in_split(name)
+    in_ini(cf.game, section, key) is .Some(_)
+}
+
 /// Adds `NAME=VALUE`, as given on a command line, to the text of settings for this run. "" or what is wrong with it.
 pub fn in_told(mut run: str, what: str) -> str {
     let Some(e) = in_equals(what) else { return "$what is not NAME=VALUE" }
@@ -257,8 +263,7 @@ pub fn in_carry(old: str, fresh: str) -> str {
 pub fn in_table(cf: InConfig) -> str {
     let out = ""
     for s in in_settings() {
-        let (section, key) = in_split(s.name)
-        let own = in_ini(cf.game, section, key) is .Some(_)
+        let own = in_own(cf, s.name)
         out.push("${s.page}\t${s.name}\t${s.when}\t${s.app}\t${s.title}\t${s.help}\t${in_text(cf, s.name)}\t${in_label(cf, s)}\t${if own { "1" } else { "0" }}")
         for q in in_choices(s) { out.push("\t${q.0}\t${q.1}") }
         out.push("\n")

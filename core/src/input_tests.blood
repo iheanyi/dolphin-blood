@@ -235,3 +235,35 @@ test "slots and times" {
     assert in_speed_step(10, false) == 10
     assert in_speed_step(0, false) == 300
 }
+
+test "what Java asks" {
+    provide { std.Unsafe } { provide { Host } {
+        let map = in_app(12, "/nowhere", std.bytes.of_str(""), 0)
+        assert map.len() > 1000
+        // A and Back held on a gamepad of port 1.
+        let ask: Vec<u8> = []
+        for v in [2u32, 0, 512, 1_000_000, 0, 516, 1_000_000, 0, 0, 0, 0, 0, 0] { le32(mut ask, v) }
+        for v in map { ask.push(v) }
+        let r = InWords { at: 0 }
+        let a = in_app(14, "", ask, 0)
+        assert a.len() == 16 * 4 + 5 * 8
+        assert in_word(a, mut r) == 0
+        assert in_word(a, mut r) == 0x0180_8080
+        r.at = 64
+        assert in_word64(a, mut r) == 0
+        r.at = 88
+        assert in_word64(a, mut r) == 1 << IN_MENU
+        assert in_app(14, "", [], 0).len() == 0
+        // Nothing, then A.
+        let moments: Vec<u8> = []
+        for v in [2u32, 0, 1, 0, 512, 1_000_000] { le32(mut moments, v) }
+        assert std.text.from_utf8_lossy(in_app(19, "", moments, 0)) == "`Button S`"
+        assert std.text.from_utf8_lossy(in_app(21, "/nowhere", std.bytes.of_str("-1 1 -1 -1\nThor\nPad\n"), 0)) == "0 1 -1 -1"
+        assert std.text.from_utf8_lossy(in_app(20, "", [0, 0, 0, 0, 0, 0, 0, 0], 0)).starts_with("0\n0.00 0.00\n0.00")
+        assert std.text.from_utf8_lossy(in_app(15, "/nowhere", std.bytes.of_str("GALE01"), 4)).starts_with("2\tGeneral/Emulation Menu\tEmulation Menu\tF1 | Back | Guide\t")
+        assert std.text.from_utf8_lossy(in_app(29, "/nowhere", std.bytes.of_str("[Gecko]\n"), 0)) == "[Gecko]\n"
+        let codes = in_app(28, "", std.bytes.of_str(""), 0)
+        r.at = 96 * 4
+        assert in_word(codes, mut r) == 512
+    } }
+}

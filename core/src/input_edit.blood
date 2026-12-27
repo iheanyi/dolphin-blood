@@ -27,6 +27,14 @@ fn in_put_file(cf: InConfig, file: str, text: str) -> bool needs { std.Unsafe, H
     let _ = Host.make_dir(std.bytes.of_str("${cf.dir}/profiles"))
     Host.file_write(std.bytes.of_str(file), std.bytes.of_str(text)) != 0
 }
+/// What a control or hotkey is on, as it is written.
+pub fn in_bound_to(cf: InConfig, port: u32, name: str) -> str needs { std.Unsafe, Host } {
+    let (file, section) = in_place(cf, port)
+    if in_section(in_file(file), section) is .Some(text) { if in_ini("[P]\n$text", "P", name) is .Some(v) { return v } }
+    if port < IN_KEYS_PORT { return if in_section(in_file(file), section) is .Some(_) { "" } else { in_ini("[P]\n${in_port_start(port)}", "P", name) ?? "" } }
+    for h in in_hotkeys() { if h.0 == name { return h.1.clone() } }
+    ""
+}
 /// Everything of a port, or all hotkeys, back to how they are without a file.
 pub fn in_unbind(cf: InConfig, port: u32) -> bool needs { std.Unsafe, Host } {
     let (file, section) = in_place(cf, port)

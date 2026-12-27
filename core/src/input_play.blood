@@ -23,7 +23,7 @@ pub struct InPlay { cf: InConfig, base: str, old: str, slot: u32, paused: bool, 
 /// For the game in `c`, whose file is called `name`.
 pub fn in_play(c: Cpu, cf: InConfig, name: str) -> InPlay needs { std.Unsafe } {
     let id = rt_game_id(c)
-    InPlay { cf: move cf, base: "${cf.dir}/${if id == "" { name.clone() } else { id }}", old: "${cf.dir}/$name.state", slot: 1, paused: false, fast: false, faster: false, step: false, held: 0, moved: false, undo: [], says: [] }
+    InPlay { cf: cf.clone(), base: "${cf.dir}/${if id == "" { name.clone() } else { id }}", old: "${cf.dir}/$name.state", slot: 1, paused: false, fast: false, faster: false, step: false, held: 0, moved: false, undo: [], says: [] }
 }
 
 fn in_hot(pressed: u64, k: u64) -> bool { (pressed >> k & 1) != 0 }
@@ -100,7 +100,7 @@ fn in_speed_step(v: i32, up: bool) -> i32 {
 
 /// Files of states: `GALE01.s01` to `.s10` as Dolphin names them, `.auto` from leaving, and `.undo`, the last one saved over.
 /// Beside each is its picture, a BMP file whose spare field has the time.
-fn in_slot_file(base: str, n: u32) -> str { "$base.s${if n < 10 { "0" } else { "" }}$n" }
+pub fn in_slot_file(base: str, n: u32) -> str { "$base.s${if n < 10 { "0" } else { "" }}$n" }
 fn in_there(path: str) -> bool needs { std.Unsafe, Host } {
     let p = Host.file_map(std.bytes.of_str(path))
     if p == 0 { return false }
@@ -180,6 +180,8 @@ fn in_load_slot(mut g: InPlay, c: Cpu, n: u32) needs { std.Unsafe, Host, Pool } 
     }
     in_load(mut g, c, in_slot_file(g.base, n), "Loaded slot $n", "The state in slot $n is from another version or game")
 }
+/// Loads the only state there was before there were slots.
+pub fn in_load_old(mut g: InPlay, c: Cpu) needs { std.Unsafe, Host, Pool } { in_load(mut g, c, g.old, "State loaded", "There is no such state, or it is from another version") }
 /// Loads a state, keeping what was before. One that fails half way leaves nothing to go on with, so that goes back at once.
 fn in_load(mut g: InPlay, c: Cpu, file: str, good: str, bad: str) needs { std.Unsafe, Host, Pool } {
     let b = read_file(file)
@@ -239,6 +241,16 @@ pub fn in_picture(c: Cpu, w: u32, h: u32) -> Vec<u8> needs { std.Unsafe, Host, P
         le32(mut out, 0xFF00_0000 | red << 16 | green << 8 | blue)
     } }
     out
+}
+/// Writes a picture of the screen to a file of its own in the folder `screenshots`.
+pub fn in_shot(mut g: InPlay, c: Cpu, w: u32, h: u32) needs { std.Unsafe, Host, Pool } {
+    let dir = "${g.cf.dir}/screenshots"
+    let _ = Host.make_dir(std.bytes.of_str(dir))
+    let n: u32 = 1
+    let base = "$dir/${if g.cf.id == "" { "program" } else { g.cf.id.clone() }}"
+    while in_there("$base-$n.bmp") { n += 1 }
+    let ok = Host.file_write(std.bytes.of_str("$base-$n.bmp"), in_picture(c, w, h)) != 0
+    g.says.push(if ok { "Picture written to $base-$n.bmp" } else { "Could not write the picture" })
 }
 /// Metal only lets a window's pictures be read if it is told before they are made. With 0, tells it and returns the
 /// window's layer; with that, takes it back.

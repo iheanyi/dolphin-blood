@@ -1,0 +1,145 @@
+/// What the Android app's Java asks of the files beside this one, through `Core.call`: numbers from 10 up.
+///
+/// `path` is the folder of saves unless something else is said. Texts are lines, the first being the game's code or "";
+/// numbers are 32 bits each, the low byte first, with levels in millionths.
+namespace gekko
+
+fn in_line(all: [str], k: u64) -> str { if k < all.len() { all[k].clone() } else { "" } }
+
+pub fn in_app(what: i32, path: str, data: [u8], n: u64) -> Vec<u8> needs { std.Unsafe, Host } {
+    // These come many times a second.
+    if what == 14 { return in_app_step(data) }
+    if what == 19 { return in_app_catch(data, n != 0) }
+    if what == 20 { return in_app_measure(data) }
+    let text = std.text.from_utf8_lossy(data)
+    let l = text.split("\n")
+    let port = (n % 8).to_u32()
+    let cf = in_open(if what == 27 || what == 29 { "" } else { path }, if what == 21 || what == 22 { "" } else { l[0] }, "")
+    let out = match what {
+        10 => in_table(cf),
+        // Name, value and whether for this game only; a value of "-" is none.
+        11 => in_done(in_keep(mut cf, in_line(l, 1), if in_line(l, 2) == "-" { .None } else { .Some(in_line(l, 2)) }, in_line(l, 3) == "1")),
+        12 => {
+            let words: Vec<u8> = []
+            for w in in_map_read(cf).words { le32(mut words, in_bits(w)) }
+            return words
+        }
+        13 => {
+            let all = ""
+            for w in in_map_read(cf).wrong { all.push("$w\n") }
+            all
+        }
+        15 => in_controls(cf, port),
+        16 => in_done(in_bind(cf, port, in_line(l, 1), in_line(l, 2))),
+        17 => in_bound_to(cf, port, in_line(l, 1)),
+        18 => in_done(in_unbind(cf, port)),
+        // The last answer, then the gamepads' names.
+        21 => {
+            let was: [i32; 4] = [-1; 4]
+            let old = l[0].split(" ")
+            for k in 0..std.num.min(old.len(), 4) { was[k] = (std.text.parse_i64(old[k]) ?? -1).to_i32() }
+            let r = in_assign(in_file("$path/pads.ini"), l[1..], was)
+            "${r[0]} ${r[1]} ${r[2]} ${r[3]}"
+        }
+        22 => in_device(l, n),
+        23 => in_done(in_want(cf, port, in_line(l, 1))),
+        24 => in_wanted(cf, port),
+        25 => in_done(match n / 8 {
+            0 => in_profile_save(cf, port, in_line(l, 1)),
+            1 => in_profile_load(cf, port, in_line(l, 1)),
+            _ => in_profile_use(mut cf, port, in_line(l, 1)),
+        }),
+        26 => in_profile_of(cf, port),
+        // `path` is what the names of the game's states start with.
+        27 => {
+            let all = ""
+            for s in in_slots(path) { all.push("${if s.there { "1" } else { "0" }}\t${in_slot_text(s)}\t${in_slot_file(path, s.n)}.bmp\n") }
+            all
+        }
+        // Which input each of Android's keys is.
+        28 => {
+            let codes: Vec<u8> = []
+            for k in 0..IN_CODES - IN_ANDROID_KEY { le32(mut codes, in_android_key(k)) }
+            return codes
+        }
+        // The settings in the file `path` added to the cheats in `data`.
+        29 => in_carry(in_file(path), text),
+        _ => "",
+    }
+    let b: Vec<u8> = []
+    for v in std.bytes.of_str(out) { b.push(v) }
+    b
+}
+fn in_done(ok: bool) -> str { if ok { "1" } else { "" } }
+
+/// Reads numbers, and nothing but 0 after the last.
+struct InWords { at: u64 }
+@overflow(wrap)
+fn in_word(b: [u8], mut r: InWords) -> u32 {
+    let k = r.at
+    r.at += 4
+    if k + 4 > b.len() { return 0 }
+    b[k].to_u32() | b[k + 1].to_u32() << 8 | b[k + 2].to_u32() << 16 | b[k + 3].to_u32() << 24
+}
+@overflow(wrap) fn in_signed(w: u32) -> i32 { w.to_i32() }
+@overflow(wrap) fn in_bits(w: i32) -> u32 { w.to_u32() }
+/// How many there are, then port, number and level of each.
+fn in_word_held(b: [u8], mut r: InWords) -> Vec<InHeld> {
+    let out: Vec<InHeld> = []
+    let n = in_word(b, mut r)
+    for _ in 0..n {
+        if r.at + 12 > b.len() { break }
+        let port = in_signed(in_word(b, mut r))
+        let code = in_word(b, mut r)
+        out.push(InHeld { port, code, value: in_signed(in_word(b, mut r)).to_f64() / 1_000_000.0 })
+    }
+    out
+}
+fn in_word64(b: [u8], mut r: InWords) -> u64 {
+    let low = in_word(b, mut r).to_u64()
+    low | in_word(b, mut r).to_u64() << 32
+}
+fn in_out64(mut out: Vec<u8>, v: u64) {
+    le32(mut out, (v & 0xFFFF_FFFF).to_u32())
+    le32(mut out, (v >> 32).to_u32())
+}
+/// `in_step`: what is held, `was` as three numbers of 64 bits, and the map. The answer is the four ports, the hotkeys pressed
+/// and held, and the next `was`.
+fn in_app_step(b: [u8]) -> Vec<u8> {
+    let r = InWords { at: 0 }
+    let held = in_word_held(b, mut r)
+    let was = InWas { held: in_word64(b, mut r), waits: in_word64(b, mut r), spoilt: in_word64(b, mut r) }
+    let m = InMap { words: [], wrong: [] }
+    while r.at + 4 <= b.len() { m.words.push(in_signed(in_word(b, mut r))) }
+    let out: Vec<u8> = []
+    if m.words.len() == 0 { return out }
+    let o = in_step(m, held, was)
+    for p in o.ports { for v in [if p.there { 1u32 } else { 0u32 }, p.hi, p.lo, p.rumble] { le32(mut out, v) } }
+    for v in [o.pressed, o.held, o.was.held, o.was.waits, o.was.spoilt] { in_out64(mut out, v) }
+    out
+}
+/// `in_catch`: how many moments, then each. The answer is what to write in the file.
+fn in_app_catch(b: [u8], many: bool) -> Vec<u8> {
+    let r = InWords { at: 0 }
+    let moments: Vec<Vec<InHeld>> = []
+    for _ in 0..in_word(b, mut r) {
+        if r.at >= b.len() { break }
+        moments.push(in_word_held(b, mut r))
+    }
+    let out: Vec<u8> = []
+    for v in std.bytes.of_str(in_write(in_catch(moments, many))) { out.push(v) }
+    out
+}
+/// `in_measure` of the places x, y: a line with 0 to go on, 1 once it is time to let go or 2 at the end, then the middle and the sizes.
+fn in_app_measure(b: [u8]) -> Vec<u8> {
+    let r = InWords { at: 0 }
+    let points: Vec<(f64, f64)> = []
+    while r.at + 8 <= b.len() {
+        let x = in_signed(in_word(b, mut r)).to_f64() / 1_000_000.0
+        points.push((x, in_signed(in_word(b, mut r)).to_f64() / 1_000_000.0))
+    }
+    let m = in_measure(points)
+    let out: Vec<u8> = []
+    for v in std.bytes.of_str("${if m.done { "2" } else if m.sensible { "1" } else { "0" }}\n${m.centre}\n${m.sizes}") { out.push(v) }
+    out
+}
