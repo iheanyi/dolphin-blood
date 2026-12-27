@@ -159,20 +159,6 @@ pub fn base16(s: str) -> u32 {
     v
 }
 
-/// Gives the microphones a field's worth of the `n` samples at `p`, from number `at` on, at whatever rate the game
-/// wants them. Returns where to go on.
-@overflow(wrap)
-fn speak(c: Cpu, p: u64, n: u64, at: u64) -> u64 needs { std.Unsafe } {
-    let next = at
-    for k in 0..2u32 {
-        let more = std.num.min((pe_mic_rate(c, k) / 50).to_u64(), n - std.num.min(at, n))
-        if p == 0 || more == 0 { continue }
-        pe_mic_hear(c, k, p + at * 2, more.to_u32())
-        next = at + more
-    }
-    next
-}
-
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let path = ""
     let wav = ""
@@ -545,7 +531,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                         set_pad(c, 0, now, held.1, 0)
                         f += 1
                         rt_cheats_run(c, mut codes)
-                        spoken = speak(c, voice_at, voice_len, spoken)
+                        spoken = pe_speak(c, voice_at, voice_len, spoken)
                         run_jit(mut j, f)
                         let _ = pe_cards_sync(c)
                         heard = take_sound(c, A_FRAMES, A_RING, heard, mut sound)

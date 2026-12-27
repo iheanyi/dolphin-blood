@@ -43,12 +43,16 @@ static JNIEnv *env_here(void) {
 
 uint32_t front_poll(uint64_t out) {
   pthread_mutex_lock(&lock);
-  uint32_t rest = paused && !resting ? 128 : 0;
-  resting = paused;
-  while (!rest && paused && !(asked & 1)) pthread_cond_wait(&changed, &lock);
+  if (paused && !resting) {
+    resting = 1;
+    pthread_mutex_unlock(&lock);
+    return 128;
+  }
+  while (paused && !(asked & 1)) pthread_cond_wait(&changed, &lock);
   memcpy((void *)out, pads, sizeof pads);
   for (int k = 0; k < 4; k++) ((uint32_t *)out)[k * 3 + 1] |= tapped[k], tapped[k] = 0;
-  uint32_t a = asked | (fast ? 16 : 0) | rest;
+  uint32_t a = asked | (fast ? 16 : 0);
+  resting = 0;
   asked &= 1;
   pthread_mutex_unlock(&lock);
   return a;

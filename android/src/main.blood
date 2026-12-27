@@ -160,6 +160,11 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
     while !gekko.stopped(c) {
         let ask = Front.poll(pads) | early
         early = 0
+        if (ask & ASK_REST) != 0 {
+            unsaved(gekko.pe_cards_close(c))
+            early = ask & ~ASK_REST
+            continue
+        }
         if (ask & ASK_QUIT) != 0 { break }
         if (ask & ASK_SAVE) != 0 {
             let ok = gekko.Host.file_write(std.bytes.of_str(state), gekko.save_state(c)) != 0
@@ -170,7 +175,6 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
             Front.say(std.bytes.of_str(if ok { "State loaded" } else { "No state to load" }))
         }
         if (ask & ASK_RESET) != 0 { gekko.press_reset(c) }
-        if (ask & ASK_REST) != 0 { unsaved(gekko.pe_cards_close(c)) }
         if (ask & ASK_CHEATS) != 0 { cheats = read_cheats(codes) }
         if (ask & ASK_DISC) != 0 && !gekko.rt_disc_change(c, "fd:${Front.disc()}") { Front.say(std.bytes.of_str("This is not a disc image")) }
         for k in 0..4u32 {

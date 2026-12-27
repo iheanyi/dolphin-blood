@@ -5,41 +5,41 @@
 namespace gekko
 
 // In the adapter's own memory:
-const PL_OPEN: u64 = 2 // u8 each
-const PL_RUNS: u64 = 3
-const PL_IP: u64 = 4 // u32 each, the first byte highest: the console's and this computer's address
-const PL_ROUTER: u64 = 8
-const PL_DNS: u64 = 12 // where names are asked for, 0 for nowhere
-const PL_COUNT: u64 = 16 // of packets, which are numbered
-const PL_HEAD: u64 = 20 // packets waiting for the console: the next one and where another goes
-const PL_TAIL: u64 = 24
-const PL_DOOR: u64 = 28 // listens for programs that found the console by SSDP; one added
-const PL_DUE: u64 = 32 // u64: the cycle at which to look again
-const PL_MACS: u64 = 40 // how many are in the table
-const PL_MAC: u64 = 48 // the console's
-const PL_SPARE: u64 = 0x60 // for what the system answers with
-const PL_TABLE: u64 = 0x100 // 32 times an address and the MAC address made up for it
-const PL_QUEUE: u64 = 0x2000 // 16 times a length and a packet
-const PL_LINKS: u64 = 0xA000 // 10 connections of 4096 bytes
-const PL_LEN: u64 = 0x1_4000
+const PE_L_OPEN: u64 = 2 // u8 each
+const PE_L_RUNS: u64 = 3
+const PE_L_IP: u64 = 4 // u32 each, the first byte highest: the console's and this computer's address
+const PE_L_ROUTER: u64 = 8
+const PE_L_DNS: u64 = 12 // where names are asked for, 0 for nowhere
+const PE_L_COUNT: u64 = 16 // of packets, which are numbered
+const PE_L_HEAD: u64 = 20 // packets waiting for the console: the next one and where another goes
+const PE_L_TAIL: u64 = 24
+const PE_L_DOOR: u64 = 28 // listens for programs that found the console by SSDP; one added
+const PE_L_DUE: u64 = 32 // u64: the cycle at which to look again
+const PE_L_MACS: u64 = 40 // how many are in the table
+const PE_L_MAC: u64 = 48 // the console's
+const PE_L_SPARE: u64 = 0x60 // for what the system answers with
+const PE_L_TABLE: u64 = 0x100 // 32 times an address and the MAC address made up for it
+const PE_L_QUEUE: u64 = 0x2000 // 16 times a length and a packet
+const PE_L_LINKS: u64 = 0xA000 // 10 connections of 4096 bytes
+const PE_L_LEN: u64 = 0x1_4000
 // A connection:
-const PK_PEER: u64 = 0 // the address, 0 if it isn't used
-const PK_TCP: u64 = 4
-const PK_LOCAL: u64 = 8 // the console's port and the other one
-const PK_REMOTE: u64 = 12
-const PK_SEQ: u64 = 16
-const PK_ACK: u64 = 20
-const PK_WINDOW: u64 = 24
-const PK_READY: u64 = 28
-const PK_SINCE: u64 = 32 // u64, milliseconds
-const PK_POKED: u64 = 40 // u64
-const PK_SOCKET: u64 = 48 // one added
-const PK_STATE: u64 = 52 // 1 is connecting, 2 connected, 3 failed
-const PK_FROM: u64 = 56 // the address and port its packets come from
-const PK_FROM_PORT: u64 = 60
-const PK_SENT: u64 = 0x100 // 4 packets that may have to be sent again: used, sequence, u64 when, length, bytes of data
-const PK_SENT_LEN: u64 = 0x300
-const PK_FRAME: u64 = 32
+const PE_K_PEER: u64 = 0 // the address, 0 if it isn't used
+const PE_K_TCP: u64 = 4
+const PE_K_LOCAL: u64 = 8 // the console's port and the other one
+const PE_K_REMOTE: u64 = 12
+const PE_K_SEQ: u64 = 16
+const PE_K_ACK: u64 = 20
+const PE_K_WINDOW: u64 = 24
+const PE_K_READY: u64 = 28
+const PE_K_SINCE: u64 = 32 // u64, milliseconds
+const PE_K_POKED: u64 = 40 // u64
+const PE_K_SOCKET: u64 = 48 // one added
+const PE_K_STATE: u64 = 52 // 1 is connecting, 2 connected, 3 failed
+const PE_K_FROM: u64 = 56 // the address and port its packets come from
+const PE_K_FROM_PORT: u64 = 60
+const PE_K_SENT: u64 = 0x100 // 4 packets that may have to be sent again: used, sequence, u64 when, length, bytes of data
+const PE_K_SENT_LEN: u64 = 0x300
+const PE_K_FRAME: u64 = 32
 
 const PE_SSDP: u32 = 1900
 const PE_SSDP_IP: u32 = 0xEFFF_FFFA
@@ -50,8 +50,8 @@ const PE_PSH: u32 = 8
 const PE_TOOK: u32 = 16
 
 @overflow(wrap) fn pe_ms(c: Cpu) -> u64 needs { std.Unsafe } { cycles(c) / (CPU_HZ / 1000) }
-fn pe_link(m: u64, k: u64) -> u64 { m + PL_LINKS + k * 0x1000 }
-fn pe_net_sock(l: u64) -> i32 needs { std.Unsafe } { ld32(l + PK_SOCKET).to_i32() - 1 }
+fn pe_link(m: u64, k: u64) -> u64 { m + PE_L_LINKS + k * 0x1000 }
+fn pe_net_sock(l: u64) -> i32 needs { std.Unsafe } { ld32(l + PE_K_SOCKET).to_i32() - 1 }
 /// The number in `n` bytes of a packet.
 @overflow(wrap)
 fn pe_of(b: [u8], at: u64, n: u64) -> u32 {
@@ -72,25 +72,25 @@ fn pe_net_sum(b: [u8], from: u64, sum: u32) -> u32 {
 }
 
 /// Whether the console may talk to an address: with 127.0.0.1 for its own only to this computer.
-fn pe_lan_may(m: u64, ip: u32) -> bool needs { std.Unsafe } { ld32(m + PL_IP) >> 24 != 127 || ip >> 24 == 127 }
+fn pe_lan_may(m: u64, ip: u32) -> bool needs { std.Unsafe } { ld32(m + PE_L_IP) >> 24 != 127 || ip >> 24 == 127 }
 
 /// The MAC address of `ip`, made up on first sight.
 @overflow(wrap)
 fn pe_lan_mac(m: u64, ip: u32) -> Vec<u8> needs { std.Unsafe } {
-    let n = ld32(m + PL_MACS)
-    for k in 0..n.to_u64() { if ld32(m + PL_TABLE + k * 16) == ip { return bytes_at(m + PL_TABLE + k * 16 + 4, 6) } }
+    let n = ld32(m + PE_L_MACS)
+    for k in 0..n.to_u64() { if ld32(m + PE_L_TABLE + k * 16) == ip { return bytes_at(m + PE_L_TABLE + k * 16 + 4, 6) } }
     let k = std.num.min(n, 31)
-    let at = m + PL_TABLE + k.to_u64() * 16
+    let at = m + PE_L_TABLE + k.to_u64() * 16
     let mix = (ip ^ ip >> 15) * 0x2C1B_3C6D
     st32(at, ip)
     bytes_to(at + 4, [0, 9, 0xBF, (mix >> 24).to_u8(), (mix >> 16 & 255).to_u8(), (mix >> 8 & 255).to_u8()])
-    st32(m + PL_MACS, k + 1)
+    st32(m + PE_L_MACS, k + 1)
     bytes_at(at + 4, 6)
 }
 
 /// The start of a packet to the console.
 fn pe_lan_head(m: u64, from: [u8], kind: u32) -> Vec<u8> needs { std.Unsafe } {
-    let b = bytes_at(m + PL_MAC, 6)
+    let b = bytes_at(m + PE_L_MAC, 6)
     pe_add_all(mut b, from)
     pe_add(mut b, kind, 2)
     b
@@ -98,7 +98,7 @@ fn pe_lan_head(m: u64, from: [u8], kind: u32) -> Vec<u8> needs { std.Unsafe } {
 /// A packet to the console with `inner`, a UDP or TCP header and data, whose checksum goes at `sum`.
 @overflow(wrap)
 fn pe_lan_ip(m: u64, mac: u32, from: u32, protocol: u32, inner: [u8], sum: u64) -> Vec<u8> needs { std.Unsafe } {
-    let to = ld32(m + PL_IP)
+    let to = ld32(m + PE_L_IP)
     let n = inner.len().to_u32()
     let ip: Vec<u8> = []
     for q in [(0x4500u32, 2u32), (20 + n, 2), (0, 2), (0x4000, 2), (0x4000 | protocol, 2), (0, 2), (from, 4), (to, 4)] { pe_add(mut ip, q.0, q.1) }
@@ -121,95 +121,95 @@ fn pe_lan_udp(m: u64, mac: u32, from: u32, port: u32, to: u32, data: [u8]) -> Ve
 }
 fn pe_lan_tcp(m: u64, l: u64, flags: u32, options: [u8], data: [u8]) -> Vec<u8> needs { std.Unsafe } {
     let b: Vec<u8> = []
-    pe_add(mut b, ld32(l + PK_FROM_PORT), 2)
-    pe_add(mut b, ld32(l + PK_LOCAL), 2)
-    pe_add(mut b, ld32(l + PK_SEQ), 4)
-    pe_add(mut b, ld32(l + PK_ACK), 4)
+    pe_add(mut b, ld32(l + PE_K_FROM_PORT), 2)
+    pe_add(mut b, ld32(l + PE_K_LOCAL), 2)
+    pe_add(mut b, ld32(l + PE_K_SEQ), 4)
+    pe_add(mut b, ld32(l + PE_K_ACK), 4)
     pe_add(mut b, (20 + options.len().to_u32()) << 10 | flags, 2)
     for v in [0x7C00u32, 0, 0] { pe_add(mut b, v, 2) }
     pe_add_all(mut b, options)
     pe_add_all(mut b, data)
-    pe_lan_ip(m, ld32(l + PK_FROM), ld32(l + PK_FROM), 6, b, 16)
+    pe_lan_ip(m, ld32(l + PE_K_FROM), ld32(l + PE_K_FROM), 6, b, 16)
 }
 
 /// Queues a packet for the console; one too many is lost.
 @overflow(wrap)
 fn pe_lan_give(m: u64, b: [u8]) needs { std.Unsafe } {
-    let k = ld32(m + PL_TAIL)
-    let at = m + PL_QUEUE + k.to_u64() * 0x800
+    let k = ld32(m + PE_L_TAIL)
+    let at = m + PE_L_QUEUE + k.to_u64() * 0x800
     if b.len() > 0x7FC { return }
     st32(at, b.len().to_u32())
     bytes_to(at + 4, b)
-    if !pe_lan_full(m) { st32(m + PL_TAIL, k + 1 & 15) }
+    if !pe_lan_full(m) { st32(m + PE_L_TAIL, k + 1 & 15) }
 }
-@overflow(wrap) fn pe_lan_full(m: u64) -> bool needs { std.Unsafe } { (ld32(m + PL_TAIL) + 1 & 15) == ld32(m + PL_HEAD) }
+@overflow(wrap) fn pe_lan_full(m: u64) -> bool needs { std.Unsafe } { (ld32(m + PE_L_TAIL) + 1 & 15) == ld32(m + PE_L_HEAD) }
 
 fn pe_lan_drop(l: u64) needs { std.Unsafe, Pool } {
     pe_shut(pe_net_sock(l))
-    st32(l + PK_SOCKET, 0)
-    st32(l + PK_STATE, 0)
-    st32(l + PK_PEER, 0)
+    st32(l + PE_K_SOCKET, 0)
+    st32(l + PE_K_STATE, 0)
+    st32(l + PE_K_PEER, 0)
 }
 /// The connection that uses the console's `port`, or an unused one; 0 without either.
 fn pe_lan_link(m: u64, port: u32) -> u64 needs { std.Unsafe } {
     let free: u64 = 0
     for k in 0..10u64 {
         let l = pe_link(m, 9 - k)
-        if ld32(l + PK_PEER) == 0 { free = l }
+        if ld32(l + PE_K_PEER) == 0 { free = l }
     }
-    for k in 0..10u64 { if port != 0 && ld32(pe_link(m, k) + PK_PEER) != 0 && ld32(pe_link(m, k) + PK_LOCAL) == port { return pe_link(m, k) } }
+    for k in 0..10u64 { if port != 0 && ld32(pe_link(m, k) + PE_K_PEER) != 0 && ld32(pe_link(m, k) + PE_K_LOCAL) == port { return pe_link(m, k) } }
     free
 }
 
 /// The adapter is reset: the console's address is what it is told by DHCP.
 @overflow(wrap)
 fn pe_lan_open(c: Cpu, m: u64) needs { std.Unsafe, Pool } {
-    if ld8(m + PL_OPEN) != 0 { return }
-    st8(m + PL_OPEN, 1)
-    let ip = ld32(m + PL_IP)
+    if ld8(m + PE_L_OPEN) != 0 { return }
+    st8(m + PE_L_OPEN, 1)
+    let ip = ld32(m + PE_L_IP)
     let router = ip & 0xFFFF_FF00 | 1
-    st32(m + PL_ROUTER, router)
-    mem_copy(m + PL_MAC, m + PN_REGS + 0x20, 6)
-    st32(m + PL_MACS, 0)
+    st32(m + PE_L_ROUTER, router)
+    mem_copy(m + PE_L_MAC, m + PE_N_REGS + 0x20, 6)
+    st32(m + PE_L_MACS, 0)
     if ip != router {
-        st32(m + PL_TABLE, ip)
-        mem_copy(m + PL_TABLE + 4, m + PL_MAC, 6)
-        st32(m + PL_MACS, 1)
+        st32(m + PE_L_TABLE, ip)
+        mem_copy(m + PE_L_TABLE + 4, m + PE_L_MAC, 6)
+        st32(m + PE_L_MACS, 1)
     }
     // Other programs only find the console once it is on a real network.
-    if pe_lan_may(m, 0) { st32(m + PL_DOOR, (pe_listen_at(ip, PE_SSDP) + 1).to_u32()) }
+    if pe_lan_may(m, 0) { st32(m + PE_L_DOOR, (pe_listen_at(ip, PE_SSDP) + 1).to_u32()) }
 }
 /// The console begins to listen.
 fn pe_lan_start(c: Cpu, m: u64) needs { std.Unsafe, Pool } {
-    if ld8(m + PL_RUNS) != 0 { return }
-    st8(m + PL_RUNS, 1)
-    st64(m + PL_DUE, cycles(c) + CPU_HZ / 1000)
+    if ld8(m + PE_L_RUNS) != 0 { return }
+    st8(m + PE_L_RUNS, 1)
+    st64(m + PE_L_DUE, cycles(c) + CPU_HZ / 1000)
     end_slice(c)
     // Kirby Air Ride; Mario Kart: Double Dash!! and 1080 Avalanche. They wait for packets before they send any.
     for port in [26502u32, 26512] {
         let l = pe_lan_link(m, port)
-        if l != 0 && ld32(l + PK_PEER) == 0 { pe_lan_udp_open(m, l, ld32(m + PL_ROUTER), port, port) }
+        if l != 0 && ld32(l + PE_K_PEER) == 0 { pe_lan_udp_open(m, l, ld32(m + PE_L_ROUTER), port, port) }
     }
 }
 fn pe_lan_stop(m: u64) needs { std.Unsafe, Pool } {
-    st8(m + PL_RUNS, 0)
+    st8(m + PE_L_RUNS, 0)
     for k in 0..10u64 { pe_lan_drop(pe_link(m, k)) }
-    st32(m + PL_HEAD, 0)
-    st32(m + PL_TAIL, 0)
+    st32(m + PE_L_HEAD, 0)
+    st32(m + PE_L_TAIL, 0)
 }
 /// Has connection `l` be the console's UDP `port`. False if another program has it, and then it is some other port.
 fn pe_lan_udp_open(m: u64, l: u64, peer: u32, port: u32, remote: u32) -> bool needs { std.Unsafe, Pool } {
-    let ip = ld32(m + PL_IP)
+    let ip = ld32(m + PE_L_IP)
     mem_zero(l, 0x40)
-    st32(l + PK_PEER, peer)
-    st32(l + PK_LOCAL, port)
-    st32(l + PK_REMOTE, remote)
+    st32(l + PE_K_PEER, peer)
+    st32(l + PE_K_LOCAL, port)
+    st32(l + PE_K_REMOTE, remote)
     // The one that hears everybody is open to other computers too.
     let shared = if pe_lan_may(m, 0) { PE_SSDP } else { 0 }
     let s = pe_udp(ip, port, PE_SSDP_IP, shared)
     let ok = s >= 0
     if !ok { s = pe_udp(ip, 0, 0, PE_SSDP) }
-    st32(l + PK_SOCKET, (s + 1).to_u32())
+    st32(l + PE_K_SOCKET, (s + 1).to_u32())
     ok
 }
 
@@ -249,24 +249,24 @@ fn pe_lan_send(c: Cpu, m: u64, b: [u8]) -> bool needs { std.Unsafe, Pool } {
 /// Someone's MAC address is asked for.
 fn pe_lan_arp(m: u64, b: [u8]) needs { std.Unsafe } {
     let of = pe_of(b, 38, 4)
-    let own = ld32(m + PL_IP)
+    let own = ld32(m + PE_L_IP)
     // It checks that nobody else has its address.
     let itself = of == own && pe_of(b, 28, 4) == 0
-    for k in 0..6u64 { if b[22 + k] != ld8(m + PL_MAC + k) { itself = false } }
+    for k in 0..6u64 { if b[22 + k] != ld8(m + PE_L_MAC + k) { itself = false } }
     if itself { return }
     let mac = pe_lan_mac(m, of)
-    let out = pe_lan_head(m, pe_lan_mac(m, ld32(m + PL_ROUTER)), 0x806)
+    let out = pe_lan_head(m, pe_lan_mac(m, ld32(m + PE_L_ROUTER)), 0x806)
     for q in [(1u32, 2u32), (0x800, 2), (0x0604, 2), (2, 2)] { pe_add(mut out, q.0, q.1) }
     pe_add_all(mut out, mac)
     pe_add(mut out, of, 4)
-    pe_add_all(mut out, bytes_at(m + PL_MAC, 6))
+    pe_add_all(mut out, bytes_at(m + PE_L_MAC, 6))
     pe_add(mut out, own, 4)
     pe_lan_give(m, out)
 }
 /// The console asks for an address.
 @overflow(wrap)
 fn pe_lan_dhcp(m: u64, b: [u8], ask: [u8], port: u32) needs { std.Unsafe } {
-    let router = ld32(m + PL_ROUTER)
+    let router = ld32(m + PE_L_ROUTER)
     let id: u32 = 0
     // The first option says whether it looks for a router or takes an offer.
     let offer = true
@@ -277,8 +277,8 @@ fn pe_lan_dhcp(m: u64, b: [u8], ask: [u8], port: u32) needs { std.Unsafe } {
         if at + 2 < ask.len() && ask[at] != 255 { offer = ask[at + 2] == 1 }
     }
     let out: Vec<u8> = []
-    for q in [(0x0201_0600u32, 4u32), (id, 4), (0, 4), (0, 4), (ld32(m + PL_IP), 4), (router, 4), (0, 4)] { pe_add(mut out, q.0, q.1) }
-    pe_add_all(mut out, bytes_at(m + PL_MAC, 6))
+    for q in [(0x0201_0600u32, 4u32), (id, 4), (0, 4), (0, 4), (ld32(m + PE_L_IP), 4), (router, 4), (0, 4)] { pe_add(mut out, q.0, q.1) }
+    pe_add_all(mut out, bytes_at(m + PE_L_MAC, 6))
     for k in 0..202 { out.push(0) }
     pe_add(mut out, 0x6382_5363, 4)
     pe_add_all(mut out, [53, 1, if offer { 2 } else { 5 }])
@@ -298,7 +298,7 @@ fn pe_lan_to_udp(m: u64, b: [u8], at: u64, end: u64) needs { std.Unsafe, Pool } 
     let to = pe_of(b, 30, 4)
     let l = pe_lan_link(m, from)
     if l == 0 { return }
-    if ld32(l + PK_PEER) == 0 && !pe_lan_udp_open(m, l, if to == 0 { ld32(m + PL_ROUTER) } else { to }, from, port) && port == PE_SSDP && end - at > 150 {
+    if ld32(l + PE_K_PEER) == 0 && !pe_lan_udp_open(m, l, if to == 0 { ld32(m + PE_L_ROUTER) } else { to }, from, port) && port == PE_SSDP && end - at > 150 {
         // Another program has the port: the console hears itself, which is enough for some games.
         let back: Vec<u8> = []
         pe_add_all(mut back, b[6..12])
@@ -309,7 +309,7 @@ fn pe_lan_to_udp(m: u64, b: [u8], at: u64, end: u64) needs { std.Unsafe, Pool } 
         pe_add_all(mut back, b[34..end])
         pe_lan_give(m, back)
     }
-    let ip = if port == 53 { ld32(m + PL_DNS) } else { to }
+    let ip = if port == 53 { ld32(m + PE_L_DNS) } else { to }
     if ip != 0 && pe_lan_may(m, ip) && pe_net_sock(l) >= 0 { let _ = Pool.pe_send_to(pe_net_sock(l), b[at + 8..end], pe_at_once(), pe_address(ip, port), 16) }
 }
 @overflow(wrap)
@@ -325,11 +325,11 @@ fn pe_lan_to_tcp(c: Cpu, m: u64, b: [u8], at: u64, from: u64, end: u64) needs { 
     let l: u64 = 0
     for k in 0..10u64 {
         let q = pe_link(m, 9 - k)
-        if ld32(q + PK_PEER) == to && to != 0 && ld32(q + PK_REMOTE) == port && ld32(q + PK_LOCAL) == local { l = q }
+        if ld32(q + PE_K_PEER) == to && to != 0 && ld32(q + PE_K_REMOTE) == port && ld32(q + PE_K_LOCAL) == local { l = q }
     }
     if (flags & (PE_FIN | PE_RST)) != 0 {
         if l == 0 { return }
-        st32(l + PK_ACK, ld32(l + PK_ACK) + 1 + n)
+        st32(l + PE_K_ACK, ld32(l + PE_K_ACK) + 1 + n)
         pe_lan_give(m, pe_lan_tcp(m, l, PE_FIN | PE_TOOK | PE_RST, [], []))
         if n != 0 && pe_net_sock(l) >= 0 { let _ = pe_say(pe_net_sock(l), b[from..end]) }
         pe_lan_drop(l)
@@ -337,9 +337,9 @@ fn pe_lan_to_tcp(c: Cpu, m: u64, b: [u8], at: u64, from: u64, end: u64) needs { 
     }
     if flags == PE_SYN | PE_TOOK {
         if l == 0 { return }
-        st32(l + PK_SEQ, ld32(l + PK_SEQ) + 1)
-        st32(l + PK_ACK, seq + 1)
-        st32(l + PK_READY, 1)
+        st32(l + PE_K_SEQ, ld32(l + PE_K_SEQ) + 1)
+        st32(l + PE_K_ACK, seq + 1)
+        st32(l + PE_K_READY, 1)
         pe_lan_give(m, pe_lan_tcp(m, l, PE_TOOK, [], []))
         return
     }
@@ -348,52 +348,52 @@ fn pe_lan_to_tcp(c: Cpu, m: u64, b: [u8], at: u64, from: u64, end: u64) needs { 
         l = pe_lan_link(m, 0)
         if l == 0 { return }
         pe_lan_begin(c, l, to, local, port)
-        st32(l + PK_ACK, seq + 1)
-        st32(l + PK_WINDOW, window)
-        let s = if pe_lan_may(m, to) { pe_call(ld32(m + PL_IP), to, port) } else { -1 }
-        st32(l + PK_SOCKET, (s + 1).to_u32())
-        st32(l + PK_STATE, if s >= 0 { 1 } else { 3 })
+        st32(l + PE_K_ACK, seq + 1)
+        st32(l + PE_K_WINDOW, window)
+        let s = if pe_lan_may(m, to) { pe_call(ld32(m + PE_L_IP), to, port) } else { -1 }
+        st32(l + PE_K_SOCKET, (s + 1).to_u32())
+        st32(l + PE_K_STATE, if s >= 0 { 1 } else { 3 })
         return
     }
     if l == 0 { return }
     if n != 0 {
-        if (seq - ld32(l + PK_ACK)).to_i32() >= 0 {
+        if (seq - ld32(l + PE_K_ACK)).to_i32() >= 0 {
             if pe_net_sock(l) >= 0 { let _ = pe_say(pe_net_sock(l), b[from..end]) }
-            st32(l + PK_ACK, ld32(l + PK_ACK) + n)
+            st32(l + PE_K_ACK, ld32(l + PE_K_ACK) + n)
         }
         pe_lan_give(m, pe_lan_tcp(m, l, PE_TOOK, [], []))
     }
-    st32(l + PK_WINDOW, window)
+    st32(l + PE_K_WINDOW, window)
     if (flags & PE_TOOK) == 0 { return }
     for k in 0..4u64 {
-        let q = l + PK_SENT + k * PK_SENT_LEN
+        let q = l + PE_K_SENT + k * PE_K_SENT_LEN
         let first = ld32(q + 4)
         if ld32(q) == 0 || first >= ack { continue }
         let data = ld32(q + 20)
         if first + data <= ack {
             st32(q, 0)
-            if ld32(l + PK_READY) == 0 && ld32(l + PK_SENT) == 0 { st32(l + PK_READY, 1) }
+            if ld32(l + PE_K_READY) == 0 && ld32(l + PE_K_SENT) == 0 { st32(l + PE_K_READY, 1) }
             continue
         }
         // It has a part: the rest is made a packet of its own.
-        let rest = bytes_at(q + PK_FRAME + (ld32(q + 16) - data + (ack - first)).to_u64(), (data - (ack - first)).to_u64())
-        let now = ld32(l + PK_SEQ)
-        st32(l + PK_SEQ, ack)
+        let rest = bytes_at(q + PE_K_FRAME + (ld32(q + 16) - data + (ack - first)).to_u64(), (data - (ack - first)).to_u64())
+        let now = ld32(l + PE_K_SEQ)
+        st32(l + PE_K_SEQ, ack)
         pe_lan_keep(q, pe_lan_tcp(m, l, PE_TOOK | PE_PSH, [], rest), ack, ld64(q + 8), rest.len().to_u32())
-        st32(l + PK_SEQ, now)
+        st32(l + PE_K_SEQ, now)
     }
 }
 /// Starts a TCP connection in `l`.
 fn pe_lan_begin(c: Cpu, l: u64, peer: u32, local: u32, remote: u32) needs { std.Unsafe } {
     mem_zero(l, 0x1000)
-    st32(l + PK_PEER, peer)
-    st32(l + PK_TCP, 1)
-    st32(l + PK_LOCAL, local)
-    st32(l + PK_REMOTE, remote)
-    st32(l + PK_FROM, peer)
-    st32(l + PK_FROM_PORT, remote)
-    st32(l + PK_SEQ, 0x100_0000)
-    st64(l + PK_SINCE, pe_ms(c))
+    st32(l + PE_K_PEER, peer)
+    st32(l + PE_K_TCP, 1)
+    st32(l + PE_K_LOCAL, local)
+    st32(l + PE_K_REMOTE, remote)
+    st32(l + PE_K_FROM, peer)
+    st32(l + PE_K_FROM_PORT, remote)
+    st32(l + PE_K_SEQ, 0x100_0000)
+    st64(l + PE_K_SINCE, pe_ms(c))
 }
 /// Keeps a packet in `q` until the console has it.
 fn pe_lan_keep(q: u64, b: [u8], seq: u32, when: u64, data: u32) needs { std.Unsafe } {
@@ -402,7 +402,7 @@ fn pe_lan_keep(q: u64, b: [u8], seq: u32, when: u64, data: u32) needs { std.Unsa
     st64(q + 8, when)
     st32(q + 16, b.len().to_u32())
     st32(q + 20, data)
-    bytes_to(q + PK_FRAME, b)
+    bytes_to(q + PE_K_FRAME, b)
 }
 
 /// What came for connection `l`, as a packet; empty if nothing did.
@@ -410,67 +410,67 @@ fn pe_lan_keep(q: u64, b: [u8], seq: u32, when: u64, data: u32) needs { std.Unsa
 fn pe_lan_hear(c: Cpu, m: u64, l: u64) -> Vec<u8> needs { std.Unsafe, Pool } {
     let s = pe_net_sock(l)
     let now = pe_ms(c)
-    if ld32(l + PK_TCP) == 0 {
+    if ld32(l + PE_K_TCP) == 0 {
         if s < 0 { return [] }
         let b: Vec<u8> = Vec.filled(1500, 0u8)
-        st32(m + PL_SPARE + 16, 16)
-        let n = Pool.pe_recv_from(s, mut b, pe_at_once(), m + PL_SPARE, m + PL_SPARE + 16)
+        st32(m + PE_L_SPARE + 16, 16)
+        let n = Pool.pe_recv_from(s, mut b, pe_at_once(), m + PE_L_SPARE, m + PE_L_SPARE + 16)
         if n <= 0 { return [] }
         b.truncate(n.to_u64())
-        let ip = ld32(m + PL_SPARE + 4).swap_bytes()
-        let port = ld16(m + PL_SPARE + 2).swap_bytes().to_u32()
-        return pe_lan_udp(m, ip, ip, port, ld32(l + PK_LOCAL), b)
+        let ip = ld32(m + PE_L_SPARE + 4).swap_bytes()
+        let port = ld16(m + PE_L_SPARE + 2).swap_bytes().to_u32()
+        return pe_lan_udp(m, ip, ip, port, ld32(l + PE_K_LOCAL), b)
     }
-    if ld32(l + PK_STATE) == 1 {
-        let how = pe_called(s, m + PL_SPARE)
-        if how != 0 { st32(l + PK_STATE, if how > 0 { 2 } else { 3 }) }
+    if ld32(l + PE_K_STATE) == 1 {
+        let how = pe_called(s, m + PE_L_SPARE)
+        if how != 0 { st32(l + PE_K_STATE, if how > 0 { 2 } else { 3 }) }
         if how > 0 {
             // The answer goes out a tenth of a second from now, and again every second until it is confirmed.
             let b = pe_lan_tcp(m, l, PE_SYN | PE_TOOK, [2, 4, 5, 0xB4, 1, 1, 1, 1], [])
-            pe_lan_keep(l + PK_SENT, b, ld32(l + PK_SEQ), now - 900, 0)
-            st32(l + PK_SEQ, ld32(l + PK_SEQ) + 1)
+            pe_lan_keep(l + PE_K_SENT, b, ld32(l + PE_K_SEQ), now - 900, 0)
+            st32(l + PE_K_SEQ, ld32(l + PE_K_SEQ) + 1)
         }
     }
-    if ld32(l + PK_STATE) == 3 {
+    if ld32(l + PE_K_STATE) == 3 {
         pe_lan_give(m, pe_lan_tcp(m, l, PE_RST | PE_TOOK, [], []))
         pe_lan_drop(l)
     }
-    if ld32(l + PK_STATE) != 2 { return [] }
+    if ld32(l + PE_K_STATE) != 2 { return [] }
     let q: u64 = 0
-    for k in 0..4u64 { if ld32(l + PK_SENT + (3 - k) * PK_SENT_LEN) == 0 { q = l + PK_SENT + (3 - k) * PK_SENT_LEN } }
-    if q == 0 || ld32(l + PK_READY) == 0 || now - ld64(l + PK_POKED) <= 100 && ld32(l + PK_WINDOW) <= 2000 { return [] }
+    for k in 0..4u64 { if ld32(l + PE_K_SENT + (3 - k) * PE_K_SENT_LEN) == 0 { q = l + PE_K_SENT + (3 - k) * PE_K_SENT_LEN } }
+    if q == 0 || ld32(l + PE_K_READY) == 0 || now - ld64(l + PE_K_POKED) <= 100 && ld32(l + PE_K_WINDOW) <= 2000 { return [] }
     if pe_hear(s, 440, 0) is .Some(b) {
         if b.len() == 0 { return [] }
-        let seq = ld32(l + PK_SEQ)
+        let seq = ld32(l + PE_K_SEQ)
         let out = pe_lan_tcp(m, l, PE_TOOK | PE_PSH, [], b)
         pe_lan_keep(q, out, seq, now, b.len().to_u32())
-        st32(l + PK_SEQ, seq + b.len().to_u32())
-        st64(l + PK_POKED, now)
+        st32(l + PE_K_SEQ, seq + b.len().to_u32())
+        st64(l + PE_K_POKED, now)
         return out
     }
     // The other end is gone. Dolphin lets it look alive for the first three seconds.
-    if now - ld64(l + PK_SINCE) <= 3000 { return [] }
+    if now - ld64(l + PE_K_SINCE) <= 3000 { return [] }
     let out = pe_lan_tcp(m, l, PE_FIN | PE_TOOK | PE_RST, [], [])
     pe_lan_drop(l)
     out
 }
 /// Another program connects to the console, having found it by SSDP.
 fn pe_lan_door(c: Cpu, m: u64) needs { std.Unsafe, Pool } {
-    let door = ld32(m + PL_DOOR).to_i32() - 1
+    let door = ld32(m + PE_L_DOOR).to_i32() - 1
     let l = pe_lan_link(m, 0)
     if door < 0 || l == 0 || !pe_ready(door, 0) { return }
-    st32(m + PL_SPARE + 16, 16)
-    let s = Pool.pe_accept(door, m + PL_SPARE, m + PL_SPARE + 16)
-    let ip = ld32(m + PL_SPARE + 4).swap_bytes()
-    if s < 0 || ip == ld32(m + PL_IP) {
+    st32(m + PE_L_SPARE + 16, 16)
+    let s = Pool.pe_accept(door, m + PE_L_SPARE, m + PE_L_SPARE + 16)
+    let ip = ld32(m + PE_L_SPARE + 4).swap_bytes()
+    if s < 0 || ip == ld32(m + PE_L_IP) {
         pe_shut(s)
         return
     }
     pe_set_up(s)
-    pe_lan_begin(c, l, ip, PE_SSDP, ld16(m + PL_SPARE + 2).swap_bytes().to_u32())
-    st32(l + PK_SOCKET, (s + 1).to_u32())
-    st32(l + PK_STATE, 2)
-    st32(l + PK_WINDOW, 8192)
+    pe_lan_begin(c, l, ip, PE_SSDP, ld16(m + PE_L_SPARE + 2).swap_bytes().to_u32())
+    st32(l + PE_K_SOCKET, (s + 1).to_u32())
+    st32(l + PE_K_STATE, 2)
+    st32(l + PE_K_WINDOW, 8192)
     pe_lan_give(m, pe_lan_tcp(m, l, PE_SYN, [2, 4, 5, 0xB4, 1, 3, 3, 8, 1, 1, 4, 2], []))
 }
 
@@ -478,27 +478,27 @@ fn pe_lan_door(c: Cpu, m: u64) needs { std.Unsafe, Pool } {
 @overflow(wrap)
 fn pe_bba_poll(c: Cpu, k: u32, now: u64) -> u64 needs { std.Unsafe, Pool } {
     let m = pe_own(c, k)
-    if ld8(m + PL_RUNS) == 0 { return 0 }
-    if now < ld64(m + PL_DUE) { return ld64(m + PL_DUE) - now }
-    st64(m + PL_DUE, now + CPU_HZ / 1000)
+    if ld8(m + PE_L_RUNS) == 0 { return 0 }
+    if now < ld64(m + PE_L_DUE) { return ld64(m + PE_L_DUE) - now }
+    st64(m + PE_L_DUE, now + CPU_HZ / 1000)
     for turn in 0..8 {
         // Only while half of its pages are free.
         if (pe_bba_reg(m, 0x16) - pe_bba_reg(m, 0x18) & 15) >= 8 { break }
         let b: Vec<u8> = []
-        let head = ld32(m + PL_HEAD)
-        if head != ld32(m + PL_TAIL) {
-            let at = m + PL_QUEUE + head.to_u64() * 0x800
+        let head = ld32(m + PE_L_HEAD)
+        if head != ld32(m + PE_L_TAIL) {
+            let at = m + PE_L_QUEUE + head.to_u64() * 0x800
             b = bytes_at(at + 4, ld32(at).to_u64())
-            st32(m + PL_HEAD, head + 1 & 15)
+            st32(m + PE_L_HEAD, head + 1 & 15)
         }
         for i in 0..10u64 {
             let l = pe_link(m, i)
-            if ld32(l + PK_PEER) == 0 { continue }
+            if ld32(l + PE_K_PEER) == 0 { continue }
             for j in 0..4u64 {
-                let q = l + PK_SENT + j * PK_SENT_LEN
-                if ld32(l + PK_TCP) == 0 || pe_lan_full(m) || ld32(q) == 0 || pe_ms(c) - ld64(q + 8) <= 1000 { continue }
+                let q = l + PE_K_SENT + j * PE_K_SENT_LEN
+                if ld32(l + PE_K_TCP) == 0 || pe_lan_full(m) || ld32(q) == 0 || pe_ms(c) - ld64(q + 8) <= 1000 { continue }
                 st64(q + 8, pe_ms(c))
-                pe_lan_give(m, bytes_at(q + PK_FRAME, ld32(q + 16).to_u64()))
+                pe_lan_give(m, bytes_at(q + PE_K_FRAME, ld32(q + 16).to_u64()))
             }
             if b.len() != 0 && pe_lan_full(m) { break }
             let more = pe_lan_hear(c, m, l)
@@ -508,8 +508,8 @@ fn pe_bba_poll(c: Cpu, k: u32, now: u64) -> u64 needs { std.Unsafe, Pool } {
         pe_lan_door(c, m)
         if b.len() == 0 { break }
         if b.len() >= 34 && pe_of(b, 12, 2) == 0x800 {
-            let n = ld32(m + PL_COUNT) + 1 & 0xFFFF
-            st32(m + PL_COUNT, n)
+            let n = ld32(m + PE_L_COUNT) + 1 & 0xFFFF
+            st32(m + PE_L_COUNT, n)
             for q in [(18u64, n >> 8), (19, n & 255), (24, 0), (25, 0)] { b[q.0] = q.1.to_u8() }
             let v = pe_net_sum(b[14..14 + (b[14] & 15).to_u64() * 4], 0, 0)
             b[24] = (v >> 8).to_u8()
@@ -525,11 +525,11 @@ fn pe_bba_poll(c: Cpu, k: u32, now: u64) -> u64 needs { std.Unsafe, Pool } {
 /// Plugs the adapter into serial port 1. `ip` is this computer's address on the network to be used, 0x7F000001 to
 /// stay on this computer; `dns` where the game's names are looked up, 0 for nowhere.
 fn pe_net_plug(c: Cpu, ip: u32, dns: u32, mac: u32) -> bool needs { std.Unsafe, Host } {
-    let m = Host.zeroed(PL_LEN)
+    let m = Host.zeroed(PE_L_LEN)
     if m == 0 { return false }
-    st32(m + PL_IP, ip)
-    st32(m + PL_DNS, dns)
-    bytes_to(m + PN_REGS + 0x20, [0, 9, 0xBF, (mac >> 16 & 255).to_u8(), (mac >> 8 & 255).to_u8(), (mac & 255).to_u8()])
+    st32(m + PE_L_IP, ip)
+    st32(m + PE_L_DNS, dns)
+    bytes_to(m + PE_N_REGS + 0x20, [0, 9, 0xBF, (mac >> 16 & 255).to_u8(), (mac >> 8 & 255).to_u8(), (mac & 255).to_u8()])
     pe_bba_plug(c, 3, m)
     true
 }

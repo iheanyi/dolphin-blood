@@ -174,10 +174,11 @@ def check(gekko, here, tmp, run, ref, bench, compare, report):
     out = os.path.join(tmp, 'fd0.gci')
     report('card already open', len(sums[0]) == 1 << 24 and sums[0] == sums[1] and os.path.exists(out) and open(out, 'rb').read()[64:] == saves['mine'][64:], f'{len(sums[0])} bytes')
 
-    # Everything else that goes into a controller port, all worked by one pad and three keys.
+    # Everything else that goes into a controller port, all worked by one pad and three keys; then by its other buttons.
     for n in 'bongos', 'wheel', 'mat':
         ports = [x for k, v in enumerate((n, 'keyboard', 'mat', 'bongos')) for x in ('--device', f'port{k + 1}', v)]
-        compare('controller ports, first the ' + n, ref(f'si_{n}.txt.gz'), run('--pad', '0508C080', '80DF994D', '--keys', '4,5,40,41', '--fields', 900, *ports, dol('sitest.dol')))
+        for more, pad in ('', ('0508C080', '80DF994D')), ('_2', ('0A518080', '8080FF00')):
+            compare(f'controller ports, first the {n}{more}', ref(f'si_{n}{more}.txt.gz'), run('--pad', *pad, '--keys', '4,5,40,41', '--fields', 900, *ports, dol('sitest.dol')))
     boy = GameBoy()
     compare('Game Boy Advance on the link cable', ref('si_gba.txt.gz'), run('--fields', 6000, '--device', 'port1', 'gba', dol('sitest.dol')))
     boy.over = True

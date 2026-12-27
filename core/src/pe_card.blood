@@ -52,16 +52,16 @@ fn pe_until_zero(b: [u8]) -> str {
 
 // ---- Folders --------------------------------------------------------------------------------------------
 
-// What is kept for a folder, in memory of its own: the game sees a whole card at PF_CARD.
-const PF_CARD: u64 = 0
-const PF_SIZE: u64 = 8
-const PF_WAIT: u64 = 16 // u32 fields until changes are written, 0 with none
-const PF_PATH: u64 = 24 // u32 length of the folder's path
-const PF_DIR: u64 = 0x40 // the path
-const PF_WROTE: u64 = 0x1000 // a byte for each block: written to since it was last filed
-const PF_SEEN: u64 = 0x2000 // the directory as last filed
-const PF_NAMES: u64 = 0x4000 // the file of each save, 256 bytes each
-const PF_LEN: u64 = 0xC000
+// What is kept for a folder, in memory of its own: the game sees a whole card at PE_F_CARD.
+const PE_F_CARD: u64 = 0
+const PE_F_SIZE: u64 = 8
+const PE_F_WAIT: u64 = 16 // u32 fields until changes are written, 0 with none
+const PE_F_PATH: u64 = 24 // u32 length of the folder's path
+const PE_F_DIR: u64 = 0x40 // the path
+const PE_F_WROTE: u64 = 0x1000 // a byte for each block: written to since it was last filed
+const PE_F_SEEN: u64 = 0x2000 // the directory as last filed
+const PE_F_NAMES: u64 = 0x4000 // the file of each save, 256 bytes each
+const PE_F_LEN: u64 = 0xC000
 
 @overflow(wrap) fn pe_folder(c: Cpu, k: u32) -> u64 needs { std.Unsafe } { get64(c, PE_FOLDERS + (k & 1).to_u64() * 8) }
 
@@ -69,10 +69,10 @@ const PF_LEN: u64 = 0xC000
 @overflow(wrap)
 fn pe_card_wrote(c: Cpu, k: u32, at: u32, n: u32) needs { std.Unsafe } {
     let f = pe_folder(c, k)
-    if f == 0 || n == 0 || at.to_u64() + n.to_u64() > ld64(f + PF_SIZE) { return }
-    for b in at / CARD_BLOCK..(at + n - 1) / CARD_BLOCK + 1 { st8(f + PF_WROTE + b.to_u64(), 1) }
+    if f == 0 || n == 0 || at.to_u64() + n.to_u64() > ld64(f + PE_F_SIZE) { return }
+    for b in at / CARD_BLOCK..(at + n - 1) / CARD_BLOCK + 1 { st8(f + PE_F_WROTE + b.to_u64(), 1) }
     // Dolphin writes the files when nothing has been written for a second.
-    st32(f + PF_WAIT, 60)
+    st32(f + PE_F_WAIT, 60)
 }
 
 /// `path` for functions of C, which want a zero at its end.
@@ -140,7 +140,7 @@ fn pe_same_save(a: u64, b: [u8]) -> bool needs { std.Unsafe } {
 /// Puts the save `b`, from the file `name`, on the card of the folder `f` as number `n`.
 @overflow(wrap)
 fn pe_folder_load(f: u64, n: u64, name: str, b: [u8]) -> bool needs { std.Unsafe } {
-    let p = ld64(f + PF_CARD)
+    let p = ld64(f + PE_F_CARD)
     let dir = p + 0x2000
     let bat = p + 0x6000
     if n >= RT_CARD_FILES || b.len() < 64 { return false }
@@ -155,7 +155,7 @@ fn pe_folder_load(f: u64, n: u64, name: str, b: [u8]) -> bool needs { std.Unsafe
     bytes_to(dir + n * 64, good[0..64])
     be16_to(dir + n * 64 + 0x36, first)
     bytes_to(p + first.to_u64() * 0x2000, good[64..])
-    bytes_to(f + PF_NAMES + n * 256, std.bytes.of_str(name))
+    bytes_to(f + PE_F_NAMES + n * 256, std.bytes.of_str(name))
     true
 }
 
@@ -178,16 +178,16 @@ pub fn pe_use_folder(c: Cpu, k: u32, dir: str, image: str) -> bool needs { std.U
         files = pe_gci_files(path) ?? []
     }
     let p = Host.zeroed(size)
-    let f = Host.zeroed(PF_LEN)
+    let f = Host.zeroed(PE_F_LEN)
     if p == 0 || f == 0 { return false }
     format_card(c, p, size.to_u32(), get(c, X_CLOCK).to_u64() + k.to_u64(), japan)
     // The card's own first block can be in the folder too, so that the card stays the same one.
     let own = read_file("$path/MC_SYSTEM_AREA")
     if own.len() >= 0x2000 && own[34] == ld8(p + 34) && own[35] == ld8(p + 35) { bytes_to(p, own[0..0x2000]) }
-    st64(f + PF_CARD, p)
-    st64(f + PF_SIZE, size)
-    st32(f + PF_PATH, std.bytes.of_str(path).len().to_u32())
-    bytes_to(f + PF_DIR, std.bytes.of_str(path))
+    st64(f + PE_F_CARD, p)
+    st64(f + PE_F_SIZE, size)
+    st32(f + PE_F_PATH, std.bytes.of_str(path).len().to_u32())
+    bytes_to(f + PE_F_DIR, std.bytes.of_str(path))
     let game = std.bytes.of_str(rt_game_id(c))
     let n: u64 = 0
     for mine in [true, false] {
@@ -210,7 +210,7 @@ pub fn pe_use_folder(c: Cpu, k: u32, dir: str, image: str) -> bool needs { std.U
     card_sums(p + 0x6004, 0x1FFC, p + 0x6000)
     mem_copy(p + 0x4000, p + 0x2000, 0x2000)
     mem_copy(p + 0x8000, p + 0x6000, 0x2000)
-    mem_copy(f + PF_SEEN, p + 0x2000, 0x2000)
+    mem_copy(f + PE_F_SEEN, p + 0x2000, 0x2000)
     insert_card(c, k, p, size.to_u32())
     put64(c, PE_FOLDERS + (k & 1).to_u64() * 8, f)
     true
@@ -232,9 +232,9 @@ pub fn pe_cards_sync(c: Cpu) -> str needs { std.Unsafe, Host } {
     let wrong = ""
     for k in 0..2u32 {
         let f = pe_folder(c, k)
-        if f == 0 || ld32(f + PF_WAIT) == 0 { continue }
-        st32(f + PF_WAIT, ld32(f + PF_WAIT) - 1)
-        if ld32(f + PF_WAIT) == 0 { wrong = pe_folder_write(f) }
+        if f == 0 || ld32(f + PE_F_WAIT) == 0 { continue }
+        st32(f + PE_F_WAIT, ld32(f + PE_F_WAIT) - 1)
+        if ld32(f + PE_F_WAIT) == 0 { wrong = pe_folder_write(f) }
     }
     wrong
 }
@@ -243,8 +243,8 @@ pub fn pe_cards_close(c: Cpu) -> str needs { std.Unsafe, Host } {
     let wrong = ""
     for k in 0..2u32 {
         let f = pe_folder(c, k)
-        if f == 0 || ld32(f + PF_WAIT) == 0 { continue }
-        st32(f + PF_WAIT, 0)
+        if f == 0 || ld32(f + PE_F_WAIT) == 0 { continue }
+        st32(f + PE_F_WAIT, 0)
         wrong = pe_folder_write(f)
     }
     wrong
@@ -253,16 +253,16 @@ pub fn pe_cards_close(c: Cpu) -> str needs { std.Unsafe, Host } {
 /// Brings the files of the folder `f` up to date with its card.
 @overflow(wrap)
 fn pe_folder_write(f: u64) -> str needs { std.Unsafe, Host } {
-    let p = ld64(f + PF_CARD)
-    let path = std.text.from_utf8_lossy(bytes_at(f + PF_DIR, ld32(f + PF_PATH).to_u64()))
+    let p = ld64(f + PE_F_CARD)
+    let path = std.text.from_utf8_lossy(bytes_at(f + PE_F_DIR, ld32(f + PE_F_PATH).to_u64()))
     let d = rt_card_table(p, 1)
     let b = rt_card_table(p, 3)
     if d == 0 || b == 0 { return "The memory card is damaged, so it wasn't written to its folder" }
     let wrong = ""
     for k in 0..RT_CARD_FILES {
         let e = d + k * 64
-        let seen = f + PF_SEEN + k * 64
-        let slot = f + PF_NAMES + k * 256
+        let seen = f + PE_F_SEEN + k * 64
+        let slot = f + PE_F_NAMES + k * 256
         let name = pe_until_zero(bytes_at(slot, 256))
         if ld32(e) == 0xFFFF_FFFF {
             if ld32(seen) == 0xFFFF_FFFF { continue }
@@ -278,9 +278,9 @@ fn pe_folder_write(f: u64) -> str needs { std.Unsafe, Host } {
         let wrote = false
         let at = rt_be16_at(e + 0x36).to_u64()
         for _ in 0..rt_be16_at(e + 0x38) {
-            if at < 5 || (at + 1) * 0x2000 > ld64(f + PF_SIZE) { break }
+            if at < 5 || (at + 1) * 0x2000 > ld64(f + PE_F_SIZE) { break }
             blocks.push(at)
-            if ld8(f + PF_WROTE + at) != 0 { wrote = true }
+            if ld8(f + PE_F_WROTE + at) != 0 { wrote = true }
             at = rt_be16_at(b + at * 2).to_u64()
         }
         if same && !wrote { continue }
@@ -300,7 +300,7 @@ fn pe_folder_write(f: u64) -> str needs { std.Unsafe, Host } {
         }
         bytes_to(slot, std.bytes.of_str(name))
         mem_copy(seen, e, 64)
-        for q in blocks { st8(f + PF_WROTE + q, 0) }
+        for q in blocks { st8(f + PE_F_WROTE + q, 0) }
     }
     wrong
 }
@@ -316,7 +316,7 @@ fn pe_free_name(path: str, name: str) -> str needs { Host } {
 
 // ---- Saves in and out while no game runs ----------------------------------------------------------------------
 
-const PF_FILE: u64 = 0xFFFF // where an AppSave is a file and not on a card
+const PE_F_FILE: u64 = 0xFFFF // where an AppSave is a file and not on a card
 
 /// The folder that the apps use as the card in slot `slot`, "a" or "b"; "" if they use a card.
 fn pe_saves_folder(saves: str, slot: str) -> str needs { std.Unsafe, Host } {
@@ -331,7 +331,7 @@ fn pe_folder_saves(dir: str, mut out: Vec<AppSave>) needs { std.Unsafe, Host } {
     for path in [dir.clone(), "$dir.jp"] { for name in pe_gci_files(path) ?? [] {
         let b = read_file("$path/$name")
         if b.len() < 64 { continue }
-        out.push(AppSave { card: "$path/$name", at: PF_FILE, game: std.text.from_utf8_lossy(b[0..6]), name: pe_until_zero(b[8..40]), blocks: b[0x38].to_u32() << 8 | b[0x39].to_u32() })
+        out.push(AppSave { card: "$path/$name", at: PE_F_FILE, game: std.text.from_utf8_lossy(b[0..6]), name: pe_until_zero(b[8..40]), blocks: b[0x38].to_u32() << 8 | b[0x39].to_u32() })
     } }
 }
 /// Adds a save to such a folder, which begins with what is on the card image `image`. Returns what went wrong, or "".

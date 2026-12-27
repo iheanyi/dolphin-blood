@@ -28,7 +28,7 @@ pub fn rt_cheats_read(text: str) -> RtCheats {
         let l = raw.trim()
         if l.len() == 0 || l.starts_with("#") || l.starts_with("*") { continue }
         if l.starts_with("[") || l.starts_with("$") || l.starts_with("+$") {
-            rt_cheat_decoded(mut ch, coded)
+            pe_cheat_decoded(mut ch, coded)
             coded = []
         }
         if l.starts_with("[") {
@@ -49,12 +49,12 @@ pub fn rt_cheats_read(text: str) -> RtCheats {
             enabled.push((rt_cheat_name(l, gecko), gecko))
         }
     }
-    rt_cheat_decoded(mut ch, coded)
+    pe_cheat_decoded(mut ch, coded)
     for e in enabled { for k in 0..ch.list.len() { if ch.list[k].name == e.0 && ch.list[k].gecko == e.1 { ch.list[k].on = true } } }
     ch
 }
 /// Adds the encrypted lines of the last code to it, after any plain ones. A code that was mistyped stays empty.
-fn rt_cheat_decoded(mut ch: RtCheats, coded: Vec<u8>) {
+fn pe_cheat_decoded(mut ch: RtCheats, coded: Vec<u8>) {
     if coded.len() != 0 { for l in pe_ar_decrypt(coded) { ch.list[ch.list.len() - 1].lines.push(l) } }
 }
 /// The name after the `$`, without the author that Gecko codes give in brackets.
@@ -175,7 +175,7 @@ fn rt_gecko_run(c: Cpu, mut ch: RtCheats) needs { std.Unsafe, Host, Pool } {
     while get(c, O_PC) != RT_GECKO_END - 4 && n < 2_000_000 {
         // What the codes write may be instructions, and only they know where: each store is looked at.
         let i = rt_cheat_get(c, get(c, O_PC), 4)
-        let at = rt_cheat_store(c, i) & ~3u32
+        let at = pe_cheat_store(c, i) & ~3u32
         let was = if at != 0 { rt_cheat_get(c, at, 4) } else { 0 }
         step(c)
         if at != 0 && rt_cheat_get(c, at, 4) != was && rt_cheat_ram(c, at, 4) != 0 && ld8(mmu_line(c, at & 0x0FFF_FFFF)) != 0 { flush = 1 }
@@ -190,7 +190,7 @@ fn rt_gecko_run(c: Cpu, mut ch: RtCheats) needs { std.Unsafe, Host, Pool } {
 }
 /// The address that instruction `i` is about to store a byte, half word or word at; 0 if it is something else.
 @overflow(wrap)
-fn rt_cheat_store(c: Cpu, i: u32) -> u32 needs { std.Unsafe } {
+fn pe_cheat_store(c: Cpu, i: u32) -> u32 needs { std.Unsafe } {
     match i >> 26 {
         36 | 37 | 38 | 39 | 44 | 45 => ea_d(c, i),
         31 => match i >> 1 & 0x3FF {

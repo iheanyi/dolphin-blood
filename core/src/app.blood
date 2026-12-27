@@ -173,7 +173,7 @@ pub fn app_saves(dir: str) -> Vec<AppSave> needs { std.Unsafe, Host } {
 }
 /// A save as a GCI file; empty if the card is damaged there.
 pub fn app_save_get(s: AppSave) -> Vec<u8> needs { std.Unsafe, Host } {
-    if s.at == PF_FILE { return read_file(s.card) }
+    if s.at == PE_F_FILE { return read_file(s.card) }
     let (p, n) = app_card_copy(s.card, 0x100_0000)
     if p == 0 { return [] }
     let out = rt_save_export(p, n, s.at)

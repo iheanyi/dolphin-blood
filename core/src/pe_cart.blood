@@ -2,73 +2,73 @@
 namespace gekko
 
 // In the state block:
-const PG_CMD: u64 = 0
-const PG_STEP: u64 = 4
-const PG_HASH: u64 = 8
-const PG_AT: u64 = 12 // in the ROM
-const PG_POS: u64 = 16 // in the save memory: a byte's address or, for EEPROM, the bit of a command
-const PG_LINE: u64 = 20 // the EEPROM command so far
-const PG_WROTE: u64 = 24
-const PG_DATA: u64 = 32 // u64
+const PE_G_CMD: u64 = 0
+const PE_G_STEP: u64 = 4
+const PE_G_HASH: u64 = 8
+const PE_G_AT: u64 = 12 // in the ROM
+const PE_G_POS: u64 = 16 // in the save memory: a byte's address or, for EEPROM, the bit of a command
+const PE_G_LINE: u64 = 20 // the EEPROM command so far
+const PE_G_WROTE: u64 = 24
+const PE_G_DATA: u64 = 32 // u64
 // In its own memory:
-const PG_ROM: u64 = 0 // u64: host address, 0 without a ROM
-const PG_ROM_SIZE: u64 = 8
-const PG_SAVE: u64 = 16 // u64: host address of the save file, which is changed in place
-const PG_SAVE_SIZE: u64 = 24
+const PE_G_ROM: u64 = 0 // u64: host address, 0 without a ROM
+const PE_G_ROM_SIZE: u64 = 8
+const PE_G_SAVE: u64 = 16 // u64: host address of the save file, which is changed in place
+const PE_G_SAVE_SIZE: u64 = 24
 
 /// Adds a byte to the checksum of what goes over the wire.
 @overflow(wrap)
 fn pe_cart_sum(p: u64, b: u32) needs { std.Unsafe } {
-    let v = ld32(p + PG_HASH) ^ b & 0xFF
+    let v = ld32(p + PE_G_HASH) ^ b & 0xFF
     let crc: u32 = 0
     for q in [(1u32, 0x5Eu32), (2, 0xBC), (4, 0x61), (8, 0xC2), (0x10, 0x9D), (0x20, 0x23), (0x40, 0x46), (0x80, 0x8C)] { if (v & q.0) != 0 { crc = crc ^ q.1 } }
-    st32(p + PG_HASH, crc)
+    st32(p + PE_G_HASH, crc)
 }
 @overflow(wrap)
 fn pe_cart_rom(p: u64, m: u64) -> u32 needs { std.Unsafe } {
-    let at = ld32(p + PG_AT)
-    st32(p + PG_AT, at + 1)
-    if ld64(m + PG_ROM) == 0 { 0 } else { ld8(ld64(m + PG_ROM) + (at.to_u64() & (ld64(m + PG_ROM_SIZE) - 1 & 0xFFFF_FFFF))).to_u32() }
+    let at = ld32(p + PE_G_AT)
+    st32(p + PE_G_AT, at + 1)
+    if ld64(m + PE_G_ROM) == 0 { 0 } else { ld8(ld64(m + PE_G_ROM) + (at.to_u64() & (ld64(m + PE_G_ROM_SIZE) - 1 & 0xFFFF_FFFF))).to_u32() }
 }
 /// Address bits of the EEPROM's commands with the two before them, 0 if the save isn't in one.
-fn pe_cart_bits(m: u64) -> u32 needs { std.Unsafe } { match ld64(m + PG_SAVE_SIZE) { 512 => 8, 8192 => 16, _ => 0 } }
+fn pe_cart_bits(m: u64) -> u32 needs { std.Unsafe } { match ld64(m + PE_G_SAVE_SIZE) { 512 => 8, 8192 => 16, _ => 0 } }
 /// Where byte `n` of the save is. Dolphin has the 8 bytes of an EEPROM's word the other way round here.
-fn pe_cart_save(m: u64, n: u32) -> u64 needs { std.Unsafe } { ld64(m + PG_SAVE) + (if pe_cart_bits(m) != 0 { n ^ 7 } else { n }).to_u64() }
+fn pe_cart_save(m: u64, n: u32) -> u64 needs { std.Unsafe } { ld64(m + PE_G_SAVE) + (if pe_cart_bits(m) != 0 { n ^ 7 } else { n }).to_u64() }
 fn pe_cart_order(m: u64, v: u64) -> u64 needs { std.Unsafe } { if pe_cart_bits(m) != 0 { v.swap_bytes() } else { v } }
 /// Where the 8 bytes are that the EEPROM command so far means, 0 if there are none.
 @overflow(wrap)
 fn pe_cart_word(p: u64, m: u64) -> u64 needs { std.Unsafe } {
     let mask: u32 = match pe_cart_bits(m) { 8 => 0x3F, 16 => 0x3FF, _ => 0 }
-    if ld64(m + PG_SAVE_SIZE) < 8 { 0 } else { ld64(m + PG_SAVE) + (ld32(p + PG_LINE) >> 1 & mask).to_u64() * 8 }
+    if ld64(m + PE_G_SAVE_SIZE) < 8 { 0 } else { ld64(m + PE_G_SAVE) + (ld32(p + PE_G_LINE) >> 1 & mask).to_u64() * 8 }
 }
 
 @overflow(wrap)
 fn pe_cart_read(c: Cpu, k: u32, size: u32) -> u32 needs { std.Unsafe } {
     let p = pe_regs(c, k)
     let m = pe_own(c, k)
-    let what = ld32(p + PG_CMD)
-    let step = ld32(p + PG_STEP)
-    if !(what == 0xAE01_0000 && step != 1 || what == 0xAE03_0000 && size != 1) { st32(p + PG_CMD, 0) }
+    let what = ld32(p + PE_G_CMD)
+    let step = ld32(p + PE_G_STEP)
+    if !(what == 0xAE01_0000 && step != 1 || what == 0xAE03_0000 && size != 1) { st32(p + PE_G_CMD, 0) }
     match what {
         0xAE00_0000 => 0x5AAA_5517,
         0xAE01_0000 => {
-            if step != 1 { st32(p + PG_STEP, 1) }
+            if step != 1 { st32(p + PE_G_STEP, 1) }
             if step == 0 { 0x0102_0304 } else { 0xF002_0304 }
         }
         0xAE02_0000 => {
             let done: u32 = match pe_cart_bits(m) {
                 0 => 0,
-                _ => if ld64(m + PG_ROM_SIZE) == 0x200_0000 { 0x1FF_FF00 } else { 0x100_0000 },
+                _ => if ld64(m + PE_G_ROM_SIZE) == 0x200_0000 { 0x1FF_FF00 } else { 0x100_0000 },
             }
             let a: u32 = 1
             let b: u32 = 0
-            if ld32(p + PG_WROTE) == 0 || done == 0 || (ld32(p + PG_AT) & done) != done {
+            if ld32(p + PE_G_WROTE) == 0 || done == 0 || (ld32(p + PE_G_AT) & done) != done {
                 a = pe_cart_rom(p, m)
                 b = pe_cart_rom(p, m)
             }
             pe_cart_sum(p, b)
             pe_cart_sum(p, a)
-            b << 24 | a << 16 | ld32(p + PG_HASH) << 8
+            b << 24 | a << 16 | ld32(p + PE_G_HASH) << 8
         }
         0xAE03_0000 if size == 1 => 0xFF00_0000,
         0xAE03_0000 => {
@@ -78,20 +78,20 @@ fn pe_cart_read(c: Cpu, k: u32, size: u32) -> u32 needs { std.Unsafe } {
             v[1] << 24 | v[0] << 16 | v[3] << 8 | v[2]
         }
         0xAE04_0000 => {
-            let v = if ld64(m + PG_SAVE_SIZE) == 0 { 0xFF } else { ld8(pe_cart_save(m, ld32(p + PG_POS))).to_u32() }
+            let v = if ld64(m + PE_G_SAVE_SIZE) == 0 { 0xFF } else { ld8(pe_cart_save(m, ld32(p + PE_G_POS))).to_u32() }
             pe_cart_sum(p, v)
-            v << 24 | ld32(p + PG_HASH) << 16
+            v << 24 | ld32(p + PE_G_HASH) << 16
         }
         0xAE0B_0000 => {
-            let pos = ld32(p + PG_POS)
+            let pos = ld32(p + PE_G_POS)
             let at = pe_cart_word(p, m)
             let on = pos >= 4 && at != 0 && (pe_cart_order(m, ld64(at)) >> (67 - pos & 63) & 1) != 0
             pe_cart_sum(p, 0)
             pe_cart_sum(p, if on { 0xB } else { 0xA })
-            st32(p + PG_POS, pos + 1 & 0xFFFF)
-            (if on { 0xB_0000u32 } else { 0xA_0000 }) | ld32(p + PG_HASH) << 8
+            st32(p + PE_G_POS, pos + 1 & 0xFFFF)
+            (if on { 0xB_0000u32 } else { 0xA_0000 }) | ld32(p + PE_G_HASH) << 8
         }
-        0xAE07_0000 | 0xAE0C_0000 => ld32(p + PG_HASH) << 24,
+        0xAE07_0000 | 0xAE0C_0000 => ld32(p + PE_G_HASH) << 24,
         _ => 0,
     }
 }
@@ -101,54 +101,54 @@ fn pe_cart_write(c: Cpu, k: u32, v: u32, size: u32) needs { std.Unsafe } {
     if size == 1 && (v & 0xFF00_0000) == 0 { return }
     let p = pe_regs(c, k)
     let m = pe_own(c, k)
-    let what = ld32(p + PG_CMD)
-    let pos = ld32(p + PG_POS)
-    let mask = (ld64(m + PG_SAVE_SIZE) - 1).to_u32()
-    if ld64(m + PG_SAVE_SIZE) == 0 { mask = 0 }
+    let what = ld32(p + PE_G_CMD)
+    let pos = ld32(p + PE_G_POS)
+    let mask = (ld64(m + PE_G_SAVE_SIZE) - 1).to_u32()
+    if ld64(m + PE_G_SAVE_SIZE) == 0 { mask = 0 }
     // How many bytes of the word count for the checksum.
     let sums: u32 = 0
     match what {
         0xAE02_0000 | 0xAE03_0000 => {
-            st32(p + PG_AT, v >> 7 & ~1u32)
-            st32(p + PG_STEP, 0)
+            st32(p + PE_G_AT, v >> 7 & ~1u32)
+            st32(p + PE_G_STEP, 0)
             sums = 3
         }
         0xAE04_0000 => {
-            st32(p + PG_POS, v >> 16 & mask)
+            st32(p + PE_G_POS, v >> 16 & mask)
             sums = 2
         }
         0xAE07_0000 => {
-            st32(p + PG_POS, v >> 16 & mask)
-            if ld64(m + PG_SAVE_SIZE) != 0 { st8(pe_cart_save(m, v >> 16 & mask), (v >> 8 & 0xFF).to_u8()) }
+            st32(p + PE_G_POS, v >> 16 & mask)
+            if ld64(m + PE_G_SAVE_SIZE) != 0 { st8(pe_cart_save(m, v >> 16 & mask), (v >> 8 & 0xFF).to_u8()) }
             sums = 3
         }
         0xAE0C_0000 => {
             let on = v >> 16 & 1
             let ends = pe_cart_bits(m)
             let reads: u32 = match ends { 8 => 0x80, 16 => 0x8000, _ => 0 }
-            if pos < ends || pos == (if (ld32(p + PG_LINE) & reads) != 0 { ends } else { ends + 64 }) {
+            if pos < ends || pos == (if (ld32(p + PE_G_LINE) & reads) != 0 { ends } else { ends + 64 }) {
                 let bit = 1u32 << (ends - std.num.min(pos, ends))
-                st32(p + PG_LINE, if on != 0 { ld32(p + PG_LINE) | bit } else { ld32(p + PG_LINE) & ~bit })
+                st32(p + PE_G_LINE, if on != 0 { ld32(p + PE_G_LINE) | bit } else { ld32(p + PE_G_LINE) & ~bit })
                 if pos == ends + 64 {
                     let at = pe_cart_word(p, m)
-                    if at != 0 { st64(at, pe_cart_order(m, ld64(p + PG_DATA))) }
-                    st32(p + PG_WROTE, 1)
+                    if at != 0 { st64(at, pe_cart_order(m, ld64(p + PE_G_DATA))) }
+                    st32(p + PE_G_WROTE, 1)
                 }
             } else {
                 let bit = 1u64 << (ends + 63 - pos & 63)
-                st64(p + PG_DATA, if on != 0 { ld64(p + PG_DATA) | bit } else { ld64(p + PG_DATA) & ~bit })
+                st64(p + PE_G_DATA, if on != 0 { ld64(p + PE_G_DATA) | bit } else { ld64(p + PE_G_DATA) & ~bit })
             }
-            st32(p + PG_POS, pos + 1 & 0xFFFF)
-            st32(p + PG_STEP, 0)
+            st32(p + PE_G_POS, pos + 1 & 0xFFFF)
+            st32(p + PE_G_STEP, 0)
             sums = 2
         }
-        0xAE0B_0000 => st32(p + PG_WROTE, 0),
+        0xAE0B_0000 => st32(p + PE_G_WROTE, 0),
         _ => {
-            if what == 0xAE00_0000 || what == 0xAE01_0000 || what == 0xAE09_0000 { st32(p + PG_WROTE, 0) }
-            if what == 0xAE00_0000 || what == 0xAE01_0000 || what == 0xAE09_0000 || what == 0xAE0A_0000 { st32(p + PG_POS, 0) }
-            st32(p + PG_CMD, v)
-            st32(p + PG_STEP, 0)
-            st32(p + PG_HASH, 0xFF)
+            if what == 0xAE00_0000 || what == 0xAE01_0000 || what == 0xAE09_0000 { st32(p + PE_G_WROTE, 0) }
+            if what == 0xAE00_0000 || what == 0xAE01_0000 || what == 0xAE09_0000 || what == 0xAE0A_0000 { st32(p + PE_G_POS, 0) }
+            st32(p + PE_G_CMD, v)
+            st32(p + PE_G_STEP, 0)
+            st32(p + PE_G_HASH, 0xFF)
             pe_cart_sum(p, v >> 16)
         }
     }
@@ -162,8 +162,8 @@ fn pe_cart_insert(c: Cpu, k: u32, path: str) -> bool needs { std.Unsafe, Host } 
     let size = Host.file_size()
     let own = Host.zeroed(0x1000)
     if rom == 0 || own == 0 { return false }
-    st64(own + PG_ROM, rom)
-    st64(own + PG_ROM_SIZE, size)
+    st64(own + PE_G_ROM, rom)
+    st64(own + PE_G_ROM_SIZE, size)
     let b = std.bytes.of_str(path)
     let ends = b.len()
     for i in 0..b.len() {
@@ -172,8 +172,8 @@ fn pe_cart_insert(c: Cpu, k: u32, path: str) -> bool needs { std.Unsafe, Host } 
     }
     let save = "${path[..ends]}.sav"
     if Host.pe_access(pe_c_path(save), 6) == 0 {
-        st64(own + PG_SAVE, Host.card_map(std.bytes.of_str(save), 0))
-        if ld64(own + PG_SAVE) != 0 { st64(own + PG_SAVE_SIZE, Host.file_size()) }
+        st64(own + PE_G_SAVE, Host.card_map(std.bytes.of_str(save), 0))
+        if ld64(own + PE_G_SAVE) != 0 { st64(own + PE_G_SAVE_SIZE, Host.file_size()) }
     }
     pe_plug(c, k, PE_CART, own)
     true

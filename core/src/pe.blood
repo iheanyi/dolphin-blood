@@ -122,13 +122,14 @@ pub fn pe_start(c: Cpu, saves: str) -> str needs { std.Unsafe, Host, Pool } {
         }
         let name = parts[0].trim().clone()
         let value = l[parts[0].len() + 1..].trim().clone()
+        let in_slot = name == "slot-a" || name == "slot-b"
         let slot = if name == "slot-a" { "a" } else { "b" }
         let k: u32 = if slot == "a" { 0 } else { 1 }
         let ok = true
-        if name == "slot-a" || name == "slot-b" { cards[k.to_u64()] = false }
-        if value == "folder" {
+        if in_slot { cards[k.to_u64()] = false }
+        if in_slot && value == "folder" {
             ok = pe_use_folder(c, k, "$saves/card-$slot", "$saves/card-$slot.raw")
-        } else if value == "card" {
+        } else if in_slot && value == "card" {
             ok = use_card(c, k, "$saves/card-$slot.raw")
         } else {
             for q in ["card ", "folder ", "sd ", "cartridge "] {
