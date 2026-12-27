@@ -219,7 +219,7 @@ for r in ['gl-fast'] + ['metal-fast'] * (sys.platform == 'darwin'):
         report(f'{mode} programs, {r}', len(want) == 12500 and not bad, f'{len(want)} hashes, {len(bad)} differ from those of special ones {bad[:6]}')
     folder = tempfile.mkdtemp()
     def listed():
-        t = run('--renderer', r, '--shaders', 'background', '--warm', '--programs', folder, '--fields', 900, dol('gltest.dol'))
+        t = run('--renderer', r, '--shaders', 'background', '--warm', '--programs', folder, '--fields', 900, dol('gltest.dol'), MTL_DEBUG_LAYER='1')
         names = [n for n in os.listdir(folder) if n.endswith('.list')]
         return bench(t), os.path.join(folder, names[0]) if len(names) == 1 else None
     first, name = listed()
