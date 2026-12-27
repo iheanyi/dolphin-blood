@@ -76,4 +76,5 @@ if __name__ == '__main__':
         if not text: continue
         for a, b in ('\\', '\\\\'), ('"', '\\"'), ('$', '$$'), ('\t', ' '), ('\n', '\\n'): text = text.replace(a, b)
         rows.append(f'    ("{name}", "{text}"),\n')
+    if not rows: sys.exit('no files there')
     sys.stdout.write(HEAD % len(rows) + ''.join(rows) + ']\n')

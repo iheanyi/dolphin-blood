@@ -228,7 +228,18 @@ def graphics(name, how, known, most):
     bad = [k for k in far if s[k][2] == 0]
     report('graphics, ' + name, len(s) >= 2500 and len(bad) <= known and len(far) <= most, f'{len(s) - len(far)} of {len(s)} scenes close; {len(bad)} others can\'t be excused ({known} known) {bad[:6]}')
 graphics('OpenGL', 'both', 27, 220)
-if sys.platform == 'darwin': graphics('Metal', 'metal-both', 14, 189)
+if sys.platform == 'darwin':
+    graphics('Metal', 'metal-both', 14, 189)
+    # For the games that say so, fast mode leaves sampling, or the time of the depth test, to nobody's hardware. With
+    # both it is as good as the exact one, and with either alone it isn't.
+    def quick(how, *off):
+        own = os.path.join(tmp, 'quick.ini')
+        open(own, 'w').write(''.join(f'[{s}]\n{k} = False\n' for s, k in off))
+        return re.findall(r'GLCMP (.*?) note', run('--fields', 60, '--renderer', how, '--cheats', own, dol('gxtest.dol')))
+    sampling, depth = ('Video_Hacks', 'FastTextureSampling'), ('Video_Settings', 'FastDepthCalc')
+    want = quick('metal-both')
+    same = [sum(x == y for x, y in zip(want, quick('metal-both-fast', *off))) for off in ((sampling, depth), (sampling,), (depth,), ())]
+    report('graphics, fast Metal made exact', len(want) == same[0] > 700 and max(same[1:]) < same[0], f'{same[0]} of {len(want)} copies the same, {same[1]} and {same[2]} with one of the settings, {same[3]} without')
 
 for n in 'mp3player', 'oggplayer', 'modplay':
     wav = os.path.join(tmp, n + '.wav')

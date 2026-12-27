@@ -1,5 +1,6 @@
 // What the settings about graphics are for: flat pictures that have to meet at a higher resolution, copies of the
-// framebuffer read by the processor, mipmaps that hold something else on purpose, vertices without a colour.
+// framebuffer read by the processor, mipmaps that hold something else on purpose, vertices without a colour. The box
+// around what was drawn is here too.
 // With the settings on, any renderer at any resolution has to give what the console's resolution gives.
 #include <gccore.h>
 #include <malloc.h>
@@ -128,6 +129,25 @@ int main(void) {
     rect(300, 100, 256, 256, 0, 1);
     GX_DrawDone();
     for (int k = 0; k < 4; k++) say(argb(300 + k * 8 + 3, 200));
+  }
+
+  // The box around what was drawn: nothing, one shape, two, one cut by the scissors, one behind another, one whose alpha
+  // fails, and one between pixels.
+  count = 0x500;
+  plain();
+  // -1 isn't told: Dolphin overlooks the first zeros that a program sets, so there the box still holds all until now.
+  for (int t = -1; t < 7; t++) {
+    GX_DrawDone(); GX_ClearBoundingBox();
+    if (t == 3) GX_SetScissor(420, 310, 21, 33);
+    if (t == 4) GX_SetZMode(GX_TRUE, GX_NEVER, GX_FALSE);
+    if (t == 5) GX_SetAlphaCompare(GX_GREATER, 0x80, GX_AOP_AND, GX_ALWAYS, 0);
+    if (t) rect(t == 6 ? 401.4f : 401, t == 6 ? 301.7f : 301, 53, 47, 0x40506070, 1);
+    if (t == 2) rect(500, 280, 7, 9, 0x40506070, 1);
+    GX_SetScissor(0, 0, 640, 480); GX_SetZMode(GX_FALSE, GX_LEQUAL, GX_FALSE); GX_SetAlphaCompare(GX_ALWAYS, 0, GX_AOP_AND, GX_ALWAYS, 0);
+    GX_DrawDone();
+    u16 top, bottom, left, right;
+    GX_ReadBoundingBox(&top, &bottom, &left, &right);
+    if (t >= 0) { say(left << 16 | right); say(top << 16 | bottom); }
   }
 
   // No colour in the vertices.
