@@ -231,6 +231,7 @@ pub fn rt_disc_eject(c: Cpu) needs { std.Unsafe, Pool } {
     rt_reader_idle(c)
     put64(c, RT_OUT, get64(c, B_FILE))
     put64(c, B_FILE, 0)
+    pe_read_moved(c, false)
     rt_di_lid(c)
 }
 
@@ -309,6 +310,7 @@ fn rt_swap_poll(c: Cpu, now: u64) -> u64 needs { std.Unsafe, Pool } {
     rt_reader_idle(c)
     if !has_disc(c) { put64(c, B_FILE, get64(c, RT_OUT)) }
     rt_disc_flip(c)
+    pe_read_moved(c, true)
     rt_di_lid(c)
     0
 }

@@ -1,0 +1,24 @@
+namespace gekko
+
+test "settings of devices in their file" {
+    let text = "# mine\nport1 = bongos\n slot-a=folder /a = b\n\n"
+    assert pe_line_of(text, "port1") == "bongos"
+    assert pe_line_of(text, "slot-a") == "folder /a = b"
+    assert pe_line_of(text, "slot-b") == ""
+    let a = pe_with_line(text, "slot-a", "mic 3")
+    assert a == "# mine\nport1 = bongos\nslot-a = mic 3\n"
+    assert pe_with_line(pe_with_line(a, "slot-a", ""), "port1", "") == "# mine\n"
+    assert pe_with_line("", "serial1", "network") == "serial1 = network\n"
+}
+
+test "keys by their number in Linux" {
+    // Escape, 1, 0, Q, enter, A, Z, space, F1, F12, up.
+    for q in [(1u32, 41u32), (2, 30), (11, 39), (16, 20), (28, 40), (30, 4), (44, 29), (57, 44), (59, 58), (88, 69), (103, 82), (200, 0)] { assert pe_key_linux(q.0) == q.1 }
+}
+
+test "names of files for saves" {
+    let e: [u8; 64] = [0; 64]
+    for k in 0..6u64 { e[k] = std.bytes.of_str("GABE01")[k] }
+    for k in 0..5u64 { e[8 + k] = std.bytes.of_str("a/b:c")[k] }
+    assert pe_gci_name(e, false) == "01-GABE-a__2f__b__3a__c.gci"
+}

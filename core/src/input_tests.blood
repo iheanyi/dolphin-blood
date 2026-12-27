@@ -240,15 +240,15 @@ test "what Java asks" {
     provide { std.Unsafe } { provide { Host } {
         let map = in_app(12, "/nowhere", std.bytes.of_str(""), 0)
         assert map.len() > 1000
-        // A and Back held on a gamepad of port 1.
+        // B and Back held on a gamepad of port 1.
         let ask: Vec<u8> = []
-        for v in [2u32, 0, 512, 1_000_000, 0, 516, 1_000_000, 0, 0, 0, 0, 0, 0] { le32(mut ask, v) }
+        for v in [2u32, 0, 514, 1_000_000, 0, 516, 1_000_000, 0, 0, 0, 0, 0, 0] { le32(mut ask, v) }
         for v in map { ask.push(v) }
         let r = InWords { at: 0 }
         let a = in_app(14, "", ask, 0)
         assert a.len() == 16 * 4 + 5 * 8
         assert in_word(a, mut r) == 0
-        assert in_word(a, mut r) == 0x0180_8080
+        assert in_word(a, mut r) == 0x0280_8080
         r.at = 64
         assert in_word64(a, mut r) == 0
         r.at = 88
@@ -265,5 +265,20 @@ test "what Java asks" {
         let codes = in_app(28, "", std.bytes.of_str(""), 0)
         r.at = 96 * 4
         assert in_word(codes, mut r) == 512
+    } }
+}
+
+test "what can be plugged in" {
+    provide { std.Unsafe } { provide { Host } {
+        let all = in_plugs()
+        assert all.len() == 8
+        for p in all {
+            assert in_plug_now(p, "") is .Some(0)
+            assert in_plug_label(p, "") == p.choices[0].1
+            for k in 0..p.choices.len() { assert in_plug_now(p, p.choices[k].0) is .Some(n) && n == k }
+        }
+        assert in_plug_label(all[4], "sd /a b/card.img") == "SD card: card.img"
+        assert in_plug_label(all[4], "mic 7") == "mic 7"
+        assert in_plug_now(all[6], "network 10.0.0.2") is .None
     } }
 }

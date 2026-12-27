@@ -75,7 +75,8 @@ class Settings {
         for (String[] s : Core.settings(a, game)) if (!s[3].equals("1") && !pages.contains(s[0])) pages.add(s[0]);
         ArrayList<String> items = new ArrayList<>(pages);
         items.add(0, "Controls and hotkeys");
-        choose("Settings", items, 0, i -> { if (i == 0) controls(() -> open(back)); else page(items.get(i), 0, () -> open(back)); }, back);
+        items.add(1, "Devices");
+        choose("Settings", items, 0, i -> { if (i == 0) controls(() -> open(back)); else if (i == 1) devices(0, () -> open(back)); else page(items.get(i), 0, () -> open(back)); }, back);
     }
     private void page(String page, int at, Runnable back) {
         ArrayList<String[]> rows = new ArrayList<>();
@@ -113,6 +114,29 @@ class Settings {
             d.dismiss();
             back.run();
         }).setOnCancelListener(d -> back.run()));
+    }
+
+    // ---- Devices ----
+
+    private void devices(int at, Runnable back) {
+        String[][] all = Core.devices(a);
+        ArrayList<String> items = new ArrayList<>();
+        for (String[] d : all) items.add(d[1] + ": " + d[4]);
+        choose("Devices, for all games, from the next start of a game", items, at, i -> {
+            String[] d = all[i];
+            int n = (d.length - 5) / 2, now = d[3].isEmpty() ? 0 : -1;
+            String[] names = new String[n];
+            for (int k = 0; k < n; k++) {
+                names[k] = d[6 + k * 2];
+                if (d[5 + k * 2].equals(d[3])) now = k;
+            }
+            Runnable again = () -> devices(i, back);
+            host.show(new AlertDialog.Builder(a).setTitle(d[2].isEmpty() ? d[1] : d[1] + ". " + d[2]).setSingleChoiceItems(names, now, (x, k) -> {
+                if (!Core.setDevice(a, d[0], d[5 + k * 2])) say("The file could not be written.");
+                x.dismiss();
+                again.run();
+            }).setOnCancelListener(x -> again.run()));
+        }, back);
     }
 
     // ---- Controls ----

@@ -7,8 +7,8 @@
 ///     [Gecko_Enabled]
 ///     $Name of the code
 ///
-/// and the same under [ActionReplay] and [ActionReplay_Enabled]. Encrypted Action Replay codes, the ones with
-/// dashes, aren't read. The front end keeps the `RtCheats` and calls `rt_cheats_run` once per field.
+/// and the same under [ActionReplay] and [ActionReplay_Enabled], where lines may also be encrypted, like
+/// `ABCD-1234-EFGH5` (`pe_ar.blood`). The front end keeps the `RtCheats` and calls `rt_cheats_run` once per field.
 namespace gekko
 
 const RT_GECKO_AT: u32 = 0x8000_1800 // the handler, then the codes, up to RT_GECKO_END
@@ -22,10 +22,15 @@ pub struct RtCheats { list: Vec<RtCheat>, installed: bool }
 pub fn rt_cheats_read(text: str) -> RtCheats {
     let ch = RtCheats { list: [], installed: false }
     let enabled: Vec<(str, bool)> = []
+    let coded: Vec<u8> = []
     let section = ""
     for raw in text.split("\n") {
         let l = raw.trim()
         if l.len() == 0 || l.starts_with("#") || l.starts_with("*") { continue }
+        if l.starts_with("[") || l.starts_with("$") || l.starts_with("+$") {
+            pe_cheat_decoded(mut ch, coded)
+            coded = []
+        }
         if l.starts_with("[") {
             section = l.clone()
             continue
@@ -38,13 +43,19 @@ pub fn rt_cheats_read(text: str) -> RtCheats {
                 let w: Vec<str> = []
                 for p in l.split(" ") { if p.len() != 0 { w.push(p.clone()) } }
                 if w.len() >= 2 && w[0].len() == 8 && w[1].len() == 8 { ch.list[ch.list.len() - 1].lines.push((base16(w[0]), base16(w[1]))) }
+                if !gecko { for b in pe_ar_coded(l) { coded.push(b) } }
             }
         } else if (section == "[Gecko_Enabled]" || section == "[ActionReplay_Enabled]") && l.starts_with("$") {
             enabled.push((rt_cheat_name(l, gecko), gecko))
         }
     }
+    pe_cheat_decoded(mut ch, coded)
     for e in enabled { for k in 0..ch.list.len() { if ch.list[k].name == e.0 && ch.list[k].gecko == e.1 { ch.list[k].on = true } } }
     ch
+}
+/// Adds the encrypted lines of the last code to it, after any plain ones. A code that was mistyped stays empty.
+fn pe_cheat_decoded(mut ch: RtCheats, coded: Vec<u8>) {
+    if coded.len() != 0 { for l in pe_ar_decrypt(coded) { ch.list[ch.list.len() - 1].lines.push(l) } }
 }
 /// The name after the `$`, without the author that Gecko codes give in brackets.
 fn rt_cheat_name(l: str, gecko: bool) -> str {
@@ -154,16 +165,6 @@ fn rt_gecko_run(c: Cpu, mut ch: RtCheats) needs { std.Unsafe, Host, Pool } {
     let msr = get(c, O_MSR)
     let fpcr = get(c, O_FPCR)
     let flush = get(c, O_FLUSH)
-    // Where codes write instructions: remembered to see which really change.
-    let places: Vec<(u32, u32)> = []
-    for x in ch.list {
-        if !x.on || !x.gecko { continue }
-        for l in x.lines {
-            let kind = l.0 >> 25
-            let a = 0x8000_0000 | l.0 & 0x01FF_FFFC
-            if (kind < 4 || kind == 0x61 || kind == 0x63) && rt_cheat_ram(c, a, 4) != 0 { places.push((a, rt_cheat_get(c, a, 4))) }
-        }
-    }
     set_gpr(c, 1, gpr(c, 1) - 0x200 & ~15u32)
     wr32(c, gpr(c, 1), gpr(c, 1) + 0x100)
     put(c, O_LR, RT_GECKO_END - 4)
@@ -172,7 +173,12 @@ fn rt_gecko_run(c: Cpu, mut ch: RtCheats) needs { std.Unsafe, Host, Pool } {
     set_msr(c, msr & ~0x8000u32 | 0x2000)
     let n: u32 = 0
     while get(c, O_PC) != RT_GECKO_END - 4 && n < 2_000_000 {
+        // What the codes write may be instructions, and only they know where: each store is looked at.
+        let i = rt_cheat_get(c, get(c, O_PC), 4)
+        let at = pe_cheat_store(c, i) & ~3u32
+        let was = if at != 0 { rt_cheat_get(c, at, 4) } else { 0 }
         step(c)
+        if at != 0 && rt_cheat_get(c, at, 4) != was && rt_cheat_ram(c, at, 4) != 0 && ld8(mmu_line(c, at & 0x0FFF_FFFF)) != 0 { flush = 1 }
         n += 1
     }
     set_msr(c, msr)
@@ -180,8 +186,19 @@ fn rt_gecko_run(c: Cpu, mut ch: RtCheats) needs { std.Unsafe, Host, Pool } {
     put(c, O_FPCR, fpcr)
     // The handler flushes the cache for every branch it writes, even over the same branch.
     put(c, O_FLUSH, flush)
-    for p in places { if rt_cheat_get(c, p.0, 4) != p.1 { rt_cheat_changed(c, p.0) } }
     end_slice(c)
+}
+/// The address that instruction `i` is about to store a byte, half word or word at; 0 if it is something else.
+@overflow(wrap)
+fn pe_cheat_store(c: Cpu, i: u32) -> u32 needs { std.Unsafe } {
+    match i >> 26 {
+        36 | 37 | 38 | 39 | 44 | 45 => ea_d(c, i),
+        31 => match i >> 1 & 0x3FF {
+            151 | 183 | 215 | 247 | 407 | 439 => ea_x(c, i),
+            _ => 0,
+        },
+        _ => 0,
+    }
 }
 
 // ---- Action Replay -------------------------------------------------------------------------------------

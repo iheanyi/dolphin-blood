@@ -38,6 +38,14 @@ class Core {
         return b == null ? null : new String(b, StandardCharsets.UTF_8);
     }
 
+    /** What is plugged in at `name` (port1 to port4, slot-a, slot-b, serial1, serial2), as `pe_set` in pe.blood has it; "" without a setting. */
+    static String device(Context c, String name) {
+        byte[] b = call(7, folder(c), name.getBytes(StandardCharsets.UTF_8), 0);
+        return b == null ? "" : new String(b, StandardCharsets.UTF_8);
+    }
+    /** Plugs in something else, from the next start of a game on. */
+    static boolean setDevice(Context c, String name, String value) { return call(8, folder(c), (name + "=" + value).getBytes(StandardCharsets.UTF_8), 0) != null; }
+
     // ---- Settings and controls: see input_app.blood ----
 
     private static String ask(int what, Context c, int n, String... lines) {
@@ -88,6 +96,8 @@ class Core {
     static String device(Context c, java.util.List<String> names, int k) { return ask(22, c, k, String.join("\n", names)); }
     static boolean want(Context c, int port, String device) { return !ask(23, c, port, "", device).isEmpty(); }
     static String wanted(Context c, int port) { return ask(24, c, port, ""); }
+    /** What can be plugged in where: name, title, help, value, what to call that, then the choices: value and name of each. */
+    static String[][] devices(Context c) { return table(ask(30, c, 0, "")); }
     static final int SAVE = 0, LOAD = 8, USE = 16;
     static boolean profile(Context c, String game, int port, int what, String name) { return !ask(25, c, port + what, game, name).isEmpty(); }
     static String profileOf(Context c, String game, int port) { return ask(26, c, port, game); }

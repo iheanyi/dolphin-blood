@@ -20,6 +20,7 @@ class GameActivity {
     native void keys(long pressed, long held);
     native void pause(boolean on);
     native void disc(int fd);
+    native void key(int scan, boolean down);
     final LinkedBlockingQueue<String> said = new LinkedBlockingQueue<>();
     void say(String text) { said.add(text); }
     void rumble(int port, boolean on) {}
@@ -87,6 +88,11 @@ class Check {
         // Select alone is the menu once it is let go, with another it is that hotkey only.
         expect("the menu", tap(5, 109), "0 1");
         expect("saving", tap(5, 109, 103), "0 800 0 0");
+        key(5, 109, true);
+        key(5, 96, true);
+        expect("the microphone's button", (in.down >> 39 & 1) + " " + port(0), "1 " + rest);
+        key(5, 96, false);
+        key(5, 109, false);
         // A keyboard, whose arrows are the stick; and the system's keys stay the system's.
         key(9, 19, true);
         expect("an arrow", (in.now[0][1] >> 16 & 255) == 0x80 && (in.now[0][1] & 255) > 190, true);
@@ -117,6 +123,10 @@ class Check {
         expect("any again", Core.want(c, 1, ""), true);
         for (String[] r : Core.controls(c, "", 0)) if (r.length != 6) expect("a row of the controls", Arrays.toString(r), "6 parts");
         for (String[] s : Core.settings(c, "GALE01")) if (s.length < 9 || s.length % 2 == 0) expect("a setting", Arrays.toString(s), "9 parts and pairs");
+        for (String[] d : Core.devices(c)) if (d.length < 9 || d.length % 2 == 0) expect("a device", Arrays.toString(d), "5 parts and pairs");
+        expect("all of them", Core.devices(c).length, 7);
+        expect("what is there at first", Core.devices(c)[4][4] + ", " + Core.devices(c)[6][4], "Memory card, Nothing");
+        expect("a microphone", Core.setDevice(c, "slot-b", "mic 10") ? Core.device(c, "slot-b") + ", " + Core.devices(c)[5][4] : "", "mic 10, Microphone, louder");
         expect("a layout", Core.set(c, "", "App.TouchLayout", "A -0.240 0.560 0.100, Stick 0.200 0.500 0.140", false) ? Core.setting(c, "", "App.TouchLayout") : "", "A -0.240 0.560 0.100, Stick 0.200 0.500 0.140");
     }
 

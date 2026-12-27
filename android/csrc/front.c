@@ -28,7 +28,8 @@ static uint32_t tapped[4];
 // The hotkeys pressed since then, those that are down, and in the bits above them what else is asked for (input_play.blood).
 enum { QUIT = 56, DISC = 58, WAIT = 61 };
 static uint64_t asked, down;
-static int paused;
+static int paused, resting;  // resting: the machine was told that it is paused
+static uint8_t keys[256];
 static int next_disc = -1;  // the file of the disc to change to
 static pthread_t runner;
 static int running;
@@ -43,12 +44,13 @@ static JNIEnv *env_here(void) {
 
 uint64_t front_poll(uint64_t out) {
   pthread_mutex_lock(&lock);
-  while (paused && !asked) pthread_cond_wait(&changed, &lock);
+  while (paused && resting && !asked) pthread_cond_wait(&changed, &lock);
   memcpy((void *)out, pads, sizeof pads);
   for (int k = 0; k < 4; k++) ((uint32_t *)out)[k * 3 + 1] |= tapped[k], tapped[k] = 0;
   memcpy((char *)out + sizeof pads, &down, sizeof down);
   uint64_t a = asked | (uint64_t)paused << WAIT;
   asked &= 1ull << QUIT;
+  resting = paused;
   pthread_mutex_unlock(&lock);
   return a;
 }
@@ -153,6 +155,37 @@ void front_sound(uint32_t k, uint64_t frames, uint32_t n, uint32_t rate) {
   AAudioStream_write(o->s, (const void *)frames, (int32_t)n, 0);
 }
 
+uint64_t front_keys(void) { return (uint64_t)keys; }
+
+// Has the microphone on at `rate`, or off if that is 0; returns how many samples it put at `to`.
+uint32_t front_listen(uint32_t rate, uint64_t to, uint32_t most) {
+  static struct source mic;
+  static int wait;
+  if (mic.s && (mic.rate != rate || AAudioStream_getState(mic.s) == AAUDIO_STREAM_STATE_DISCONNECTED)) {
+    AAudioStream_close(mic.s);
+    mic.s = 0;
+  }
+  if (!rate) return wait = 0;
+  if (!mic.s) {
+    // Without the permission it can't be had; that may come later.
+    if (wait-- > 0) return 0;
+    wait = 60;
+    AAudioStreamBuilder *b;
+    if (AAudio_createStreamBuilder(&b) != AAUDIO_OK) return 0;
+    AAudioStreamBuilder_setDirection(b, AAUDIO_DIRECTION_INPUT);
+    AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
+    AAudioStreamBuilder_setChannelCount(b, 1);
+    AAudioStreamBuilder_setSampleRate(b, (int32_t)rate);
+    aaudio_result_t r = AAudioStreamBuilder_openStream(b, &mic.s);
+    AAudioStreamBuilder_delete(b);
+    if (r != AAUDIO_OK) { mic.s = 0; return 0; }
+    mic.rate = rate;
+    AAudioStream_requestStart(mic.s);
+  }
+  aaudio_result_t n = AAudioStream_read(mic.s, (void *)to, (int32_t)most, 0);
+  return n > 0 ? (uint32_t)n : 0;
+}
+
 static int64_t now_ns(void) {
   struct timespec t;
   clock_gettime(CLOCK_MONOTONIC, &t);
@@ -241,9 +274,12 @@ static void j_keys(JNIEnv *e, jobject self, jlong pressed, jlong held) {
 static void j_pause(JNIEnv *e, jobject self, jboolean on) {
   pthread_mutex_lock(&lock);
   paused = on;
+  // Keys that are let go of in a menu say so there.
+  if (on) memset(keys, 0, sizeof keys);
   pthread_cond_broadcast(&changed);
   pthread_mutex_unlock(&lock);
 }
+static void j_key(JNIEnv *e, jobject self, jint scan, jboolean on) { keys[scan & 255] = on; }
 static void j_disc(JNIEnv *e, jobject self, jint fd) {
   pthread_mutex_lock(&lock);
   next_disc = fd;
@@ -273,7 +309,7 @@ int32_t front_on_load(uint64_t v) {
   static const JNINativeMethod m[] = {
       {"start", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V", j_start}, {"stop", "()V", j_stop},
       {"surface", "(Landroid/view/Surface;)V", j_surface}, {"pad", "(IZII)V", j_pad},
-      {"keys", "(JJ)V", j_keys}, {"pause", "(Z)V", j_pause}, {"disc", "(I)V", j_disc}};
+      {"keys", "(JJ)V", j_keys}, {"pause", "(Z)V", j_pause}, {"disc", "(I)V", j_disc}, {"key", "(IZ)V", j_key}};
   jclass k = (*e)->FindClass(e, "org/dolphinblood/GameActivity");
   if (!k || (*e)->RegisterNatives(e, k, m, sizeof m / sizeof *m) != 0) return -1;
   static const JNINativeMethod call = {"call", "(ILjava/lang/String;[BI)[B", j_call};

@@ -28,7 +28,11 @@ class PadView extends View {
         new Control(BUTTON, 0x100, "A", "A", -0.24f, 0.56f, 0.10f), new Control(BUTTON, 0x200, "B", "B", -0.42f, 0.66f, 0.065f),
         new Control(BUTTON, 0x400, "X", "X", -0.08f, 0.54f, 0.055f), new Control(BUTTON, 0x800, "Y", "Y", -0.25f, 0.37f, 0.055f),
         new Control(BUTTON, 0x1000, "Start", "START", -0.18f, 0.86f, 0.06f), new Control(MENU, 0, "Menu", "MENU", 0.33f, 0.12f, 0.06f),
+        new Control(BUTTON, 0, "Mic", "MIC", 0.50f, 0.12f, 0.06f),
     };
+    private final Control mic = all[all.length - 1];
+    /** Those that are there: the last only with a microphone. */
+    private Control[] shown = all;
     /** 60 is how they were always drawn. */
     private int opacity = 60;
     /** Out of the way while a gamepad is used, until the screen is touched. */
@@ -80,10 +84,13 @@ class PadView extends View {
         return out.toString();
     }
 
+    void microphone(boolean there) { shown = there ? all : java.util.Arrays.copyOf(all, all.length - 1); }
+    /** Whether the button of the microphone is held. */
+    boolean speaks() { return mic.pointer >= 0; }
     boolean quiet() { return quiet; }
     /** Lets go of everything, and hides until the next touch if `away`. */
     void rest(boolean away) {
-        for (Control k : all) { k.pointer = -1; k.dx = k.dy = 0; }
+        for (Control k : shown) { k.pointer = -1; k.dx = k.dy = 0; }
         if (away != quiet) invalidate();
         quiet = away;
     }
@@ -112,7 +119,7 @@ class PadView extends View {
         if (e.getActionMasked() == MotionEvent.ACTION_DOWN) {
             if (Math.abs(y - u * 0.26f) < u * 0.05f) for (int i = 0; i < TOOLS.length; i++) {
                 if (Math.abs(x - toolX(i)) > u * 0.13f) continue;
-                for (Control k : all) if (i < 2 && (chosen == null || chosen == k)) k.r = Math.max(0.03f, Math.min(0.3f, k.r * (i == 0 ? 1 / 1.1f : 1.1f)));
+                for (Control k : shown) if (i < 2 && (chosen == null || chosen == k)) k.r = Math.max(0.03f, Math.min(0.3f, k.r * (i == 0 ? 1 / 1.1f : 1.1f)));
                 if (i == 2) place("");
                 if (i == 3) done.run();
                 invalidate();
@@ -120,7 +127,7 @@ class PadView extends View {
             }
             chosen = null;
             float near = 1.2f;
-            for (Control k : all) {
+            for (Control k : shown) {
                 float d = (float) Math.hypot(x - cx(k), y - k.y * u) / (k.r * u);
                 if (d < near) { near = d; chosen = k; }
             }
@@ -143,7 +150,7 @@ class PadView extends View {
         float u = getHeight();
         edge.setStrokeWidth(u * 0.004f);
         label.setColor(seen(0xD0FFFFFF));
-        for (Control k : all) {
+        for (Control k : shown) {
             float x = cx(k), y = k.y * u, r = k.r * u;
             boolean lit = editing ? k == chosen : k.pointer >= 0;
             float dx = editing ? 0 : k.dx, dy = editing ? 0 : k.dy;
@@ -181,13 +188,13 @@ class PadView extends View {
         if (act == MotionEvent.ACTION_DOWN || act == MotionEvent.ACTION_POINTER_DOWN) {
             Control best = null;
             float near = 1.35f;
-            for (Control k : all) {
+            for (Control k : shown) {
                 float d = (float) Math.hypot(e.getX(i) - cx(k), e.getY(i) - k.y * getHeight()) / (k.r * getHeight());
                 if (k.pointer < 0 && d < near) { near = d; best = k; }
             }
             if (best != null && best.kind == MENU) menu = true; else if (best != null) best.pointer = e.getPointerId(i);
         }
-        for (Control k : all) {
+        for (Control k : shown) {
             if (k.pointer < 0) continue;
             int p = e.findPointerIndex(k.pointer);
             boolean up = act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL || act == MotionEvent.ACTION_POINTER_UP && p == i;
@@ -209,7 +216,7 @@ class PadView extends View {
     /** Adds what is touched to what a gamepad says, as two numbers. */
     int[] add(int hi, int lo) {
         int b = 0;
-        for (Control k : all) {
+        for (Control k : shown) {
             if (k.pointer < 0) continue;
             b |= k.bits;
             if (k.kind == CROSS) b |= (k.dx < -0.4f ? 1 : 0) | (k.dx > 0.4f ? 2 : 0) | (k.dy > 0.4f ? 4 : 0) | (k.dy < -0.4f ? 8 : 0);

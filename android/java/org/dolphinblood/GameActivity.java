@@ -1,9 +1,11 @@
 package org.dolphinblood;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ContentValues;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
@@ -58,10 +60,12 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     /** Hotkeys pressed, with what else is asked for, and those that are down: bits by the numbers in input_pad.blood. */
     native void keys(long pressed, long held);
     native void pause(boolean on);
+    /** A key of a keyboard, by its number in Linux. */
+    native void key(int scan, boolean down);
     /** Changes to the disc image open as `fd`. */
     native void disc(int fd);
 
-    private static final int MENU = 0, PAUSE = 1, SHOT = 3, RESET = 4, EXIT = 5, SLOWER = 6, FASTER = 7, FAST = 9, ADVANCE = 10, UNDO_LOAD = 17, UNDO_SAVE = 18, LOAD_SLOT = 19, SAVE_SLOT = 29,
+    private static final int MENU = 0, PAUSE = 1, SHOT = 3, RESET = 4, EXIT = 5, SLOWER = 6, FASTER = 7, FAST = 9, MIC = 39, ADVANCE = 10, UNDO_LOAD = 17, UNDO_SAVE = 18, LOAD_SLOT = 19, SAVE_SLOT = 29,
         CHEATS = 57, SETTINGS = 59, LEAVE = 60, OLD_STATE = 62;
     private static final int PICK_DISC = 1, PICK_CHEATS = 2;
     private PadView touch;
@@ -81,6 +85,8 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     /** What the names of the game's states start with, and the only one there was before there were slots. */
     private String states;
     private File oldState;
+    /** Whether the game that runs has a microphone; the setting is for the next one. */
+    private boolean speaking;
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -119,6 +125,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         oldState = new File(Core.folder(this), name + ".state");
         Settings.migrate(this);
         in = new Inputs(this);
+        speaking = microphone();
         controls();
         String wrong = Core.mapWrong(this, game);
         if (!wrong.isEmpty()) say("Not understood in the controls: " + wrong.split("\n")[0]);
@@ -127,6 +134,8 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             @Override public void onInputDeviceChanged(int id) {}
             @Override public void onInputDeviceRemoved(int id) { in.assign(); step(); }
         }, null);
+        if (microphone() && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+            requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, 0);
         start("fd:" + file, Core.folder(this), name);
     }
 
@@ -325,9 +334,11 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         controls();
         closed();
     }
+    private boolean microphone() { return (Core.device(this, "slot-a") + " " + Core.device(this, "slot-b")).contains("mic"); }
     /** Reads the controls and what else is Java's of the settings. */
     private void controls() {
         in.read(game);
+        touch.microphone(speaking);
         touch.set(Core.setting(this, game, "App.TouchLayout"), Core.setting(this, game, "App.TouchOpacity"));
         touch.setVisibility(Core.setting(this, game, "App.TouchControls").equals("True") ? View.VISIBLE : View.GONE);
         step();
@@ -458,7 +469,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             pad(k, n[0] != 0, both[0], both[1]);
         }
         long pressed = in.pressed, mine = 1L << MENU | 1L << SHOT | 1L << EXIT;
-        keys(pressed & ~mine, in.down);
+        keys(pressed & ~mine, in.down | (touch.speaks() ? 1L << MIC : 0));
         if ((pressed & 1L << SHOT) != 0) shot();
         if ((pressed & 1L << EXIT) != 0) finish(); else if ((pressed & 1L << MENU) != 0) menu();
     }
@@ -468,6 +479,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             if (e.getAction() == KeyEvent.ACTION_UP) if (touch.editing()) arranged(); else menu();
             return true;
         }
+        if (dialogs == 0 && !e.isFromSource(InputDevice.SOURCE_GAMEPAD)) key(e.getScanCode(), e.getAction() == KeyEvent.ACTION_DOWN);
         if (dialogs > 0 || !in.key(e)) return super.dispatchKeyEvent(e);
         if (!in.ids.isEmpty()) touch.rest(true);
         step();

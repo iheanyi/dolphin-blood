@@ -64,6 +64,7 @@ pub fn in_app(what: i32, path: str, data: [u8], n: u64) -> Vec<u8> needs { std.U
         }
         // The settings in the file `path` added to the cheats in `data`.
         29 => in_carry(in_file(path), text),
+        30 => in_plug_table(path),
         _ => "",
     }
     let b: Vec<u8> = []

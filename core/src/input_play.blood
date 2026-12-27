@@ -72,6 +72,9 @@ pub fn in_play_keys(mut g: InPlay, c: Cpu, pressed: u64, held: u64) needs { std.
     if (pressed & IN_ASK_LEAVE) != 0 { in_leave(mut g, c) }
 }
 
+/// Presses the button on the microphones, after `pe_keys`, which knows only the key M.
+pub fn in_play_mic(c: Cpu, held: u64) needs { std.Unsafe } { if in_hot(held, IN_MIC) { for k in 0..2u32 { pe_mic_button(c, k, true) } } }
+
 /// Whether to run a field now.
 pub fn in_play_runs(mut g: InPlay) -> bool {
     let go = !g.paused || g.step

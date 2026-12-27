@@ -222,7 +222,7 @@ fn menu_settings(c: gekko.Cpu, s: Screen, mut m: Menu, o: Options, mut cf: gekko
     let at: u64 = 0
     while !m.closed {
         let list: Vec<gekko.InSetting> = []
-        let items: Vec<str> = [if own { "These are for ${cf.id} only" } else { "These are for all games" }]
+        let items: Vec<str> = [if own { "These are for ${cf.id} only" } else { "These are for all games" }, "Devices"]
         for q in gekko.in_settings() {
             if q.app == gekko.IN_ANDROID || q.when == gekko.IN_HIDDEN { continue }
             items.push("${q.page}: ${q.title}${if q.when == gekko.IN_START { "*" } else { "" }}: ${gekko.in_label(cf, q)}${if gekko.in_own(cf, q.name) { " (this game)" } else { "" }}")
@@ -234,7 +234,11 @@ fn menu_settings(c: gekko.Cpu, s: Screen, mut m: Menu, o: Options, mut cf: gekko
             if cf.id != "" { own = !own }
             continue
         }
-        let q = list[k - 1].clone()
+        if k == 1 {
+            menu_devices(c, s, mut m, o, cf)
+            continue
+        }
+        let q = list[k - 2].clone()
         let choices = gekko.in_choices(q)
         let names: Vec<str> = []
         let now: u64 = 0
@@ -245,6 +249,28 @@ fn menu_settings(c: gekko.Cpu, s: Screen, mut m: Menu, o: Options, mut cf: gekko
         if own { names.push("As for all games") }
         let Some(n) = menu_pick(c, s, mut m, o, cf, "${q.title}${if q.help == "" { "" } else { ". ${q.help}" }}", names, now) else { continue }
         if !gekko.in_keep(mut cf, q.name, if n < choices.len() { .Some(choices[n].0.clone()) } else { .None }, own) { menu_say(c, s, mut m, o, cf, "The settings could not be written") }
+    }
+}
+
+fn menu_devices(c: gekko.Cpu, s: Screen, mut m: Menu, o: Options, cf: gekko.InConfig) needs { std.Unsafe, gekko.Host, gekko.Pool, Sdl, AppSym, Pads, std.sys.Stdio, std.sys.Fs } {
+    let at: u64 = 0
+    while !m.closed {
+        let all = gekko.in_plugs()
+        let items: Vec<str> = []
+        for p in all { items.push("${p.title}: ${gekko.in_plug_label(p, gekko.pe_chosen(o.saves, p.name))}") }
+        let Some(k) = menu_pick(c, s, mut m, o, cf, "Devices, for all games, from the next start of a game", items, at) else { return }
+        at = k
+        let names: Vec<str> = []
+        for q in all[k].choices { names.push(q.1.clone()) }
+        let now = gekko.in_plug_now(all[k], gekko.pe_chosen(o.saves, all[k].name)) ?? 0
+        let Some(n) = menu_pick(c, s, mut m, o, cf, "${all[k].title}${if all[k].help == "" { "" } else { ". ${all[k].help}" }}", names, now) else { continue }
+        let value = all[k].choices[n].0.clone()
+        if value.ends_with(" FILE") {
+            let file = menu_file(s, m)
+            if file == "" { continue }
+            value = "${value[..value.len() - 4]}$file"
+        }
+        if !gekko.pe_choose(o.saves, all[k].name, value) { menu_say(c, s, mut m, o, cf, "The file could not be written") }
     }
 }
 

@@ -74,8 +74,12 @@ expect('resuming', len(left) > 1000 and 'Resumed' in said, str(said))
 said = play(['F12', 'F12', 45, 45, 46], '--set', 'App.Speed=60')
 expect('speeds', [l for l in said if 'Speed' in l or 'Fast' in l] == ['Fast forward: no limit', 'Fast forward off', 'Speed: 50%', 'Speed: 40%', 'Speed: 50%'] and not read('settings.ini'), str(said))
 # The menu: Settings, Resolution, 3x.
-play(['F1', DOWN, DOWN, DOWN, DOWN, RETURN, DOWN, DOWN, RETURN, DOWN, RETURN, ESC, ESC])
+play(['F1', DOWN, DOWN, DOWN, DOWN, RETURN, DOWN, DOWN, DOWN, RETURN, DOWN, RETURN, ESC, ESC])
 expect('a setting changed in the menu', read('settings.ini') == b'[Video_Settings]\nInternalResolution = 3\n', str(read('settings.ini')))
+# The menu: Settings, Devices, Card slot A, a folder; which a game started after that uses.
+play(['F1', DOWN, DOWN, DOWN, DOWN, RETURN, DOWN, RETURN, DOWN, DOWN, DOWN, DOWN, RETURN, DOWN, RETURN, ESC, ESC, ESC])
+play([])
+expect('a device changed in the menu', read('devices.txt') == b'slot-a = folder\n' and os.path.isdir(file('card-a')), str(read('devices.txt')) + str(os.listdir(saves)))
 # Controls, Port 1, A, "Press what to use", P.
 play(['F1', DOWN, DOWN, DOWN, RETURN, RETURN, RETURN, RETURN, P, ESC, ESC, ESC])
 text = read('pads.ini').decode()

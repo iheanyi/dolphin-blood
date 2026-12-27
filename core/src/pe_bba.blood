@@ -1,0 +1,205 @@
+/// The broadband adapter: its registers and the memory that packets go through. What is on the other end of the cable
+/// is in pe_lan.blood.
+namespace gekko
+
+// In the state block, the transfer under way:
+const PE_N_VALID: u64 = 0
+const PE_N_CHIP: u64 = 4 // it is for the network chip, not for the interface to it
+const PE_N_AT: u64 = 8
+// In its own memory; the rest of this is in pe_lan.blood.
+const PE_N_CAUSE: u64 = 0 // u8 each: interrupts raised and let through
+const PE_N_MASK: u64 = 1
+const PE_N_REGS: u64 = 0x400 // the chip's registers and then its 16 pages of 256 bytes
+const PE_N_SEND: u64 = 0x1800 // the packet being written
+const PE_N_SEND_LEN: u32 = 0x600
+
+fn pe_bba_reg(m: u64, k: u64) -> u32 needs { std.Unsafe } { ld8(m + PE_N_REGS + k).to_u32() }
+@overflow(wrap) fn pe_bba_two(m: u64, k: u64) -> u32 needs { std.Unsafe } { pe_bba_reg(m, k) | pe_bba_reg(m, k + 1) << 8 }
+fn pe_bba_put(m: u64, k: u64, v: u32) needs { std.Unsafe } { st8(m + PE_N_REGS + k, (v & 0xFF).to_u8()) }
+/// Addresses go round from the end of the pages to their start.
+@overflow(wrap)
+fn pe_bba_at(a: u32) -> u64 {
+    let k = a % 0x2000
+    (if k >= 0x1100 { k - 0x1000 } else { k }).to_u64()
+}
+@overflow(wrap) fn pe_bba_cell(m: u64, a: u32) -> u64 { m + PE_N_REGS + pe_bba_at(a) }
+
+fn pe_bba_plug(c: Cpu, k: u32, own: u64) needs { std.Unsafe } {
+    pe_bba_put(own, 1, 1)
+    pe_bba_put(own, 0x30, 0x84)
+    pe_bba_put(own, 0x3D, 0x3C)
+    pe_bba_put(own, 0x31, 0x1E) // a link of 100 MBit
+    pe_plug(c, k, PE_NET, own)
+}
+
+@overflow(wrap)
+fn pe_bba_read(c: Cpu, k: u32, size: u32) -> u32 needs { std.Unsafe } {
+    let p = pe_regs(c, k)
+    let m = pe_own(c, k)
+    let at = ld32(p + PE_N_AT)
+    st32(p + PE_N_AT, at + size & 0xFFFF)
+    let v: u32 = 0
+    if ld32(p + PE_N_CHIP) != 0 {
+        for i in 0..size { v = v << 8 | ld8(pe_bba_cell(m, at + i)).to_u32() }
+    } else {
+        v = match at {
+            0 => 0x0402_0200,
+            3 => ld8(m + PE_N_CAUSE).to_u32(),
+            4 => 0xD107,
+            5 => 0x4E,
+            _ => 0,
+        }
+    }
+    v << (4 - size) * 8
+}
+@overflow(wrap)
+fn pe_bba_write(c: Cpu, k: u32, data: u32, size: u32) needs { std.Unsafe, Pool } {
+    let p = pe_regs(c, k)
+    let m = pe_own(c, k)
+    let v = data >> (4 - size) * 8
+    if ld32(p + PE_N_VALID) == 0 {
+        st32(p + PE_N_VALID, 1)
+        st32(p + PE_N_CHIP, v >> 31)
+        st32(p + PE_N_AT, if v >> 31 != 0 { v >> 8 & 0xFFFF } else { v >> 8 & 0x3F })
+        return
+    }
+    if ld32(p + PE_N_CHIP) != 0 {
+        pe_bba_chip(c, k, v, size)
+        return
+    }
+    if ld32(p + PE_N_AT) == 2 { st8(m + PE_N_MASK, (v & 0xFF).to_u8()) }
+    if ld32(p + PE_N_AT) != 3 { return }
+    st8(m + PE_N_CAUSE, ld8(m + PE_N_CAUSE) & (~v & 0xFF).to_u8())
+    // Raised again while packets wait.
+    if pe_bba_two(m, 0x18) != pe_bba_two(m, 0x16) { pe_bba_raise(m, 2) }
+}
+/// Interrupt `n` of the chip happens.
+fn pe_bba_raise(m: u64, n: u32) needs { std.Unsafe } {
+    if (pe_bba_reg(m, 8) & n) == 0 { return }
+    pe_bba_put(m, 9, pe_bba_reg(m, 9) | n)
+    st8(m + PE_N_CAUSE, ld8(m + PE_N_CAUSE) | 0x80)
+}
+/// Writes `size` bytes to the chip's register.
+@overflow(wrap)
+fn pe_bba_chip(c: Cpu, k: u32, data: u32, size: u32) needs { std.Unsafe, Pool } {
+    let p = pe_regs(c, k)
+    let m = pe_own(c, k)
+    let at = ld32(p + PE_N_AT)
+    let v = data
+    match at % 0x2000 {
+        0 => {
+            if (v & 1) != 0 { pe_lan_open(c, m) }
+            if ((pe_bba_reg(m, 0) ^ v) & 8) != 0 { if (v & 8) != 0 { pe_lan_start(c, m) } else { pe_lan_stop(m) } }
+            if (pe_bba_reg(m, 0) & 6) == 0 && (v & 4) != 0 && (v & 2) == 0 {
+                // It is sent at once.
+                let n = std.num.min(pe_bba_two(m, 0x3E), PE_N_SEND_LEN)
+                if pe_lan_send(c, m, bytes_at(m + PE_N_SEND, n.to_u64())) {
+                    pe_bba_put(m, 0, pe_bba_reg(m, 0) & ~6u32)
+                    pe_bba_put(m, 0x3E, 0)
+                    pe_bba_put(m, 0x3F, 0)
+                    pe_bba_raise(m, 4)
+                    pe_bba_put(m, 4, 0)
+                }
+                v &= ~4u32
+            }
+        }
+        0x48 => {
+            for i in 0..size { pe_bba_push(m, v >> (size - 1 - i) * 8 & 0xFF) }
+            return
+        }
+        9 => v &= ~0xFFu32,
+        0x3E | 0x3F => {
+            st32(p + PE_N_AT, at + size & 0xFFFF)
+            return
+        }
+        _ => (),
+    }
+    for i in 0..size { st8(pe_bba_cell(m, at + i), (v >> (size - 1 - i) * 8 & 0xFF).to_u8()) }
+    st32(p + PE_N_AT, at + size & 0xFFFF)
+}
+/// Adds a byte to the packet to be sent.
+@overflow(wrap)
+fn pe_bba_push(m: u64, b: u32) needs { std.Unsafe } {
+    let n = pe_bba_two(m, 0x3E)
+    if n < PE_N_SEND_LEN { st8(m + PE_N_SEND + n.to_u64(), b.to_u8()) }
+    pe_bba_put(m, 0x3E, n + 1)
+    pe_bba_put(m, 0x3F, n + 1 >> 8 & 15)
+}
+@overflow(wrap)
+fn pe_bba_dma(c: Cpu, k: u32, kind: u32, ram: u32, n: u32) needs { std.Unsafe } {
+    let p = pe_regs(c, k)
+    let m = pe_own(c, k)
+    let at = ld32(p + PE_N_AT)
+    if (ram & 0x01FF_FFFF).to_u64() + n.to_u64() > RAM_SIZE.to_u64() { return }
+    if kind == 0 {
+        for i in 0..n { st8(host(c, ram + i & 0x01FF_FFFF), ld8(pe_bba_cell(m, at + i))) }
+        st32(p + PE_N_AT, at + n & 0xFFFF)
+    } else if ld32(p + PE_N_CHIP) != 0 && at % 0x2000 == 0x48 {
+        for i in 0..n { pe_bba_push(m, ld8(host(c, ram + i & 0x01FF_FFFF)).to_u32()) }
+    }
+}
+
+/// Whether the chip takes a packet for this address: all of them, its own, everybody's, or those of some groups.
+@overflow(wrap)
+fn pe_bba_takes(m: u64, b: [u8]) -> bool needs { std.Unsafe } {
+    let modes = pe_bba_reg(m, 1)
+    if (modes & 1) != 0 { return true }
+    let own = true
+    let all = true
+    for i in 0..6u64 {
+        if b[i].to_u32() != pe_bba_reg(m, 0x20 + i) { own = false }
+        if b[i] != 255 { all = false }
+    }
+    if (b[0] & 1) == 0 { return own }
+    if all { return (modes & 0x10) != 0 }
+    if (modes & 4) != 0 { return true }
+    let crc = 0xFFFF_FFFFu32
+    for i in 0..6u64 {
+        let v = b[i].to_u32()
+        for j in 0..8u32 {
+            let carry = (crc >> 31 ^ v >> j) & 1
+            crc = crc << 1
+            if carry != 0 { crc = crc ^ 0x04C1_1DB6 | 1 }
+        }
+    }
+    let n = crc >> 26
+    (pe_bba_reg(m, 0x26 + (n / 8).to_u64()) >> n % 8 & 1) != 0
+}
+/// Puts a packet from the network in the chip's pages.
+@overflow(wrap)
+fn pe_bba_receive(m: u64, b: [u8]) needs { std.Unsafe } {
+    if b.len() < 6 || !pe_bba_takes(m, b) { return }
+    let first = pe_bba_two(m, 0x0A)
+    let page = pe_bba_two(m, 0x16)
+    let reads = pe_bba_two(m, 0x18)
+    let last = pe_bba_two(m, 0x1A)
+    let start = page
+    let done: u64 = 0
+    while true {
+        let next = if page == last { first } else { page + 1 & 0xFFFF }
+        // Never quite full, as that would look empty.
+        if next == reads { break }
+        let head: u64 = if done == 0 { 4 } else { 0 }
+        let n = std.num.min(256 - head, b.len() - done)
+        let at = pe_bba_at(page * 256)
+        // Pages are never written over the registers.
+        if at != 0 { for i in 0..n { st8(m + PE_N_REGS + at + head + i, b[done + i]) } }
+        done += n
+        page = next
+        if done == b.len() { break }
+    }
+    let status: u32 = if (b[0] & 1) != 0 { 0x20 } else { 0 }
+    if done < b.len() {
+        status |= 9
+        pe_bba_put(m, 9, pe_bba_reg(m, 9) | pe_bba_reg(m, 8) & 0x80)
+    }
+    let at = pe_bba_at(start * 256)
+    if done != 0 {
+        // Before the packet: the page after it, its length and the status.
+        if at != 0 { st32(m + PE_N_REGS + at, page & 0xFFF | (b.len().to_u32() + 4 & 0xFFF) << 12 | status << 24) }
+        pe_bba_put(m, 0x16, page)
+        pe_bba_put(m, 0x17, page >> 8)
+    }
+    pe_bba_put(m, 5, status)
+    pe_bba_raise(m, 2)
+}

@@ -19,6 +19,10 @@ extern service Front {
     /// The game asks for another disc than number `now`.
     fn want_disc(now: u32) = "front_want_disc";
     fn answer(bytes: [u8]) = "front_answer";
+    /// 256 bytes, one for each key of a keyboard by its number in Linux, not zero while it is down.
+    fn keys() -> u64 = "front_keys";
+    /// Has the microphone on at `rate`, or off if that is 0, and gives up to `most` new samples.
+    fn listen(rate: u32, to: u64, most: u32) -> u32 = "front_listen";
 }
 
 @export("JNI_OnLoad") pub fn loaded(vm: u64, reserved: u64) -> i32 { provide { Front } { Front.on_load(vm) } }
@@ -53,6 +57,12 @@ fn app_answer(what: i32, path: str, data: [u8], n: u64) needs { std.Unsafe, gekk
         5 => {
             let all = gekko.app_saves(path)
             if n < all.len() { out = gekko.app_save_get(all[n]) }
+        }
+        7 => for b in std.bytes.of_str(gekko.pe_chosen(path, std.text.from_utf8_lossy(data))) { out.push(b) },
+        8 => {
+            let text = std.text.from_utf8_lossy(data)
+            let name = text.split("=")[0].clone()
+            if name.len() < text.len() && gekko.pe_choose(path, name, text[name.len() + 1..]) { out.push(1) }
         }
         6 => for b in std.bytes.of_str(gekko.app_save_add(path, data)) { out.push(b) },
         _ => out = gekko.in_app(what, path, data, n),
@@ -98,8 +108,8 @@ fn play(path: str, saves: str, name: str) -> i32 needs { std.Unsafe, gekko.Host,
     cf = gekko.in_open(saves, id, "")
     gekko.in_apply(c, cf)
     let g = gekko.in_play(c, cf, name)
-    let _ = gekko.use_card(c, 0, "$saves/card-a.raw")
-    let _ = gekko.use_card(c, 1, "$saves/card-b.raw")
+    let lost = gekko.pe_start(c, saves)
+    if lost != "" { Front.say(std.bytes.of_str("Could not use this: $lost")) }
     // Only discs have codes to name the file by.
     let codes = "$saves/$id.ini"
     let cheats = read_cheats(if gekko.has_disc(c) { codes } else { "" })
@@ -167,7 +177,11 @@ fn play(path: str, saves: str, name: str) -> i32 needs { std.Unsafe, gekko.Host,
         g.says = []
         if (ask & gekko.IN_ASK_CHEATS) != 0 { cheats = read_cheats(codes) }
         if (ask & gekko.IN_ASK_DISC) != 0 && !gekko.rt_disc_change(c, "fd:${Front.disc()}") { Front.say(std.bytes.of_str("This is not a disc image")) }
-        if (ask & gekko.IN_ASK_WAIT) != 0 { continue }
+        if (ask & gekko.IN_ASK_WAIT) != 0 {
+            // The app may be ended without another word.
+            unsaved(gekko.pe_cards_close(c))
+            continue
+        }
         if !gekko.in_play_runs(mut g) {
             let _ = Front.pace(16_666_667)
             continue
@@ -178,10 +192,13 @@ fn play(path: str, saves: str, name: str) -> i32 needs { std.Unsafe, gekko.Host,
             gekko.set_pad(c, k, gekko.ld32(p + 4), gekko.ld32(p + 8), 0)
             Front.rumble(k, if gekko.rumbling(c, k) { 1 } else { 0 })
         }
+        plugged(c, pads + 0x100)
+        gekko.in_play_mic(c, gekko.ld64(pads + 48))
         let lost = gekko.app_cheats_run(c, mut cheats)
         if lost != "" { Front.say(std.bytes.of_str("The cheat \"$lost\" uses something that isn't supported, so it is off")) }
         gekko.run_jit(mut j, gekko.get(c, gekko.H_FRAMES) + 1)
         gekko.log_field(c)
+        unsaved(gekko.pe_cards_sync(c))
         if gekko.app_disc_due(c, mut wait) { Front.want_disc(gekko.app_disc_number(c)) }
         feed(mut speaker, 0, c.st + gekko.A_RING, gekko.get(c, gekko.A_FRAMES), gekko.speaker_rate(c))
         feed(mut disc, 1, c.st + gekko.D_RING, gekko.get(c, gekko.D_FRAMES), gekko.stream_rate(c))
@@ -204,7 +221,21 @@ fn play(path: str, saves: str, name: str) -> i32 needs { std.Unsafe, gekko.Host,
     if gekko.gl_alone(c) { gekko.gl_to_window(c, Front.window()) }
     gekko.in_leave(mut g, c)
     if gekko.gl_alone(c) { Front.window_done() }
+    unsaved(gekko.pe_cards_close(c))
+    let _ = Front.listen(0, pads, 0)
     let _ = gekko.Host.file_write(std.bytes.of_str("$saves/sram.raw"), gekko.save_sram(c))
     let _ = gekko.vk_close(c)
     0
+}
+fn unsaved(wrong: str) needs { Front } { if wrong != "" { Front.say(std.bytes.of_str(wrong)) } }
+
+/// Hands on the keyboard and the microphone. `room` is for 2 KiB of keys and sound.
+@overflow(wrap)
+fn plugged(c: gekko.Cpu, room: u64) needs { std.Unsafe, Front } {
+    let down = Front.keys()
+    gekko.mem_zero(room, 256)
+    for k in 0..128u32 { if gekko.ld8(down + k.to_u64()) != 0 { gekko.st8(room + gekko.pe_key_linux(k).to_u64(), 1) } }
+    gekko.pe_keys(c, room)
+    let n = Front.listen(std.num.max(gekko.pe_mic_rate(c, 0), gekko.pe_mic_rate(c, 1)), room, 1024)
+    if n != 0 { for k in 0..2u32 { gekko.pe_mic_hear(c, k, room, n) } }
 }
