@@ -18,8 +18,8 @@ const UB_WORST: u64 = 48 // u64 ns, most in any field
 const UB_INNER: u64 = 56 // u64 ns, waited for a pipeline during the draw being timed
 const UB_MODE: u64 = 64 // u32, UBM_...
 const UB_COUNT: u64 = 68 // u32, keys in UB_KEYS
-const UB_BUFFER: u64 = 72 // u64, the GPU's copy of UB_KEYS
-const UB_BUFFERP: u64 = 80 // u64, where that is in memory, with Metal
+const UB_BUFFER: u64 = 72 // u64, Metal's copy of UB_KEYS
+const UB_BUFFERP: u64 = 80 // u64, where that is in memory
 const UB_BOUND: u64 = 88 // u32, the key OpenGL is set to
 const UB_THREADS: u64 = 92 // u32
 const UB_SEED: u64 = 96 // u64, begins the sums in the file and tells apart what can't share one
@@ -41,7 +41,7 @@ const UB_DRAWN: u64 = 0x1_0000 // hash u64 of each program and state that has be
 const UB_ROOM: u64 = 0x2000
 const UB_JOBS: u64 = 0x8_0000 // for each key what became of its program, 64 bytes, see UBJ_...
 const UB_KEYS: u64 = 0x10_0000 // each a key, what of a record its pipeline depends on, and in the file a sum
-const UB_KEY: u64 = 0x200 // bytes from one to the next, which every OpenGL takes as a place to read from
+const UB_KEY: u64 = 0x200 // bytes from one to the next
 const UB_MOST: u32 = 0x1FFF
 const UB_WORDS: u64 = 88 // the part of a key a pixel depends on
 const UB_OTHERS: u64 = 116 // where the record's words are, see UB_TAKEN
@@ -65,6 +65,7 @@ const UBJ_STEP: u64 = 8 // u64, how far the other thread is: 1 it is making it, 
 const UBJ_MADE: u64 = 16 // u64 x 3: Metal's functions and pipeline, or OpenGL's program
 const UBJ_PROG: u64 = 40 // u32, the number to draw with, once UBS_READY
 const UBJ_KEPT: u64 = 44 // u32, it is on the list
+const UBJ_BUFFER: u64 = 48 // u32, OpenGL's buffer with the key
 const UBS_LATER: u64 = 1 // queued for later
 const UBS_WANTED: u64 = 2 // and for now
 const UBS_READY: u64 = 3
@@ -307,7 +308,7 @@ fn ub_key(g: u64, u: u64, k: u64, n: u64) -> u32 needs { std.Unsafe, Pool } {
             for q in 88..96u64 { gl_put(to, q, 0) }
             if gl_get(k, GLK_UBER) == 0 { gl_put(to, GLK_UBER, gl_get(n, GLR_MASK)) }
             for q in 0..UB_TAKEN.len() { gl_put(to, UB_OTHERS + q, gl_get(n, UB_TAKEN[q])) }
-            if !ub_send(g, u, to, (id - 1).to_u64() * UB_KEY) { return 0 }
+            if !ub_send(g, u, id) { return 0 }
             st32(u + UB_COUNT, id)
             st64(e, h)
             st32(e + 8, id)
@@ -317,30 +318,25 @@ fn ub_key(g: u64, u: u64, k: u64, n: u64) -> u32 needs { std.Unsafe, Pool } {
     }
     0
 }
-/// Puts a key at `at` in the GPU's buffer. Nothing there is ever changed, so nobody has to wait.
-fn ub_send(g: u64, u: u64, from: u64, at: u64) -> bool needs { std.Unsafe, Pool } {
-    let room = (UB_MOST.to_u64() + 1) * UB_KEY
+/// Puts key `id` where the GPU can read it. Nothing there is ever changed, so nobody has to wait.
+@overflow(wrap)
+fn ub_send(g: u64, u: u64, id: u32) -> bool needs { std.Unsafe, Pool } {
+    let from = ub_at(u, id)
     if std.os.target() is .MacOs { if mtl_on(g) {
         if ld64(u + UB_BUFFER) == 0 {
-            st64(u + UB_BUFFER, Pool.mtl_new_buffer(mtl_at(ld64(g + GL_METAL), MT_DEVICE), room, 0x101))
+            st64(u + UB_BUFFER, Pool.mtl_new_buffer(mtl_at(ld64(g + GL_METAL), MT_DEVICE), (UB_MOST.to_u64() + 1) * UB_KEY, 0x101))
             if ld64(u + UB_BUFFER) == 0 { return false }
             st64(u + UB_BUFFERP, Pool.mtl_contents(mtl_at(u, UB_BUFFER)))
         }
-        blit(ld64(u + UB_BUFFERP) + at, from, UB_WORDS.to_u32() * 4)
+        blit(ld64(u + UB_BUFFERP) + (id - 1).to_u64() * UB_KEY, from, UB_WORDS.to_u32() * 4)
         return true
     } }
+    // Each has its own buffer: ANGLE loses what is written without waiting to one that is in use.
     let d = ld64(g + GL_GLX)
-    if ld64(u + UB_BUFFER) == 0 {
-        st64(u + UB_BUFFER, glx_make(d, GLX_GEN_BUFFERS).to_u64())
-        glx2(d, GLX_BIND_BUFFER, GLE_NUMBERS, ld32(u + UB_BUFFER))
-        glx_buffer_new(d, GLE_NUMBERS, room)
-    }
-    glx2(d, GLX_BIND_BUFFER, GLE_NUMBERS, ld32(u + UB_BUFFER))
-    // For writing, without waiting.
-    let q = Pool.glx_map(ld64(d + GLX_MAP_BUFFER), GLE_NUMBERS, at.to_i64(), (UB_WORDS * 4).to_i64(), 0x22)
-    if q == 0 { return false }
-    let _ = Pool.glx_copy(q, from, UB_WORDS * 4)
-    let _ = Pool.glx_1b(ld64(d + GLX_UNMAP_BUFFER), GLE_NUMBERS)
+    let b = glx_make(d, GLX_GEN_BUFFERS)
+    st32(ub_job(u, id) + UBJ_BUFFER, b)
+    glx2(d, GLX_BIND_BUFFER, GLE_NUMBERS, b)
+    Pool.glx_buffer(ld64(d + GLX_BUFFER_DATA), GLE_NUMBERS, (UB_WORDS * 4).to_i64(), from, 0x88E4)
     true
 }
 /// Has the general program of record `r`, if it is one, read its key.
@@ -348,10 +344,13 @@ fn ub_send(g: u64, u: u64, from: u64, at: u64) -> bool needs { std.Unsafe, Pool 
 fn ub_bind(g: u64, r: u64) needs { std.Unsafe, Pool } {
     let id = gl_get(r, GLR_UBER)
     let u = ld64(g + GL_UB)
-    if id == 0 || ld32(u + UB_BOUND) == id { return }
-    st32(u + UB_BOUND, id)
+    if id == 0 { return }
     let d = ld64(g + GL_GLX)
-    Pool.glx_range(ld64(d + GLX_BIND_BUFFER_RANGE), GLE_NUMBERS, 1, ld32(u + UB_BUFFER), ((id - 1).to_u64() * UB_KEY).to_i64(), (UB_WORDS * 4).to_i64())
+    // It names every unit, and one it doesn't read could still hold the framebuffer that is drawn to.
+    for k in 0..8u32 { if gl_get(r, GLR_TEX + (k * 2).to_u64()) == 0 { glx_bind(d, k, 0, ld32(d + GLD_PLAIN)) } }
+    if ld32(u + UB_BOUND) == id { return }
+    st32(u + UB_BOUND, id)
+    Pool.glx_range(ld64(d + GLX_BIND_BUFFER_RANGE), GLE_NUMBERS, 1, ld32(ub_job(u, id) + UBJ_BUFFER), 0, (UB_WORDS * 4).to_i64())
 }
 @overflow(wrap)
 fn ub_bind_metal(g: u64, m: u64, e: MtlId, r: u64) needs { std.Unsafe, Pool } {
