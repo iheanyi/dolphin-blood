@@ -88,6 +88,9 @@ graphics settings.
 greys or browns. The graphics settings also have Dolphin's corrections of colours and gamma; on the command line these are
 `--set Graphics.ColorCorrection.CorrectGamma=True` and so on. They work with every GPU renderer.
 
+Sound goes through a port of Dolphin's mixer: when a game runs too slowly, short pieces are repeated instead of breaking up.
+Volume, mute, pitch and how much is kept waiting are in the sound settings.
+
 Texture packs made for Dolphin work with every GPU renderer: PNG, and DDS with BC1, 2, 3 or 7. Put them in
 `Load/Textures/<game code>` beside the saves, or on Android in `Android/data/org.dolphinblood/files/Load/Textures`, and they are
 used from the next start of the game; the graphics settings can switch them off. What can't be read is named in the log. Another switch writes the game's own textures to

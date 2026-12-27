@@ -7,7 +7,7 @@ first of runs whose samples were compared with Dolphin's, the second only to not
 import collections, gzip, hashlib, os, random, re, struct, subprocess, sys, tempfile, zlib
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, here)
-import check_pe, mkwia
+import check_pe, mkwia, speakers
 gekko = os.path.join(here, '..', 'out', 'gekko')
 # Sample programs of devkitPro and others, which aren't in the repository.
 samples = [n + '.dol' for n in ('snd_mp3player', 'snd_oggplayer', 'snd_modplay', 'acube', 'lesson06', 'texturetest', 'triangle', 'gxSprites')]
@@ -461,6 +461,8 @@ for n in 'mp3player', 'oggplayer', 'modplay':
     wav = os.path.join(tmp, n + '.wav')
     run('--pal', '--fields', 480, '--wav', wav, dol(f'snd_{n}.dol'), dsp='hle')
     report('high-level sound ' + n, stored('sound.txt', 'dolphin_hle_' + n, heard(wav), False), "Dolphin's samples")
+
+speakers.check(report)
 
 for n in 'acube', 'lesson06', 'texturetest', 'triangle', 'gxSprites':
     for how in [], ['--threads', 0]:
