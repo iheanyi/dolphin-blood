@@ -89,8 +89,8 @@ greys or browns. The graphics settings also have Dolphin's corrections of colour
 `--set Graphics.ColorCorrection.CorrectGamma=True` and so on. They work with every GPU renderer.
 
 Texture packs made for Dolphin work with every GPU renderer: PNG, and DDS with BC1, 2, 3 or 7. Put them in
-`Load/Textures/<game code>` beside the saves, or on Android in `Android/data/org.dolphinblood/files/Load/Textures`, and switch them
-on in the graphics settings. What can't be read is named in the log. Another switch writes the game's own textures to
+`Load/Textures/<game code>` beside the saves, or on Android in `Android/data/org.dolphinblood/files/Load/Textures`, and they are
+used from the next start of the game; the graphics settings can switch them off. What can't be read is named in the log. Another switch writes the game's own textures to
 `Dump/Textures`, with Dolphin's names. In `gekko` it is `--textures DIR` and `--dump-textures DIR`.
 
 `FILE` is a disc image or a DOL. Saves go to `~/.dolphin-blood`. F5 saves the state, F7 loads it, F9 resets,

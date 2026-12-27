@@ -64,6 +64,11 @@ shutil.rmtree(saves); os.mkdir(saves)
 open(file('gxSprites.dol.state'), 'wb').write(first)
 said = play(['F10', 'F7', 'F5'])
 expect('a state from before there were slots', 'State loaded' in said and not differ(state('s01'), first, True), str(said) + str(differ(state('s01'), first, True)))
+# A texture pack is used if there is one for the game, and nothing is looked for otherwise.
+play([], renderer='metal-fast'); expect('no texture pack', read('log.txt') and b'texture packs:' not in read('log.txt'))
+os.makedirs(file('Load/Textures/ID-gxSprites')); open(file('Load/Textures/ID-gxSprites/tex1_4x4_0000000000000000_6.png'), 'wb').write(b'no picture')
+play([], renderer='metal-fast'); expect('a texture pack', b'texture packs: 1 pictures for ID-gxSprites' in read('log.txt'), read('log.txt')[-300:])
+play([], '--set', 'Video_Settings.HiresTextures=False', renderer='metal-fast'); expect('a texture pack that is switched off', read('log.txt') and b'texture packs:' not in read('log.txt'))
 # Leaving and coming back, if that is wanted.
 both = ['--set', 'App.StateOnExit=True', '--set', 'App.ResumeOnStart=True']
 said = play([]); expect('nothing unless it is wanted', not state('auto') and 'Resumed' not in said)

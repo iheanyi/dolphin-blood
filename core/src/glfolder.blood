@@ -143,13 +143,13 @@ fn glp_stem(name: str) -> str {
     name[0..end].clone()
 }
 
-/// The pictures there are for a game, by their names in Dolphin.
-fn glp_files(from: str, game: str) -> Map<str, GlFile> needs { std.Unsafe, Host } {
-    let out: Map<str, GlFile> = Map.new()
-    if game.len() < 3 { return out }
-    let short = game[0..3].clone()
+/// The folders for `game`, or with `any` perhaps only the first.
+fn glp_dirs(from: str, game: str, any: bool) -> Vec<str> needs { std.Unsafe, Host } {
     let dirs: Vec<str> = []
+    if from == "" || game.len() < 3 { return dirs }
+    let short = game[0..3].clone()
     if glp_list("$from/$game") is .Some(_) { dirs.push("$from/$game") } else if glp_list("$from/$short") is .Some(_) { dirs.push("$from/$short") }
+    if any && dirs.len() != 0 { return dirs }
     // A folder can also say which games it is for, by a file with that name somewhere in it.
     let notes: Vec<str> = []
     glp_search(from, [".txt"], 0, mut notes)
@@ -161,8 +161,13 @@ fn glp_files(from: str, game: str) -> Map<str, GlFile> needs { std.Unsafe, Host 
         dirs.push("$from/${rest[0..top]}")
     }
     dirs.sort()
+    dirs
+}
+/// The pictures there are for a game, by their names in Dolphin.
+fn glp_files(from: str, game: str) -> Map<str, GlFile> needs { std.Unsafe, Host } {
+    let out: Map<str, GlFile> = Map.new()
     let last = ""
-    for d in dirs {
+    for d in glp_dirs(from, game, false) {
         if d == last { continue }
         last = d.clone()
         let paths: Vec<str> = []

@@ -27,6 +27,7 @@ const GLP_NOW: u64 = 0x31C // u32: the picture it goes to + 1
 const GLP_COUNT: u64 = 0x320 // u32: names
 const GLP_USED: u64 = 0x328 // u64 bytes of the pictures the GPU has, and how many it may
 const GLP_ROOM: u64 = 0x330
+const GLP_SET: u64 = 0x338 // u64: what the settings last said, as GLP_WANT, and 8
 const GLP_FROM: u64 = 0x400 // the folder with the packs, one for what is written, and the game; each ends with a 0
 const GLP_TO: u64 = 0x800
 const GLP_GAME: u64 = 0xC00
@@ -70,12 +71,17 @@ pub fn gl_folders(c: Cpu, from: str, to: str, file: str) needs { std.Unsafe, Hos
     st64(g + GL_PACK, o)
 }
 
-/// Does what the settings now say.
+/// Does what the settings now say. Packs are on unless switched off, unlike in Dolphin, so a game without one must not
+/// have its textures looked at: files are looked for here, each time the setting changes.
 @overflow(wrap)
-fn glp_set(c: Cpu, want: u64) needs { std.Unsafe, Host, Pool, PoolSym } {
+fn glp_set(c: Cpu, set: u64) needs { std.Unsafe, Host, Pool, PoolSym } {
     let g = get64(c, GL_AT)
     let o = if g == 0 { 0 } else { ld64(g + GL_PACK) }
-    if o == 0 || ld64(o + GLP_WANT) == want { return }
+    if o == 0 || ld64(o + GLP_SET) == set | 8 { return }
+    st64(o + GLP_SET, set | 8)
+    let none = (set & 1) == 0 || glp_dirs(glx_text(o + GLP_FROM), glx_text(o + GLP_GAME), true).len() == 0
+    let want = if none { set & 2 } else { set }
+    if ld64(o + GLP_WANT) == want { return }
     if ld64(o + GLP_ROOM) == 0 {
         // A quarter of the memory there is, but phones soon end large apps.
         let mac = std.os.target() is .MacOs
