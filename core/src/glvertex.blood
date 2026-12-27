@@ -801,10 +801,7 @@ fn gl_pixel_start(k: u64, i: str, p: str, at: str, dx: str, dy: str) -> std.byte
         // Where the corners were differs from where they are by q, which varies evenly.
         b.push_str("vec2 q=${i}S.xy*$at.w,qx=$dx(q),qy=$dy(q);q-=0.005;vec2 e=vec2((1.0-qy.y)*q.x+qy.x*q.y,qx.y*q.x+(1.0-qx.x)*q.y)/((1.0-qx.x)*(1.0-qy.y)-qx.y*qy.x);\n")
     } else { b.push_str("const vec2 e=vec2(-0.0675);\n") }
-    if gl_sends_depth(k) {
-        // The change of a product by its parts: written as below, Apple's OpenGL gets it wrong at triangles' edges.
-        b.push_str("${p}vz=${i}Z*$at.w+($dx(${i}Z)*$at.w+${i}Z*$dx($at.w))*e.x+($dy(${i}Z)*$at.w+${i}Z*$dy($at.w))*e.y;\n")
-    } else { b.push_str("${p}vz=$at.z*16777216.0;${gl_level("${p}vz", dx, dy)}\n") }
+    b.push_str("${p}vz=${if gl_sends_depth(k) { "${i}Z*$at.w" } else { "$at.z*16777216.0" }};${gl_level("${p}vz", dx, dy)}\n")
     for n in 0..gen >> 4 & 15 { b.push_str("${p}C$n=${if slip { "${i}S.z==0.0?${i}E$n*$at.w:" } else { "" }}${i}C$n;${gl_level("${p}C$n", dx, dy)}") }
     for n in 0..gen & 15 { b.push_str("${p}V$n=${i}V$n*$at.w;${gl_level("${p}V$n", dx, dy)}") }
     b.push_str("}\n")
