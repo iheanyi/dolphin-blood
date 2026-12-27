@@ -1,13 +1,16 @@
-/// Desktop front end: `desktop [--pal] [--renderer metal-fast|metal|gl-fast|gl|software] [--scale N] [--threads N] [--saves DIR] [--no-splash] [--language 0-5] [--component] [--dsp hle|lle] [--sound NAME=NUMBER]... [--import-save FILE.gci]... [--export-saves DIR] [--shot FILE.bmp FIELD] FILE`
+/// Desktop front end: `desktop [--pal] [--renderer metal-fast|metal|gl-fast|gl|software] [--scale N] [--vertices gpu|cpu] [--filter game|nearest|linear] [--anisotropy 1|2|4|8|16] [--aspect 4:3|auto|16:9|stretch] [--widescreen-hack on|off] [--threads N] [--saves DIR] [--no-splash] [--language 0-5] [--component] [--dsp hle|lle] [--set NAME=VALUE]... [--import-save FILE.gci]... [--export-saves DIR] [--shot FILE.bmp FIELD] FILE`
 ///
-/// Keys: arrows = stick, X = A, Z = B, S = X, A = Y, Return = Start, Q/W = L/R, D = Z,
-/// I/J/K/L = D-pad. F5 saves the machine's state and F7 goes back to it, F9 presses the console's
-/// reset button, F11 fills the screen, holding Tab runs at full speed, Escape quits. F1, or a gamepad's back or
-/// guide button, opens the menu: change the disc, cheats.
+/// Keys, until they are changed in the menu: arrows = stick, X = A, Z = B, S = X, A = Y, Return = Start, Q/W = L/R, D = Z,
+/// I/J/K/L = D-pad. F5 saves the machine's state to the slot that F3 and F4 choose, and F7 goes back to it; F6 undoes that.
+/// F9 presses the console's reset button, F10 stops the game, F8 runs it a field at a time, - and = make it slower and
+/// faster, holding Tab runs at full speed, F2 takes a picture, F11 fills the screen, Escape quits. F1, or a gamepad's back
+/// or guide button, opens the menu: states, controls, settings, the disc, cheats.
 ///
-/// Memory cards, console settings, states and cheats are kept in DIR, by default ~/.dolphin-blood. A game's cheats are
-/// the file named by its code, as in GALE01.ini. DIR/devices.txt says what else is plugged in, see `pe_start` in
-/// core/src/pe.blood; M is the button on a microphone. Saves are moved before a game starts, and without one if FILE is left out.
+/// Everything is kept in DIR, by default ~/.dolphin-blood: memory cards, console settings, states, `settings.ini`, the
+/// controls in `pads.ini`, and a game's own settings and cheats in the file named by its code, as in GALE01.ini. `--set`
+/// changes a setting for this run; `gekko --list-settings` has their names. `devices.txt`
+/// says what else is plugged in, see `pe_start` in core/src/pe.blood; M is the button on a microphone. Saves are moved before a game starts, and
+/// without one if FILE is left out.
 namespace desktop
 
 priv extern service Sdl {
@@ -42,6 +45,7 @@ priv extern service Sdl {
     fn SDL_SetRenderDrawColor(renderer: u64, r: u8, g: u8, b: u8, a: u8) -> bool = "SDL_SetRenderDrawColor";
     fn SDL_RenderDebugText(renderer: u64, x: f32, y: f32, text: std.ffi.CStr) -> bool = "SDL_RenderDebugText";
     fn SDL_ShowOpenFileDialog(done: u64, data: u64, window: u64, filters: u64, count: i32, place: u64, many: bool) = "SDL_ShowOpenFileDialog";
+    fn SDL_SetWindowTitle(window: u64, title: std.ffi.CStr) -> bool = "SDL_SetWindowTitle";
     fn SDL_Quit() = "SDL_Quit";
 }
 
@@ -49,15 +53,13 @@ const YUY2: u32 = 0x3259_5559
 const RGBA: u32 = 0x1676_2004
 const STREAMING: i32 = 1
 const QUIT: u32 = 0x100
-const KEY_DOWN: u32 = 0x300
-const PAD_DOWN: u32 = 0x651
 
-struct Options { path: str, shot: str, shot_at: u32, pal: bool, threads: Option<u32>, saves: str, splash: bool, renderer: str, scale: u32, film: str, press: (u32, u32), keys: Vec<(u32, u32)>, language: u32, component: bool, lle: bool, imports: Vec<str>, exports: str, sounds: Vec<str>, heard: str }
+struct Options { path: str, shot: str, shot_at: u32, pal: bool, threads: Option<u32>, saves: str, splash: bool, renderer: str, scale: u32, slow: u32, film: str, press: (u32, u32), keys: Vec<(u32, u32)>, run: str, imports: Vec<str>, exports: str, heard: str }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let args = std.os.args()
     let home = std.sys.Env.var("HOME") ?? "."
-    let o = Options { path: "", shot: "", shot_at: 0, pal: false, threads: .None, saves: "$home/.dolphin-blood", splash: true, renderer: "metal-fast", scale: 2, film: "", press: (0, 0), keys: [], language: 0, component: false, lle: false, imports: [], exports: "", sounds: [], heard: "" }
+    let o = Options { path: "", shot: "", shot_at: 0, pal: false, threads: .None, saves: "$home/.dolphin-blood", splash: true, renderer: "", scale: 0, slow: 0, film: "", press: (0, 0), keys: [], run: "", imports: [], exports: "", heard: "" }
     let k: u64 = 0
     while k < args.len() {
         let a = args[k].clone()
@@ -79,6 +81,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         } else if a == "--scale" && more {
             o.scale = (std.num.parse_u64(args[k]) ?? 1).to_u32()
             k += 1
+        } else if a == "--vertices" && more {
+            tell(mut o, "App.CpuVertices=${if args[k] == "cpu" { "True" } else { "False" }}")
+            k += 1
+        } else if more && gekko.gl_option(a, args[k]) is .Some(s) {
+            tell(mut o, gekko.gl_told(s))
+            k += 1
         } else if a == "--film" && more {
             // Every picture the window shows, as files named by the milliseconds since the start.
             o.film = args[k].clone()
@@ -91,15 +99,15 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             o.keys.push(((std.num.parse_u64(args[k]) ?? 0).to_u32(), (std.num.parse_u64(args[k + 1]) ?? 0).to_u32()))
             k += 2
         } else if a == "--language" && more {
-            o.language = (std.num.parse_u64(args[k]) ?? 0).to_u32()
+            tell(mut o, "Core.SelectedLanguage=${args[k]}")
             k += 1
         } else if a == "--component" {
-            o.component = true
+            tell(mut o, "Display.ProgressiveScan=True")
         } else if a == "--dsp" && more {
-            o.lle = args[k] == "lle"
+            tell(mut o, "Core.DSPHLE=${if args[k] == "lle" { "False" } else { "True" }}")
             k += 1
-        } else if a == "--sound" && more {
-            o.sounds.push(args[k].clone())
+        } else if a == "--set" && more {
+            tell(mut o, args[k])
             k += 1
         } else if a == "--heard" && more {
             // What is played, as bare samples. For trying the sound without ears.
@@ -121,7 +129,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     }
     let moves = o.imports.len() != 0 || o.exports != ""
     if o.path == "" && !moves {
-        std.sys.Stdio.eprintln("usage: desktop [--pal] [--renderer metal-fast|metal|gl-fast|gl|software] [--scale N] [--threads N] [--saves DIR] [--no-splash] [--language 0-5] [--component] [--dsp hle|lle] [--sound NAME=NUMBER]... [--import-save FILE.gci]... [--export-saves DIR] [--shot FILE.bmp FIELD] FILE")
+        std.sys.Stdio.eprintln("usage: desktop [--pal] [--renderer metal-fast|metal|gl-fast|gl|software] [--scale N] [--vertices gpu|cpu] [--filter game|nearest|linear] [--anisotropy 1|2|4|8|16] [--aspect 4:3|auto|16:9|stretch] [--widescreen-hack on|off] [--threads N] [--saves DIR] [--no-splash] [--language 0-5] [--component] [--dsp hle|lle] [--set NAME=VALUE]... [--import-save FILE.gci]... [--export-saves DIR] [--shot FILE.bmp FIELD] FILE")
         return 2
     }
     provide { std.Unsafe } {
@@ -130,9 +138,16 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                 let good = move_saves(o)
                 if o.path == "" { return if good { 0 } else { 1 } }
             }
+            let cf = gekko.in_open(o.saves, "", o.run)
             let j = try {
-                let c = gekko.power_on(o.pal)?
+                let c = gekko.power_on(o.pal || gekko.in_number(cf, "Core.FallbackRegion") == 2)?
                 gekko.load_file(c, o.path)?
+                gekko.pg_user(c, read_cheats(c, o))
+                cf = gekko.in_open(o.saves, gekko.rt_game_id(c), o.run)
+                if o.renderer == "" { o.renderer = match gekko.in_text(cf, "App.Renderer") { "exact" => "metal", "software" => "software", _ => "metal-fast" } }
+                if o.scale == 0 { o.scale = gekko.in_number(cf, "Video_Settings.InternalResolution").to_u32() }
+                // 32 has the processor transform them.
+                if gekko.in_on(cf, "App.CpuVertices") { o.slow = 32 }
                 if (o.threads ?? 1) != 0 && o.renderer == "software" { gekko.gpu_threads(c, o.threads ?? 0) }
                 gekko.Jit.new(c)?
             } catch {
@@ -144,12 +159,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             let c = j.machine()
             if gekko.Host.make_dir(std.bytes.of_str(o.saves)) == 0 { std.sys.Stdio.eprintln("could not make ${o.saves}, so nothing will be saved") }
             gekko.load_sram(c, std.sys.Fs.read("${o.saves}/sram.raw") catch { _ => std.bytes.of_str("") })
-            gekko.rt_set_language(c, o.language)
-            gekko.rt_set_component(c, o.component)
-            if o.lle { gekko.hle_choose(c, false) }
+            gekko.in_apply(c, cf)
             let lost = gekko.pe_start(c, o.saves)
             if lost != "" { std.sys.Stdio.eprintln("could not use this:\n$lost") }
-            let code = show(mut j, o)
+            let code = show(mut j, o, cf)
             let unsaved = gekko.pe_cards_close(c)
             if unsaved != "" { std.sys.Stdio.eprintln(unsaved) }
             std.sys.Fs.write("${o.saves}/sram.raw", gekko.save_sram(c)) catch { _ => () }
@@ -158,12 +171,25 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     }
 }
 
-/// Where the state of the game at `path` is kept.
-fn state_file(o: Options) -> str {
-    let b = std.bytes.of_str(o.path)
+/// Sets something for this run.
+fn tell(mut o: Options, what: str) needs { std.sys.Stdio } {
+    let wrong = gekko.in_told(mut o.run, what)
+    if wrong != "" { std.sys.Stdio.eprintln(wrong) }
+}
+
+fn file_name(path: str) -> str {
+    let b = std.bytes.of_str(path)
     let from: u64 = 0
     for k in 0..b.len() { if b[k] == 47 { from = k + 1 } }
-    "${o.saves}/${o.path[from..]}.state"
+    path[from..].clone()
+}
+
+/// Tells the player something: in the window's title, for lack of better, and to whoever started the app.
+fn say(s: Screen, text: str) needs { Sdl, std.sys.Stdio } {
+    if text != "" { std.sys.Stdio.eprintln(text) }
+    provide { std.mem.Arena } {
+        let _ = try { Sdl.SDL_SetWindowTitle(s.window, std.ffi.CStr.from_str("dolphin-blood${if text == "" { "" } else { ": $text" }}")?) } catch { _ => false }
+    }
 }
 
 /// A window drawn to by SDL, or by the hardware renderer if `ren` is 0. `sizes` has room for two numbers.
@@ -176,7 +202,7 @@ fn open_screen(c: gekko.Cpu, o: Options) -> Screen needs { std.Unsafe, gekko.Hos
         let window = Sdl.SDL_CreateWindow(c"dolphin-blood", 960, 720, 0x2000_2020)
         let layer = if window != 0 { Sdl.SDL_Metal_GetLayer(Sdl.SDL_Metal_CreateView(window)) } else { 0 }
         // As below, and 16 for Metal.
-        if layer != 0 && gekko.gl_start(c, 1, o.scale, if o.renderer == "metal" { 16 } else { 22 }, std.bytes.of_str(o.saves)) {
+        if layer != 0 && gekko.gl_start(c, 1, o.scale, (if o.renderer == "metal" { 16u32 } else { 22 }) | o.slow, std.bytes.of_str(o.saves)) {
             gekko.mtl_to_window(c, layer, o.shot_at != 0 || o.film != "")
             return Screen { window, ren: 0, sizes, metal: true }
         }
@@ -188,7 +214,7 @@ fn open_screen(c: gekko.Cpu, o: Options) -> Screen needs { std.Unsafe, gekko.Hos
         for q in [(17i32, 4i32), (18, 1), (20, 1), (6, 0), (7, 0)] { let _ = Sdl.SDL_GL_SetAttribute(q.0, q.1) }
         let window = Sdl.SDL_CreateWindow(c"dolphin-blood", 960, 720, 0x2022)
         // 4 keeps copies of the framebuffer on the GPU, 2 leaves filtering to it.
-        if window != 0 && Sdl.SDL_GL_CreateContext(window) != 0 && gekko.gl_start(c, 1, o.scale, if o.renderer == "gl" { 0 } else { 6 }, std.bytes.of_str(o.saves)) {
+        if window != 0 && Sdl.SDL_GL_CreateContext(window) != 0 && gekko.gl_start(c, 1, o.scale, (if o.renderer == "gl" { 0u32 } else { 6 }) | o.slow, std.bytes.of_str(o.saves)) {
             let _ = Sdl.SDL_GL_SetSwapInterval(1)
             return Screen { window, ren: 0, sizes, metal: false }
         }
@@ -214,7 +240,7 @@ fn film(o: Options, c: gekko.Cpu, w: i32, h: i32) needs { std.Unsafe, gekko.Host
 
 /// Shows the loading screen while the game starts. The machine stops when it has something to show, until
 /// the loading screen is over; any key ends it. False if the window was closed.
-fn splash(mut j: gekko.Jit, s: Screen, o: Options, event: u64, mut sound: AuOut, mut cheats: gekko.RtCheats) -> bool needs { std.sys.Stdio, std.sys.Fs, std.Unsafe, gekko.Host, gekko.Code, gekko.Pool, Sdl, AuSdl, Pads } {
+fn splash(mut j: gekko.Jit, s: Screen, o: Options, cf: gekko.InConfig, mut m: Menu, mut sound: AuOut, mut cheats: gekko.RtCheats) -> bool needs { std.sys.Stdio, std.sys.Fs, std.Unsafe, gekko.Host, gekko.Code, gekko.Pool, Sdl, AuSdl, Pads } {
     let c = j.machine()
     let p = gekko.splash_open()
     let ren = s.ren
@@ -225,10 +251,11 @@ fn splash(mut j: gekko.Jit, s: Screen, o: Options, event: u64, mut sound: AuOut,
     // Fading out, in frames; a game that shows nothing for ten seconds is left to it.
     let left: u32 = 20
     while left > 0 && !gekko.stopped(c) {
-        while Sdl.SDL_PollEvent(event) {
-            let kind = gekko.ld32(event)
+        while Sdl.SDL_PollEvent(m.event) {
+            let kind = gekko.ld32(m.event)
             if kind == QUIT { return false }
             if kind == KEY_DOWN { left = 1 }
+            pads_event(mut m.pads, cf, m.event)
         }
         if !ready {
             let _ = gekko.app_cheats_run(c, mut cheats)
@@ -261,72 +288,88 @@ fn splash(mut j: gekko.Jit, s: Screen, o: Options, event: u64, mut sound: AuOut,
     true
 }
 
-fn show(mut j: gekko.Jit, o: Options) -> u8 needs { std.Unsafe, gekko.Host, gekko.Code, gekko.Pool, gekko.PoolSym, Sdl, AppSym, AuSdl, AuSym, Pads, std.sys.Stdio, std.sys.Fs } {
+fn show(mut j: gekko.Jit, o: Options, cf: gekko.InConfig) -> u8 needs { std.Unsafe, gekko.Host, gekko.Code, gekko.Pool, gekko.PoolSym, Sdl, AppSym, AuSdl, AuSym, Pads, std.sys.Stdio, std.sys.Fs } {
     let c = j.machine()
     if !Sdl.SDL_Init(0x2020) {
         std.sys.Stdio.eprintln("SDL could not open a display")
         return 1
     }
+    gekko.log_start(c, "${o.saves}/log.txt", "${o.path}, on macOS")
     let screen = open_screen(c, o)
+    gekko.gl_apply(c, cf)
     let window = screen.window
     let ren = screen.ren
-    let keys = Sdl.SDL_GetKeyboardState(0)
-    let event = gekko.Host.zeroed(4096)
-    gekko.log_start(c, "${o.saves}/log.txt", "${o.path}, on macOS")
-    let ports: [u64; 4] = [0; 4]
     let tex: u64 = 0
     let size = (0u32, 0u32)
     let full = false
-    let sound = au_begin(o.sounds, o.heard)
+    let sound = au_begin(o.heard)
     let mic = Mic { stream: 0, rate: 0, room: gekko.Host.zeroed(4096) }
-    let cheats = gekko.rt_cheats_read(read_cheats(c, o))
-    if o.splash && o.shot_at == 0 && !splash(mut j, screen, o, event, mut sound, mut cheats) { return 0 }
-    gekko.au_set(sound.mixer, gekko.AU_RUNNING, 1)
+    let cheats = gekko.pg_codes(gekko.pg_game_text(c), read_cheats(c, o))
+    let g = gekko.in_play(c, cf, file_name(o.path))
+    gekko.au_apply(sound.mixer, g.cf)
     let over = open_menu(screen)
+    let event = over.event
+    pads_read(mut over.pads, g.cf)
+    gekko.in_resume(mut g, c)
+    if o.splash && o.shot_at == 0 && !splash(mut j, screen, o, g.cf, mut over, mut sound, mut cheats) { return 0 }
+    over.pads.taps = []
     let ask = gekko.AppAsk { fields: 0 }
     let due = std.perf.now_ns()
     let field: u32 = 0
+    let pushed: u32 = 0xFFFF_FFFF // the field whose --key was done
+    let told: u32 = 0 // fields until the title is only that again
     let quit = false
     while !gekko.stopped(c) && !quit {
-        for q in o.keys { if q.0 == field {
+        for q in o.keys { if q.0 == field && pushed != field {
             gekko.st32(event, KEY_DOWN)
             gekko.st32(event + 24, q.1)
             gekko.st32(event + 36, 0)
             let _ = Sdl.SDL_PushEvent(event)
         } }
-        let wants_menu = false
-        while !wants_menu && Sdl.SDL_PollEvent(event) {
-            let kind = gekko.ld32(event)
-            if kind == QUIT { return 0 }
-            // Back or guide.
-            if kind == PAD_DOWN && (gekko.ld8(event + 20) == 4 || gekko.ld8(event + 20) == 5) { wants_menu = true }
-            if kind == ADDED || kind == REMOVED { pad_event(mut ports, kind, gekko.ld32(event + 16)) }
-            if kind == KEY_DOWN && gekko.ld8(event + 37) == 0 {
-                match gekko.ld32(event + 24) {
-                    62 => std.sys.Fs.write(state_file(o), gekko.save_state(c)) catch { _ => std.sys.Stdio.eprintln("could not save the state") },
-                    64 => {
-                        let b = std.sys.Fs.read(state_file(o)) catch { _ => std.bytes.of_str("") }
-                        if !gekko.load_state(c, b) { std.sys.Stdio.eprintln("no state to load") }
-                    }
-                    41 => quit = true,
-                    58 => wants_menu = true,
-                    66 => gekko.press_reset(c),
-                    68 => {
-                        full = !full
-                        let _ = Sdl.SDL_SetWindowFullscreen(window, full)
-                    }
-                    _ => (),
-                }
-            }
+        pushed = field
+        while Sdl.SDL_PollEvent(event) {
+            if gekko.ld32(event) == QUIT { quit = true }
+            pads_event(mut over.pads, g.cf, event)
+            // One at a time, so that keys after the menu's are for the menu.
+            if gekko.ld32(event) == KEY_DOWN { break }
         }
+        let did = pads_send(mut over.pads, c)
+        let pressed = did.pressed
+        if (pressed >> gekko.IN_EXIT & 1) != 0 { quit = true }
         if quit { break }
-        if wants_menu {
-            gekko.au_set(sound.mixer, gekko.AU_RUNNING, 0)
-            menu(c, screen, over, o, event, mut cheats, false)
-            gekko.au_set(sound.mixer, gekko.AU_RUNNING, 1)
+        if (pressed >> gekko.IN_FULLSCREEN & 1) != 0 {
+            full = !full
+            let _ = Sdl.SDL_SetWindowFullscreen(window, full)
         }
-        send_pads(c, ports, keys)
-        gekko.pe_keys(c, keys)
+        if (pressed >> gekko.IN_SHOT & 1) != 0 { gekko.in_shot(mut g, c, 640 * o.scale, 480 * o.scale) }
+        gekko.in_play_keys(mut g, c, pressed, did.held)
+        if (pressed >> gekko.IN_MENU & 1) != 0 {
+            gekko.au_set(sound.mixer, gekko.AU_RUNNING, 0)
+            if !menu(c, screen, mut over, o, mut g, mut cheats, false) { break }
+            gekko.gl_apply(c, g.cf)
+            gekko.au_apply(sound.mixer, g.cf)
+            due = std.perf.now_ns()
+        }
+        for t in g.says {
+            say(screen, t)
+            told = 180
+        }
+        g.says = []
+        if told != 0 {
+            told -= 1
+            if told == 0 { say(screen, "") }
+        }
+        let runs = gekko.in_play_runs(mut g)
+        gekko.au_follow(sound.mixer, g, runs)
+        if !runs {
+            Sdl.SDL_DelayPrecise(16_000_000)
+            due = std.perf.now_ns()
+            // Keys that --key has still to press come by themselves while nothing runs.
+            if o.keys.len() != 0 { field += 1 }
+            continue
+        }
+        gekko.pe_keys(c, over.pads.keys)
+        gekko.in_play_mic(c, did.held)
         listen(mut mic, c)
         let at_field = gekko.get(c, gekko.H_FRAMES)
         if at_field >= o.press.0 && at_field < o.press.0 + 8 && o.press.0 != 0 { gekko.set_pad(c, 0, o.press.1, 0x8080_0000, 0) }
@@ -339,15 +382,14 @@ fn show(mut j: gekko.Jit, o: Options) -> u8 needs { std.Unsafe, gekko.Host, gekk
         if unsaved != "" { std.sys.Stdio.eprintln(unsaved) }
         if gekko.app_disc_due(c, mut ask) && !disc_beside(c, o) && o.shot_at == 0 {
             gekko.au_set(sound.mixer, gekko.AU_RUNNING, 0)
-            menu(c, screen, over, o, event, mut cheats, true)
-            gekko.au_set(sound.mixer, gekko.AU_RUNNING, 1)
+            let _ = menu(c, screen, mut over, o, mut g, mut cheats, true)
+            gekko.au_apply(sound.mixer, g.cf)
         }
         au_play(mut sound, c)
-        // 486 MHz: field_cycles / 0.486 nanoseconds.
-        due += gekko.field_cycles(c) * 1000 / 486
+        let pace = gekko.in_play_pace(g, c)
+        due += pace
         let now = std.perf.now_ns()
-        let fast = down(keys, 43)
-        gekko.au_set(sound.mixer, gekko.AU_FAST, if fast { 1 } else { 0 })
+        let fast = pace == 0
         // After a stall, carry on from here instead of racing to catch up.
         if fast || now > due + 100_000_000 { due = now }
         let shoot = o.shot_at != 0 && field >= o.shot_at
@@ -388,6 +430,7 @@ fn show(mut j: gekko.Jit, o: Options) -> u8 needs { std.Unsafe, gekko.Host, gekk
         let then = std.perf.now_ns()
         if due > then { Sdl.SDL_DelayPrecise(due - then) }
     }
+    gekko.in_leave(mut g, c)
     Sdl.SDL_Quit()
     0
 }

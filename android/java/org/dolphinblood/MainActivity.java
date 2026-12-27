@@ -35,6 +35,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
+        Settings.migrate(this);
         int gap = dp(16);
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
@@ -48,10 +49,11 @@ public class MainActivity extends Activity {
         LinearLayout row = new LinearLayout(this);
         button(row, "Open a game", () -> startActivityForResult(pick(), OPEN));
         button(row, "Saves", this::saves);
+        button(row, "Settings", () -> settings(""));
         button(row, "Share the log", () -> Log.share(this));
         box.addView(row);
         TextView hint = new TextView(this);
-        hint.setText("GameCube discs (ISO, GCM, CISO, GCZ, RVZ, WIA) and DOL programs. Hold a game to remove it from the list.");
+        hint.setText("GameCube discs (ISO, GCM, CISO, GCZ, RVZ, WIA) and DOL programs. Hold a game for its own settings or to remove it from the list.");
         hint.setPadding(0, dp(8), 0, dp(8));
         box.addView(hint);
         ListView view = new ListView(this);
@@ -73,9 +75,9 @@ public class MainActivity extends Activity {
         view.setOnItemClickListener((p, v, i, id) -> play(games.get(i)));
         view.setOnItemLongClickListener((p, v, i, id) -> {
             Game g = games.get(i);
-            Ui.show(new AlertDialog.Builder(this).setMessage("Remove " + g.name + " from the list? The file and its saves stay.")
-                .setPositiveButton("Remove", (d, w) -> { games.remove(g); save(); })
-                .setNegativeButton("Cancel", null));
+            Ui.show(new AlertDialog.Builder(this).setTitle(g.name).setItems(new String[] {"Settings and controls for this game", "Remove it from the list"}, (d, k) -> {
+                if (k == 1) remove(g); else if (g.game == null || g.game.isEmpty()) say("Only discs have settings of their own."); else settings(g.game.substring(0, 6));
+            }));
             return true;
         });
         box.addView(view, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -92,6 +94,20 @@ public class MainActivity extends Activity {
         ArrayList<Game> unknown = new ArrayList<>();
         for (Game g : games) if (g.game == null) unknown.add(g);
         if (!unknown.isEmpty()) apart(() -> { for (Game g : unknown) look(g, null); });
+    }
+
+    private void remove(Game g) {
+        Ui.show(new AlertDialog.Builder(this).setMessage("Remove " + g.name + " from the list? The file and its saves stay.")
+            .setPositiveButton("Remove", (d, w) -> { games.remove(g); save(); })
+            .setNegativeButton("Cancel", null));
+    }
+    private void settings(String game) {
+        new Settings(this, new Settings.Host() {
+            @Override public AlertDialog show(AlertDialog.Builder b) { return Ui.show(b); }
+            @Override public void show(Press p) { p.show(); }
+            @Override public void changed() {}
+            @Override public void layout() { say("Do this from the menu of a running game, where they are shown."); }
+        }, game).open(null);
     }
 
     private void button(LinearLayout row, String text, Runnable act) {

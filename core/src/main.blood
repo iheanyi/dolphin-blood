@@ -190,8 +190,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let imports: Vec<str> = []
     let exports = ""
     let cheats = ""
+    let games: Vec<str> = []
     let renderer = "software"
     let scale: u32 = 1
+    let slow: u32 = 0 // 32 to have the processor transform vertices
+    let window = (0i32, 0i32) // size of the hardware renderers' pictures, if not 640 x 480 times the scale
+    let nicer: Vec<(u32, u32)> = []
     let programs = ""
     let fields: u32 = 0
     let shot = ""
@@ -203,6 +207,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let lock: u64 = 0
     let rounds: u64 = 0
     let seed: u64 = 1
+    let told = "" // settings, from --set
     let k: u64 = 0
     while k < args.len() {
         if args[k] == "--interp" {
@@ -292,6 +297,23 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             k += 2
             continue
         }
+        if args[k] == "--vertices" && k + 1 < args.len() {
+            slow = if args[k + 1] == "cpu" { 32 } else { 0 }
+            k += 2
+            continue
+        }
+        if k + 1 < args.len() {
+            if gl_option(args[k], args[k + 1]) is .Some(s) {
+                nicer.push(s)
+                k += 2
+                continue
+            }
+        }
+        if args[k] == "--window" && k + 2 < args.len() {
+            window = ((std.num.parse_u64(args[k + 1]) ?? 0).to_i32(), (std.num.parse_u64(args[k + 2]) ?? 0).to_i32())
+            k += 3
+            continue
+        }
         if args[k] == "--scale" && k + 1 < args.len() {
             scale = (std.num.parse_u64(args[k + 1]) ?? 1).to_u32()
             k += 2
@@ -319,6 +341,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         }
         if args[k] == "--cheats" && k + 1 < args.len() {
             cheats = args[k + 1].clone()
+            k += 2
+            continue
+        }
+        if args[k] == "--game" && k + 1 < args.len() {
+            games.push(args[k + 1].clone())
             k += 2
             continue
         }
@@ -392,6 +419,23 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             k += 2
             continue
         }
+        if args[k] == "--try-pads" && k + 1 < args.len() {
+            std.sys.Stdio.write_out(in_try(std.sys.Fs.read_text(args[k + 1]) catch { _ => "" })) catch { _ => return 1 }
+            return 0
+        }
+        if args[k] == "--list-settings" {
+            std.sys.Stdio.write_out(in_table(in_run(told))) catch { _ => return 1 }
+            return 0
+        }
+        if args[k] == "--set" && k + 1 < args.len() {
+            let wrong = in_told(mut told, args[k + 1])
+            if wrong != "" {
+                std.sys.Stdio.eprintln(wrong)
+                return 2
+            }
+            k += 2
+            continue
+        }
         path = args[k].clone()
         k += 1
     }
@@ -412,8 +456,16 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         }
         return 0
     }
+    // The settings, patches and codes there are for games, given as GALE01 or, with a revision, GALE01r2.
+    for g in games {
+        let w = g.split("r")
+        let user = if cheats == "" { "" } else { std.text.from_utf8_lossy(std.sys.Fs.read(cheats) catch { _ => std.bytes.of_str("") }) }
+        std.sys.Stdio.write_out("${pg_about(w[0], if w.len() > 1 { (std.num.parse_u64(w[1]) ?? 0).to_u32() } else { 0 }, user)}\n") catch { _ => return 1 }
+    }
+    if games.len() != 0 { return 0 }
+    if in_number(in_run(told), "Core.FallbackRegion") == 2 { pal = true }
     if path == "" {
-        std.sys.Stdio.eprintln("usage: gekko [--interp] [--mmu] [--pal] [--component] [--language 0-5] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--heard FILE] [--speed PERCENT,...] [--sound NAME=NUMBER]... [--card-a FILE] [--card-b FILE] [--folder-a DIR] [--folder-b DIR] [--folder-image FILE] [--device NAME VALUE]... [--keys USB,...] [--mic FILE] [--sram FILE] [--import-save FILE.gci]... [--export-saves PREFIX] [--disc2 FILE] [--cheats FILE.ini] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--renderer software|gl|gl-fast|both|vulkan|vulkan-fast|vulkan-both|metal|metal-fast|metal-both|metal-both-fast] [--scale N] [--programs DIR] [--hash] [--dsp hle|lle] [--resets N] [--about] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
+        std.sys.Stdio.eprintln("usage: gekko [--interp] [--mmu] [--pal] [--component] [--language 0-5] [--set NAME=VALUE]... [--list-settings] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--heard FILE] [--speed PERCENT,...] [--sound NAME=NUMBER]... [--card-a FILE] [--card-b FILE] [--folder-a DIR] [--folder-b DIR] [--folder-image FILE] [--device NAME VALUE]... [--keys USB,...] [--mic FILE] [--sram FILE] [--import-save FILE.gci]... [--export-saves PREFIX] [--disc2 FILE] [--cheats FILE.ini] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--renderer software|gl|gl-fast|both|vulkan|vulkan-fast|vulkan-both|metal|metal-fast|metal-both|metal-both-fast] [--scale N] [--window W H] [--vertices gpu|cpu] $GL_OPTIONS [--programs DIR] [--hash] [--dsp hle|lle] [--resets N] [--about] [--game ID[rREVISION]]... [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
         return 2
     }
     if about {
@@ -431,7 +483,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         // Only the mixer, playing a sound file.
         provide { std.Unsafe } {
             provide { Host, Pool } {
-                let Some(s) = au_stage(sounds, speeds) else { return 2 }
+                let Some(s) = au_stage(in_run(told), sounds, speeds) else { return 2 }
                 au_perform_file(mut s, std.sys.Fs.read(path) catch { _ => return 1 }, std.sys.Fs.read("$path.disc.wav") catch { _ => std.bytes.of_str("") })
                 std.sys.Fs.write(aloud, au_performed(s)) catch { _ => return 1 }
                 std.sys.Stdio.eprintln(au_report(s.a))
@@ -465,19 +517,24 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                     "both" | "gl-both" => 1,
                     "both-fast" | "gl-both-fast" => 3,
                     _ => 0,
-                } | (if metal { 16 } else if vulkan { 8 } else { 0 })
+                } | (if metal { 16 } else if vulkan { 8 } else { 0 }) | slow
                 if !gl_start(c, 0, scale, mode, std.bytes.of_str(programs)) {
                     std.sys.Stdio.eprintln("no usable ${if metal { "Metal" } else if vulkan { "Vulkan" } else { "OpenGL" }}")
                     return 1
                 }
+                gl_apply(c, in_run(told))
+                for s in nicer { gl_set(c, s.0, s.1) }
             }
             // Test programs end with a software reset; `resets` of them are gone through before that.
             pe_end_on_reset(c, resets + 1)
             if (threads ?? 1) != 0 && !gl_alone(c) { gpu_threads(c, threads ?? 0) }
+            let mine = if cheats == "" { "" } else { std.text.from_utf8_lossy(std.sys.Fs.read(cheats) catch { _ => std.bytes.of_str("") }) }
+            pg_user(c, mine)
             if sram != "" { load_sram(c, std.sys.Fs.read(sram) catch { _ => std.bytes.of_str("") }) }
             if clock != 0 { rt_set_clock(c, clock) }
             rt_set_language(c, language)
             rt_set_component(c, component)
+            in_apply(c, in_run(told))
             set_pad(c, 0, held.0, held.1, 0)
             for q in devices { if !pe_set(c, q.0, q.1) { std.sys.Stdio.eprintln("could not set ${q.0} to ${q.1}") } }
             if typed != "" {
@@ -497,7 +554,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                 std.sys.Stdio.eprintln("could not load the state $resume")
                 return 1
             }
-            let codes = rt_cheats_read(if cheats == "" { "" } else { std.text.from_utf8_lossy(std.sys.Fs.read(cheats) catch { _ => std.bytes.of_str("") }) })
+            let began = get(c, H_FRAMES)
+            let codes = pg_codes(pg_game_text(c), mine)
             if interp {
                 let sound: Vec<u8> = []
                 let heard: u32 = 0
@@ -524,6 +582,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                         let m = power_on(pal)?
                         if mmu { mmu_enable(m, true) }
                         load_file(m, path)?
+                        pg_user(m, mine)
                         if lle { hle_choose(m, false) }
                         pe_end_on_reset(m, resets + 1)
                         m
@@ -539,7 +598,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                     std.sys.Stdio.eprintln(if same { "lockstep ok" } else { "lockstep MISMATCH" })
                     return if same { 0 } else { 1 }
                 }
-                if wav == "" && aloud == "" && every == 0 && presses.len() == 0 && save == "" && cheats == "" && voice == "" {
+                if wav == "" && aloud == "" && every == 0 && presses.len() == 0 && save == "" && !pg_any(codes) && voice == "" {
                     run_jit(mut j, fields)
                 } else {
                     let sound: Vec<u8> = []
@@ -549,7 +608,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                     let voice_len = Host.file_size() / 2
                     let spoken: u64 = 0
                     let played: u32 = 0
-                    let Some(stage) = au_stage(sounds, speeds) else { return 2 }
+                    let Some(stage) = au_stage(in_run(told), sounds, speeds) else { return 2 }
                     let f = get(c, H_FRAMES)
                     while !stopped(c) && (fields == 0 || f < fields || save != "") {
                         let now = held.0
@@ -571,8 +630,9 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                             save = ""
                         }
                         if every != 0 && f % every == 0 && gl_alone(c) {
-                            if gl_present(c, 640 * scale.to_i32(), 480 * scale.to_i32()) {
-                                std.sys.Fs.write("$shot$f.bmp", gl_shot(c, 640 * scale, 480 * scale)) catch { _ => std.sys.Stdio.eprintln("could not write $shot$f.bmp") }
+                            let (w, h) = if window.0 > 0 && window.1 > 0 { window } else { (640 * scale.to_i32(), 480 * scale.to_i32()) }
+                            if gl_present(c, w, h) {
+                                std.sys.Fs.write("$shot$f.bmp", gl_shot(c, w.to_u32(), h.to_u32())) catch { _ => std.sys.Stdio.eprintln("could not write $shot$f.bmp") }
                             }
                         } else if every != 0 && f % every == 0 { std.sys.Fs.write("$shot$f.ppm", picture(c)) catch { _ => std.sys.Stdio.eprintln("could not write $shot$f.ppm") } }
                     }
@@ -596,7 +656,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             } }
             gpu_finish(c)
             if hash { std.sys.Stdio.eprintln("gpu draws ${get(c, G_DRAWS)} pixels ${get(c, G_PERF + 16)}") }
-            if hash && gl_on(c) { std.sys.Stdio.eprintln(gl_report(c)) }
+            if hash && gl_on(c) { std.sys.Stdio.eprintln("${gl_report(c)}${gl_log(c, std.num.max(get(c, H_FRAMES), began + 1) - began)}") }
             if hash { std.sys.Stdio.eprintln("state ${state_hash(c)}") }
             if vk_close(c) != 0 {
                 std.sys.Stdio.eprintln("Vulkan's validation layers complained")

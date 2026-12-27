@@ -20,6 +20,7 @@ static inline vec4 texelFetch(sampler2D s,ivec2 p,int l){return s.t.read(uint2(p
 static inline vec4 texelFetch(pixel s,ivec2 p,int l){return s.v;}
 static inline vec4 textureLod(sampler2D s,vec2 p,float l){return s.t.sample(s.s,p,level(l));}
 static inline vec4 texture(sampler2D s,vec2 p){return s.t.sample(s.s,p,level(0));}
+static inline vec4 textureGrad(sampler2D s,vec2 p,vec2 x,vec2 y){return s.t.sample(s.s,p,gradient2d(x,y));}
 static inline ivec2 textureSize(sampler2D s,int l){return ivec2(s.t.get_width(),s.t.get_height());}
 constexpr sampler plain(filter::nearest);
 constexpr sampler smooth(filter::linear);

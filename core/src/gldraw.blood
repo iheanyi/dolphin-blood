@@ -391,6 +391,8 @@ fn glx_open(g: u64, how: u32, times: u32, dir: [u8]) -> u32 needs { std.Unsafe, 
     if dir.len() < 1024 { Pool.glx_put(d + GLD_DIR, dir) }
     let caps = glx_caps(d)
     st32(d + GLD_CAPS, caps)
+    // GL_MAX_TEXTURE_MAX_ANISOTROPY
+    if glx_has(d, "GL_EXT_texture_filter_anisotropic") { st32(g + GL_SHARPEST, gl_power(glx_integer(d, 0x84FF))) }
     let scale = std.num.clamp(times, 1, 8)
     let most = glx_integer(d, 0x0D33)
     while scale > 1 && 640 * scale > most { scale -= 1 }
@@ -481,7 +483,7 @@ fn glx_image(g: u64, n: u32, w: u32, h: u32, more: u32, pixels: u64) needs { std
 }
 
 /// Samplers by the packed word `gl.blood` makes: wrap s and t, magnify, minify, between levels, least and
-/// most level of detail.
+/// most level of detail, and the power of two of samples to take along a slope.
 @overflow(wrap)
 fn glx_sampler(d: u64, w: u32) -> u32 needs { std.Unsafe, Pool } {
     if w >> 31 != 0 { return ld32(d + GLD_PLAIN) }
@@ -500,6 +502,7 @@ fn glx_sampler(d: u64, w: u32) -> u32 needs { std.Unsafe, Pool } {
             glx3(d, GLX_SAMPLER_I, s, GLE_MIN, (w >> 5 & 1) + (if mips == 0 { GLE_NEAREST } else { 0x2700 + (mips - 1) * 2 }))
             Pool.glx_2f(ld64(d + GLX_SAMPLER_F), s, 0x813A, (w >> 8 & 255).to_f32() / 16.0f32) // GL_TEXTURE_MIN_LOD and MAX_LOD
             Pool.glx_2f(ld64(d + GLX_SAMPLER_F), s, 0x813B, (w >> 16 & 255).to_f32() / 16.0f32)
+            if (w >> 24 & 7) != 0 { Pool.glx_2f(ld64(d + GLX_SAMPLER_F), s, 0x84FE, (1u32 << (w >> 24 & 7)).to_f32()) }
             st32(e, w)
             st32(e + 4, s)
             return s
@@ -955,8 +958,8 @@ fn glx_show_start(g: u64, wide: i32, high: i32) -> i32 needs { std.Unsafe, Pool 
         st32(d + GLD_WIN_FBO, glx_new_framebuffer(d, glx_new_texture(d, GLE_RGBA8, w, h, GLE_RGBA, GLE_BYTE), 0))
         glx_forget(d)
     }
-    let ww = if w * 3 > h * 4 { h * 4 / 3 } else { w }
-    let wh = if w * 3 > h * 4 { h } else { w * 3 / 4 }
+    stf(g + GL_WINDOW, w.to_f32() / h.to_f32())
+    let (ww, wh) = gl_frame(ldf(g + GL_SHAPE), w, h)
     for q in [(0u64, (w - ww) / 2), (4, (h - wh) / 2), (8, ww), (12, wh)] { st32(d + GLD_WIN + q.0, q.1.to_u32()) }
     glx_quiet(d)
     glx2(d, GLX_BIND_FRAMEBUFFER, GLE_FRAMEBUFFER, ld32(d + GLD_WIN_FBO))

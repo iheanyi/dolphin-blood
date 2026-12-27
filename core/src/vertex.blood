@@ -231,8 +231,8 @@ fn sp_defaults(c: Cpu) needs { std.Unsafe } {
     put(c, I_POS + 8, 0)
     // Normals repeat the last vertex that had them.
     for k in 0..9u64 { put(c, I_NRM + k * 4, get(c, G_NCACHE + k * 4)) }
-    put(c, I_COL, 0xFFFF_FFFF)
-    put(c, I_COL + 4, 0xFFFF_FFFF)
+    put(c, I_COL, pg_get(c, PG_NO_COLOR))
+    put(c, I_COL + 4, pg_get(c, PG_NO_COLOR))
     for k in 0..8u64 { put64(c, I_TEX + k * 8, 0) }
 }
 
@@ -436,8 +436,9 @@ fn sp_place(c: Cpu, o: u64, p: u64, lo: u32, a: SpAttr) -> bool needs { std.Unsa
     let p4 = xff(c, 0x1024)
     let p5 = xff(c, 0x1025)
     if xf(c, 0x1026) == 0 {
-        stf(o + V_PJ, fma(p0, mv.x, p1 * mv.z))
-        stf(o + V_PJ + 4, fma(p2, mv.y, p3 * mv.z))
+        let (across, down) = gl_widen(c)
+        stf(o + V_PJ, fma(p0 * across, mv.x, p1 * across * mv.z))
+        stf(o + V_PJ + 4, fma(p2 * down, mv.y, p3 * down * mv.z))
         stf(o + V_PJ + 8, fma(p4, mv.z, p5) * (1.0f32 - 0.0000001f32))
         stf(o + V_PJ + 12, 0.0f32 - mv.z)
     } else {
@@ -840,6 +841,7 @@ fn divide(c: Cpu, v: u64) needs { std.Unsafe } {
     stf(v + V_SC, fma(ldf(v + V_PJ) * inv, xff(c, 0x101A), xff(c, 0x101D)))
     stf(v + V_SC + 4, fma(ldf(v + V_PJ + 4) * inv, xff(c, 0x101B), xff(c, 0x101E)))
     stf(v + V_SC + 8, fma(ldf(v + V_PJ + 8) * inv, xff(c, 0x101C), xff(c, 0x101F)))
+    if pg_on(c, PG_ROUND) { pg_round(c, v) }
 }
 
 /// `divide`, once for a vertex in several triangles.

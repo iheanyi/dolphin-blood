@@ -239,7 +239,8 @@ pub fn efb_peek(c: Cpu, ea: u32) -> u32 needs { std.Unsafe, Pool } {
     let x = (ea >> 2 & 0x3FF).to_i32()
     let y = (ea >> 12 & 0x3FF).to_i32()
     if x >= EFB_W || y >= EFB_H { return 0 }
-    gpu_finish(c)
+    gpu_wait(c)
+    if gl_on(c) { gl_peek(c, x, y, (ea >> 22 & 3) == 1) }
     if (ea >> 22 & 3) == 1 { return get(c, G_EFBZ + pixel_at(x, y)) }
     let v = unpack(bp(c, 0x43) & 7, get(c, G_EFBC + pixel_at(x, y)))
     // The alpha read mode can force it to 0 or 255.

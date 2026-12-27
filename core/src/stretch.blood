@@ -16,7 +16,7 @@ const AU_GRAINS: u64 = 256 // most in a queue
 /// Dolphin's rates are this over a divisor: 3372 for 32 kHz and 2248 for 48 kHz, as a GameCube really runs.
 const AU_DIVIDEND: f64 = 108000000.0
 
-// Settings, u32 each, for `au_set`. Android counts them in this order: see SOUND in GameActivity.java.
+// Settings, u32 each, for `au_set`; what the player can choose is in `in_settings`.
 pub const AU_VOLUME: u64 = 0 // 0 to 100
 pub const AU_MUTED: u64 = 4
 /// Milliseconds of sound to keep waiting, 16 to 512. The apps hand over a field at a time, so less than 40 crackles.
@@ -107,7 +107,20 @@ pub fn au_set(a: Au, what: u64, v: u32) needs { std.Unsafe } {
         _ => if v != 0 { 1 } else { 0 },
     })
 }
-/// The same from text, as in "volume=50". False if there is no such setting.
+/// Passes on what the player chose. Call at the start and after a change.
+pub fn au_apply(a: Au, cf: InConfig) needs { std.Unsafe } {
+    for q in [(AU_VOLUME, "DSP.Volume"), (AU_BUFFER, "Core.AudioBufferSize")] { au_set(a, q.0, in_number(cf, q.1).to_u32()) }
+    for q in [(AU_MUTED, "DSP.Muted"), (AU_FILL, "Core.AudioFillGaps"), (AU_PITCH, "Core.AudioPreservePitch"), (AU_HUSH, "DSP.MuteOnDisabledSpeedLimit")] {
+        au_set(a, q.0, if in_on(cf, q.1) { 1 } else { 0 })
+    }
+}
+/// Passes on how the game is played. Call before each field, or in place of it with `runs` false.
+pub fn au_follow(a: Au, g: InPlay, runs: bool) needs { std.Unsafe } {
+    au_set(a, AU_LIMIT, std.num.max(in_play_speed(g), 0).to_u32())
+    au_set(a, AU_FAST, if g.fast || g.faster { 1 } else { 0 })
+    au_set(a, AU_RUNNING, if runs { 1 } else { 0 })
+}
+/// The same as `au_set` from text, as in "volume=50". False if there is no such setting.
 pub fn au_option(a: Au, text: str) -> bool needs { std.Unsafe } {
     let p = text.split("=")
     if p.len() != 2 { return false }
@@ -332,10 +345,11 @@ pub fn au_taken(a: Au, from: u64, mut out: Vec<u8>) -> u64 needs { std.Unsafe, P
 /// a second in turn. For `gekko --heard`.
 pub struct AuStage { a: Au, speeds: Vec<u64>, owed: u64, out: u64, taken: u64, sound: Vec<u8> }
 
-pub fn au_stage(options: Vec<str>, speeds: str) -> Option<AuStage> needs { std.Unsafe, Host } {
+pub fn au_stage(cf: InConfig, options: Vec<str>, speeds: str) -> Option<AuStage> needs { std.Unsafe, Host } {
     let s = AuStage { a: au_open(48000), speeds: [], owed: 0, out: Host.zeroed(0x1000), taken: 0, sound: [] }
     if s.a.at == 0 || s.out == 0 { return .None }
     au_record(s.a)
+    au_apply(s.a, cf)
     for o in options { if !au_option(s.a, o) { return .None } }
     for v in speeds.split(",") { s.speeds.push(std.num.max(std.num.parse_u64(v) ?? 100, 1)) }
     .Some(s)

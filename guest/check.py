@@ -99,7 +99,7 @@ for region in 'ntsc', 'pal':
 compare('gather pipe aimed at memory', ref('gather.txt.gz'), run('--fields', 60, dol('gathertest.dol')))
 # Seek times depend on where the last read ended to the nearest sector, hence the slack.
 # The discs aren't in the repository, only the programs on them.
-for args in [('disctest.dol', 'disctest.iso'), ('swaptest.dol', 'swap0.iso', 'E', '0'), ('swaptest.dol', 'swap1.iso', 'E', '1'), ('cheattest.dol', 'cheattest.iso', 'E'), ('cardtest.dol', 'cardtest.iso', 'E')] + [('boottest.dol', f'boot{r}.iso', r) for r in 'EJP']:
+for args in [('disctest.dol', 'disctest.iso'), ('swaptest.dol', 'swap0.iso', 'E', '0'), ('swaptest.dol', 'swap1.iso', 'E', '1'), ('cheattest.dol', 'cheattest.iso', 'E'), ('cardtest.dol', 'cardtest.iso', 'E'), ('pgtest.dol', 'pgtest.iso', 'E')] + [('boottest.dol', f'boot{r}.iso', r) for r in 'EJP']:
     subprocess.run([sys.executable, 'mkdisc.py', 'apploader.bin', *args], cwd=here, check=True, stdout=subprocess.DEVNULL)
 compare('disc', ref('disc.txt.gz'), run(dol('disctest.iso')), slack=20)
 purged = os.path.join(tmp, 'purge.wia')
@@ -119,6 +119,31 @@ for f in 'boottest.dol', 'bootE.iso', 'bootJ.iso', 'bootP.iso':
 compare('start in French', ref('boot_french.txt.gz'), run('--fields', 400, '--language', 2, dol('bootP.iso')))
 compare('start with a component cable', ref('boot_component.txt.gz'), run('--fields', 400, '--component', dol('bootE.iso')))
 compare('Action Replay and Gecko codes', ref('cheats.txt.gz'), run('--fields', 200, '--cheats', dol('cheattest.ini'), dol('cheattest.iso')))
+# Settings and patches: one program as the disc of several games. With 1, a file of the player's changes things.
+# Of ps_sum1, Dolphin's translator describes the wrong half; its interpreter and we don't.
+half = [f'd{m}0b{k}' for m in '4c' for k in '012389ab']
+for part in ref('games.txt.gz').split('game ')[1:]:
+    code, own = part.split()[:2]
+    disc = os.path.join(tmp, code + '.iso')
+    b = bytearray(open(dol('pgtest.iso'), 'rb').read()); b[:6] = code.encode(); open(disc, 'wb').write(b)
+    compare(f'settings of {code}' + (" and the player's" if own == '1' else ''), part, run('--fields', 150, *(['--cheats', dol('pgtest.ini')] if own == '1' else []), disc),
+            known=half if own == '1' or code == 'GM2E8P' else ())
+# Settings about graphics: at a higher resolution, too, the game has to find what the console gives. The last four
+# results of the mipmaps are of a picture that may be sharper, and the very last is the colour that pgdraw.ini gives.
+want = ref('draw.txt.gz')
+compare('pictures', want, run('--fields', 120, dol('pgdraw.dol')))
+for how, scale in [('gl-fast', 2), ('vulkan-fast', 2)] + ([('metal-fast', 2), ('metal-fast', 3)] if sys.platform == 'darwin' else []):
+    for who in 'gpu', 'cpu':
+        draw = ['--fields', 120, '--renderer', how, '--scale', scale, dol('pgdraw.dol')]
+        t = run(*draw, GEKKO_VERTICES=who)
+        if 'no usable Vulkan' in t: continue
+        a, got, off = bench(want), bench(run('--cheats', dol('pgdraw.ini'), *draw, GEKKO_VERTICES=who)), bench(t)
+        bad, without = ({k for k in a if o.get(k) != a[k]} for o in (got, off))
+        report(f'pictures, {how} at {scale}, vertices by the {who.upper()}', bad == {'d0212', 'd0213', 'd0214', 'd0215', 'd0300'} and got['d0300'] == 0xFF123456 and len(without) > 50, f'{len(a) - len(bad)} of {len(a)} as at the size of the console, {len(a) - len(without)} without the settings')
+# All of the table at once. gamescheck.py compares it with Dolphin's files, which aren't here.
+names = sorted(set(re.findall(r'(?m)^\s*\("([0-9A-Z]{1,6})(?:r\d+)?"', open(os.path.join(here, '..', 'core', 'src', 'pgdata.blood'), encoding='utf-8').read())))
+t = run(*(x for n in names for x in ('--game', n.ljust(6, '0'))))
+report('settings of every game', len(names) > 500 and stored('state.txt', 'games', hashlib.sha256(t.encode()).hexdigest(), update), f'{len(names)} games, same as before')
 compare('graphics FIFO', ref('fifo.txt.gz'), run('--fields', 600, dol('fifotest.dol')), slack=8)
 
 # Blank cards: text encoding by region, and a size that the game takes. Then a save in, out and refused twice.
@@ -170,8 +195,21 @@ files = sorted(os.listdir(out))
 report('saves in and out of the Mac app', move.count('added') == 2 and 'already' in move and 'not a .gci' in move and files == ['GPXJ01-a save-2.gci', 'GZZE01-a save-1.gci']
        and same(open(os.path.join(out, files[1]), 'rb').read(), gci) and same(open(os.path.join(out, files[0]), 'rb').read(), open(japan, 'rb').read())
        and sorted(f for f in os.listdir(cards_dir) if 'card' in f) == ['card-a.jp.59.raw', 'card-a.raw'], str(files))
-t = subprocess.run(['blood', 'test', 'core/src/app_tests.blood'], cwd=os.path.join(here, '..'), capture_output=True, text=True, env={**os.environ, 'PATH': os.path.expanduser('~/.blood/bin') + ':' + os.environ['PATH']})
-report('lists of cheats and games', t.returncode == 0, (t.stdout + t.stderr).strip().splitlines()[-1][:120])
+t = subprocess.run(['blood', 'test', 'core/src/app_tests.blood', 'core/src/input_tests.blood'], cwd=os.path.join(here, '..'), capture_output=True, text=True, env={**os.environ, 'PATH': os.path.expanduser('~/.blood/bin') + ':' + os.environ['PATH']})
+report('lists of cheats and games, settings, controls and slots', t.returncode == 0, (t.stdout + t.stderr).strip().splitlines()[-1][:120])
+# Dead zones, gates, calibration and thresholds against Dolphin's own code: see padref.sh. A diagonal exactly between two
+# bytes may come out as the other one, because of the last bit of a sine.
+want = ref('pad.txt.gz').splitlines()
+cases = os.path.join(tmp, 'pad.txt'); open(cases, 'w').write('\n'.join(l.split(' -> ')[0] for l in want))
+got = run('--try-pads', cases).splitlines()
+def pad(l): return bytes.fromhex(l.split(' -> ')[1].replace(' ', ''))
+bad = [max(abs(x - y) for x, y in zip(pad(a), pad(b))) for a, b in zip(want, got) if a != b]
+report("sticks and triggers as Dolphin's", len(want) == len(got) == 20000 and len(bad) <= 9 and max(bad, default=0) <= 1, f'{len(got)} cases, {len(bad)} differ, by {max(bad, default=0)} at most')
+p = subprocess.run([sys.executable, os.path.join(here, 'playcheck.py')], capture_output=True, text=True)
+report('hotkeys, slots, settings and controls in the Mac app', p.returncode == 0, (p.stdout + p.stderr).strip()[:300])
+p = subprocess.run([os.path.join(here, 'droidcheck', 'run.sh')], capture_output=True, text=True)
+if p.returncode == 77: print('skipped: the Android app\'s library and controls,', p.stdout.strip())
+else: report("the Android app's library and controls, without Android", p.returncode == 0, (p.stdout if p.stdout.strip() else p.stderr).strip().replace('\n', ', ')[-300:])
 
 # Address translation and exceptions, without and with Dolphin's MMU option. Dolphin's interpreter and its
 # translator disagree here and there; every result has to be what one of them gives. Its translator stops
@@ -234,7 +272,19 @@ def graphics(name, how, known, most, **env):
     bad = [k for k in far if s[k][2] == 0]
     report('graphics, ' + name, len(s) >= 2500 and len(bad) <= known and len(far) <= most, f'{len(s) - len(far)} of {len(s)} scenes close; {len(bad)} others can\'t be excused ({known} known) {bad[:6]}')
 graphics('OpenGL', 'both', 27, 220)
-if sys.platform == 'darwin': graphics('Metal', 'metal-both', 14, 189)
+if sys.platform == 'darwin':
+    graphics('Metal', 'metal-both', 14, 189)
+    # For the games that say so, fast mode leaves sampling, or the time of the depth test, to nobody's hardware. With
+    # both it is as good as the exact one, and with either alone it isn't. As good but for a few pixels in 5 copies:
+    # fast mode lets Metal's compiler rearrange arithmetic. Without that all 775 are the same.
+    def quick(how, *off):
+        own = os.path.join(tmp, 'quick.ini')
+        open(own, 'w').write(''.join(f'[{s}]\n{k} = False\n' for s, k in off))
+        return re.findall(r'GLCMP (.*?) note', run('--fields', 60, '--renderer', how, '--cheats', own, dol('gxtest.dol'), GEKKO_VERTICES='cpu'))
+    sampling, depth = ('Video_Hacks', 'FastTextureSampling'), ('Video_Settings', 'FastDepthCalc')
+    want = quick('metal-both')
+    same = [sum(x == y for x, y in zip(want, quick('metal-both-fast', *off))) for off in ((sampling, depth), (sampling,), (depth,), ())]
+    report('graphics, fast Metal made exact', len(want) - 5 <= same[0] > 700 and max(same[1:]) < same[0], f'{same[0]} of {len(want)} copies the same, {same[1]} and {same[2]} with one of the settings, {same[3]} without')
 # The same with the GPU moving the vertices, as the fast renderers have it. What that adds on Metal: 38 scenes where
 # colours vary over a whole triangle, not over each piece the screen's edges leave of it, and 9 where what lies
 # beyond the far plane goes, both as in Dolphin's hardware renderers and not its software one; and 17 with triangles
@@ -273,6 +323,29 @@ else:
         bad = [k for k in far if s[k][2] == 0]
         report('graphics, ' + name, len(s) >= 2500 and len(bad) <= known and len(far) <= most and not said, f'{len(s) - len(far)} of {len(s)} scenes close; {len(bad)} others can\'t be excused ({known} known) {bad[:6]}; {how}, {len(said)} complaints {said[:1]}')
 
+# Settings that make pictures nicer. The first scene filters in every way the console has, the next two as forced
+# filtering should make it, and the fourth is a floor that anisotropic filtering makes sharper. The fifth is made for
+# 4:3 and the last is the same for 16:9, so showing more of the one's world has to give the other.
+def scene(r, k, *how):
+    run('--renderer', r, *how, '--shot', os.path.join(tmp, 'nice'), 40 * k + 30, '--fields', 40 * k + 30, dol('nicetest.dol'))
+    p = os.path.join(tmp, f'nice{40 * k + 30}.bmp')
+    if not os.path.exists(p): return None
+    b = open(p, 'rb').read()
+    os.remove(p)
+    return b
+for r in ['gl'] + ['metal'] * (sys.platform == 'darwin') + ['vulkan'] * (scene('vulkan', 0) is not None):
+    own = [scene(r, k) for k in range(4)]
+    near, far = scene(r, 0, '--filter', 'nearest'), scene(r, 0, '--filter', 'linear')
+    report('forced filtering, ' + r, None not in own and len(set(own)) == 4 and (near, far) == (own[1], own[2]), 'as if the game had asked for it')
+    # Only what the game filters somehow may change.
+    own = [scene(r + '-fast', k) for k in (1, 3)]
+    sharp = [scene(r + '-fast', k, '--anisotropy', 16) for k in (1, 3)]
+    report('anisotropic filtering, ' + r, None not in own and own[0] == sharp[0] and own[1] != sharp[1], 'changes the floor and leaves unfiltered textures alone')
+    wide = [scene(r + '-fast', k, '--aspect', '16:9') for k in (4, 5)]
+    auto = [scene(r + '-fast', k, '--aspect', 'auto') for k in (4, 5)]
+    more = scene(r + '-fast', 4, '--aspect', '16:9', '--widescreen-hack', 'on')
+    report('wide pictures, ' + r, None not in wide and wide[0] != wide[1] == more == auto[1] and auto[0] != wide[0], 'found by themselves, and made from narrow ones')
+
 for n in 'mp3player', 'oggplayer', 'modplay':
     wav = os.path.join(tmp, n + '.wav')
     run('--fields', 480, '--wav', wav, dol(f'snd_{n}.dol'))
@@ -302,6 +375,8 @@ t = run('--lockstep', 100000, dol('bench.dol'))
 report('translator against interpreter', 'ok' in t.lower() and 'mismatch' not in t.lower(), t.strip().splitlines()[-1][:120])
 t = run('--fuzz', 1000, 7, dol('bench.dol'))
 report('random instructions', 'fuzz ok' in t, t.strip().splitlines()[-1][:120])
+t = run('--cheats', dol('pgtest.ini'), '--fuzz', 3000, 7, dol('bench.dol'))
+report('random instructions, FPSCR in full', 'fuzz ok' in t, t.strip().splitlines()[-1][:120])
 t = run('--mmu', '--fuzz', 10000, 5, dol('bench.dol'))
 report('random instructions in pages', 'fuzz ok' in t, t.strip().splitlines()[-1][:120])
 sys.exit(failed)

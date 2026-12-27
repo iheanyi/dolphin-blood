@@ -1,0 +1,284 @@
+namespace gekko
+
+fn in_of(run: str, game: str, known: str, all: str) -> InConfig { InConfig { dir: "", id: "GALE01", run: run.clone(), game: game.clone(), known: known.clone(), all: all.clone() } }
+
+fn in_speed(v: str) -> str { "[App]\nSpeed = $v\n" }
+
+test "settings are read and written like Dolphin's files" {
+    let text = "# mine\n[Core]\nMMU = True\ndsphle=False\n\n[Gecko]\n$$A = b\n04000000 00000001\n"
+    assert in_ini(text, "core", "DSPHLE") is .Some("False")
+    assert in_ini(text, "Gecko", "$$A") is .None
+    assert in_ini("[a]\nk = \"x y\"\nk = z = 1\n", "a", "k") is .Some("z = 1")
+    let a = in_ini_set(text, "Core", "DSPHLE", .Some("True"))
+    assert a == "# mine\n[Core]\nMMU = True\nDSPHLE = True\n\n[Gecko]\n$$A = b\n04000000 00000001\n"
+    assert in_ini_set(text, "Core", "New", .Some("1")) == "# mine\n[Core]\nMMU = True\ndsphle=False\nNew = 1\n\n[Gecko]\n$$A = b\n04000000 00000001\n"
+    assert in_ini_set(text, "App", "Speed", .Some("50")) == "${text}\n[App]\nSpeed = 50\n"
+    assert in_ini_set("", "App", "Speed", .Some("50")) == "[App]\nSpeed = 50\n"
+    assert in_ini_set("[App]\nSpeed = 50\nSpeed = 60\nx = 1\n", "App", "Speed", .None) == "[App]\nx = 1\n"
+    assert in_ini_set("[App]\nSpeed = 50\nSpeed = 60\nx = 1\n", "App", "Speed", .Some("70")) == "[App]\nSpeed = 70\nx = 1\n"
+    // Windows' line ends.
+    assert in_ini("[App]\r\nSpeed = 50\r\n", "App", "Speed") is .Some("50")
+}
+
+test "the run wins over the game, that over what is known, and that over the rest" {
+    assert in_number(in_of("", "", "", ""), "App.Speed") == 100
+    assert in_number(in_of("", "", "", in_speed("50")), "App.Speed") == 50
+    assert in_number(in_of("", "", in_speed("60"), in_speed("50")), "App.Speed") == 60
+    assert in_number(in_of("", in_speed("70"), in_speed("60"), in_speed("50")), "App.Speed") == 70
+    assert in_number(in_of(in_speed("80"), in_speed("70"), in_speed("60"), in_speed("50")), "App.Speed") == 80
+    // What isn't a choice doesn't count, but numbers between two steps do.
+    assert in_number(in_of(in_speed("fast"), in_speed("9"), in_speed("55"), in_speed("50")), "App.Speed") == 55
+    assert in_label(in_of(in_speed("55"), "", "", ""), in_find("App.Speed") ?? in_settings()[0].clone()) == "55%"
+    assert in_label(in_of(in_speed("0"), "", "", ""), in_find("App.Speed") ?? in_settings()[0].clone()) == "No limit"
+}
+
+test "every setting has a name of its own and starts as one of its choices" {
+    let all = in_settings()
+    for k in 0..all.len() {
+        let s = all[k].clone()
+        for j in 0..k { assert !in_same(all[j].name, s.name) }
+        if s.values == "text" { continue }
+        assert in_choices(s).len() > 1
+        assert in_choice(s, s.start) is .Some(_)
+        for q in in_choices(s) { assert in_choice(s, q.0) is .Some(_) }
+        for part in [s.page.clone(), s.title.clone(), s.help.clone(), s.values.clone()] { assert !std.text.contains(part, "\t") }
+    }
+}
+
+test "command lines and new files of cheats" {
+    let run = ""
+    assert in_told(mut run, "app.speed = 150") == ""
+    assert in_told(mut run, "Core.DSPHLE=false") == ""
+    assert run == "[App]\nSpeed = 150\n\n[Core]\nDSPHLE = False\n"
+    assert in_told(mut run, "App.Speed=5000") != ""
+    assert in_told(mut run, "App.Sped=50") != ""
+    assert in_told(mut run, "App.Speed") != ""
+    let kept = in_carry("[App]\nSpeed = 50\n[Controls]\nPadProfile1 = mine\n[Gecko]\n$$Old\n", "[Gecko]\n$$New\n04000000 00000001\n")
+    assert kept == "[Gecko]\n$$New\n04000000 00000001\n\n[App]\nSpeed = 50\n\n[Controls]\nPadProfile1 = mine\n"
+}
+
+fn in_nobody() -> InWas { InWas { held: 0, waits: 0, spoilt: 0 } }
+fn in_down(code: u32) -> InHeld { InHeld { port: 0, code, value: 1.0 } }
+fn in_defaults() -> InMap { in_map([in_port_start(0), in_port_start(1), in_port_start(2), in_port_start(3)], "") }
+fn in_has(pressed: u64, k: u64) -> bool { pressed == 1u64 << k }
+fn in_ways(text: str) -> str {
+    let out = ""
+    for w in in_read(text) ?? [] {
+        if out != "" { out.push(" | ") }
+        for k in 0..w.len() { out.push("${if k == 0 { "" } else { " " }}${w[k]}") }
+    }
+    out
+}
+const IN_BACK: u32 = 516
+const IN_R1: u32 = 522
+
+test "every input has a name that is read back as itself" {
+    let n: u32 = 0
+    for code in 0..IN_CODES {
+        if code >= 256 && code < IN_PAD { continue }
+        let ways = in_read("`${in_name(code)}`") ?? []
+        assert ways.len() == 1
+        assert ways[0].len() == 1
+        assert ways[0][0] == code
+        n += 1
+    }
+    assert n == 256 + IN_CODES - IN_PAD
+    // Android's keys that aren't anything of SDL's keep numbers of their own.
+    assert in_android_key(29) == 4 // A
+    assert in_android_key(96) == 512
+    assert in_android_key(188) == IN_ANDROID_KEY + 188
+}
+
+test "expressions as Dolphin writes them" {
+    assert (in_read("") ?? [[1u32]]).len() == 0
+    assert in_ways("`Button S` | X") == "512 | 27"
+    assert in_ways("@(Back+`Pad N`)|`F1`") == "516 523 | 58"
+    assert in_ways("`Button S` & !`Start`") == "512 ${IN_NOT | 518}"
+    assert in_ways("@(Shift+F7)") == "225 64 | 229 64"
+    // A number is one, and a key by that name only in quotes.
+    assert in_ways("1") == "${IN_VALUE | 100_000}"
+    assert in_ways("`1`") == "30"
+    for wrong in ["`Button S", "Button S", "`Nothing`", "@(Back+", "| X", "X X", "X &"] { assert in_read(wrong) is .None }
+    assert in_write([516, 523]) == "@(`Back`+`Pad N`)"
+    assert in_write([27]) == "`X`"
+}
+
+test "a gamepad without a file" {
+    let m = in_defaults()
+    assert m.wrong.len() == 0
+    let one = in_step(m, [in_down(512), in_down(IN_R1), in_down(IN_AXIS + 8)], in_nobody())
+    // A, Z, and L pulled all the way.
+    assert one.ports[0].hi == 0x01D0_8080
+    assert one.ports[0].lo == 0x8080_FF00
+    // Nothing of it on the other ports.
+    for p in 1..4u64 { assert one.ports[p].hi == 0x0080_8080 }
+    // The stick all the way right, and half way pulled triggers don't click.
+    let two = in_step(m, [in_down(IN_AXIS), InHeld { port: 0, code: IN_AXIS + 10, value: 0.5 }], in_nobody())
+    assert two.ports[0].hi == 0x0080_E580
+    assert two.ports[0].lo == 0x8080_0080
+    // Keys are for all, and go by the map of port 1 only.
+    let keys = in_step(m, [InHeld { port: -1, code: 27, value: 1.0 }, InHeld { port: -1, code: 82, value: 1.0 }], in_nobody())
+    assert keys.ports[0].hi >> 16 == 0x0180
+    assert (keys.ports[0].hi & 255) > 0xD0
+    assert keys.ports[1].hi == 0x0080_8080
+}
+
+test "hotkeys of several inputs" {
+    let m = in_defaults()
+    // Back alone opens the menu when it is let go of.
+    let a = in_step(m, [in_down(IN_BACK)], in_nobody())
+    assert a.pressed == 0
+    let b = in_step(m, [], a.was)
+    assert in_has(b.pressed, IN_MENU)
+    assert in_step(m, [], b.was).pressed == 0
+    // With the right shoulder it saves, once; the game doesn't see Z, and there is no menu after.
+    let d = in_step(m, [in_down(IN_BACK), in_down(IN_R1)], a.was)
+    assert in_has(d.pressed, IN_SAVE)
+    assert (d.ports[0].hi & 0x0010_0000) == 0
+    let e = in_step(m, [in_down(IN_BACK), in_down(IN_R1)], d.was)
+    assert e.pressed == 0
+    let f = in_step(m, [in_down(IN_BACK)], e.was)
+    assert f.pressed == 0
+    assert in_step(m, [], f.was).pressed == 0
+    // Without Back, it is Z.
+    assert (in_step(m, [in_down(IN_R1)], in_nobody()).ports[0].hi & 0x0010_0000) != 0
+    // Shift and F7 loads the last state, not the slot.
+    let shift = InHeld { port: -1, code: 225, value: 1.0 }
+    let g = in_step(m, [shift], in_nobody())
+    assert in_has(in_step(m, [shift, InHeld { port: -1, code: 64, value: 1.0 }], g.was).pressed, IN_LOAD_LAST)
+    assert in_has(in_step(m, [InHeld { port: -1, code: 64, value: 1.0 }], in_nobody()).pressed, IN_LOAD)
+    // Fast forward counts while it is held.
+    let tab = [InHeld { port: -1, code: 43, value: 1.0 }]
+    let h = in_step(m, tab, in_nobody())
+    assert in_has(in_step(m, tab, h.was).held, IN_FAST)
+}
+
+test "changing one control keeps the others" {
+    let text = in_bound("[Hotkeys]\nGeneral/Reset = F9\n", "GCPad1", 0, "Buttons/A", "`Button E`")
+    assert in_ini(text, "GCPad1", "Buttons/A") is .Some("`Button E`")
+    assert in_ini(text, "GCPad1", "Buttons/B") is .Some(b) && b == "`Button W` | `Z`"
+    assert in_ini(text, "Hotkeys", "General/Reset") is .Some("F9")
+    // A control that isn't in a section that is there has nothing, and a hotkey its own, unless it is there and empty.
+    let m = in_map([in_port_text("[GCPad1]\nButtons/A = `Button E`\n", 0), "", "", ""], "[Hotkeys]\nGeneral/Emulation Menu =\n")
+    assert in_step(m, [in_down(513), in_down(514)], in_nobody()).ports[0].hi == 0x0180_8080
+    assert in_step(m, [], in_step(m, [in_down(IN_BACK)], in_nobody()).was).pressed == 0
+    assert in_map(["Buttons/A = `Nothing`", "", "", ""], "").wrong.len() == 1
+    for bad in ["", "../x", ".x", "a/b", "a\nb"] { assert !in_file_name(bad) }
+    assert in_file_name("Thor, für Zwei")
+}
+
+test "pressing the button to use" {
+    // A trigger that rests half way is none, until it moves.
+    let rest = InHeld { port: 0, code: 552, value: 0.5 }
+    assert in_catch([[rest], [rest]], false).len() == 0
+    assert in_catch([[rest], [rest, in_down(512)]], false) == [512]
+    assert in_catch([[rest], [in_down(552)]], false) == [552]
+    // What still is down from choosing the row doesn't count.
+    assert in_catch([[in_down(512)], [in_down(512)], []], false).len() == 0
+    // Hotkeys end once all is let go of.
+    let two: [Vec<InHeld>; 3] = [[], [in_down(516)], [in_down(516), in_down(523)]]
+    assert in_catch(two, true).len() == 0
+    assert in_catch([[], [in_down(516)], [in_down(516), in_down(523)], []], true) == [516, 523]
+}
+
+test "measuring a stick" {
+    // One that rests a little off and reaches 0.9.
+    let path: Vec<(f64, f64)> = [(0.02, -0.01)]
+    for k in 0..=64u32 {
+        let a = k.to_f64() * IN_TAU / 64.0
+        path.push((0.02 + 0.9 * std.f64.cos(a), -0.01 + 0.9 * std.f64.sin(a)))
+    }
+    assert !in_measure(path).done
+    assert in_measure(path).sensible
+    path.push((0.02, -0.01))
+    let m = in_measure(path)
+    assert m.done
+    assert m.centre == "2.00 -1.00"
+    let sizes = m.sizes.split(" ")
+    assert sizes.len() == 32
+    for s in sizes { assert s == "90.00" }
+    // One side only isn't enough.
+    let half: Vec<(f64, f64)> = []
+    for k in 0..33u64 { half.push(path[k]) }
+    half.push((0.02, -0.01))
+    assert !in_measure(half).done
+}
+
+test "gamepads keep their ports" {
+    let none: [i32; 4] = [-1; 4]
+    assert in_assign("", ["Thor", "Pad", "Pad"], none) == [0, 1, 2, -1]
+    // The first goes away; the others stay, and the next one takes its place.
+    let left = in_assign("", ["", "Pad", "Pad"], [0, 1, 2, -1])
+    assert left == [-1, 1, 2, -1]
+    assert in_assign("", ["", "Pad", "Pad", "New"], left) == [3, 1, 2, -1]
+    // By name: the second Pad on port 1, nothing on port 2, the rest as they come.
+    let text = "[GCPad1]\nDevice = SDL/1/Pad\n[GCPad2]\nDevice = None\n"
+    assert in_assign(text, ["Thor", "Pad", "Pad"], none) == [2, -1, 0, 1]
+    assert in_assign(text, ["Thor", "Pad"], none) == [-1, -1, 0, 1]
+    assert in_device(["Thor", "Pad", "Pad"], 2) == "SDL/1/Pad"
+}
+
+test "slots and times" {
+    let s = [InSlot { n: 1, there: true, at: 50 }, InSlot { n: 2, there: true, at: 90 }, InSlot { n: 3, there: true, at: 20 }]
+    assert in_slot_last(s) is .Some(2)
+    assert in_slot_oldest(s) == 3
+    s[0].there = false
+    assert in_slot_oldest(s) == 1
+    let blank = [InSlot { n: 1, there: false, at: 0 }]
+    assert in_slot_last(blank) is .None
+    assert in_when(0) == "1970-01-01 00:00"
+    assert in_when(951_782_340) == "2000-02-28 23:59"
+    assert in_when(951_782_400) == "2000-02-29 00:00"
+    assert in_when(1_798_315_140) == "2026-12-26 19:59"
+    assert in_speed_step(100, true) == 110
+    assert in_speed_step(55, false) == 50
+    assert in_speed_step(10, false) == 10
+    assert in_speed_step(0, false) == 300
+}
+
+test "what Java asks" {
+    provide { std.Unsafe } { provide { Host } {
+        let map = in_app(12, "/nowhere", std.bytes.of_str(""), 0)
+        assert map.len() > 1000
+        // B and Back held on a gamepad of port 1.
+        let ask: Vec<u8> = []
+        for v in [2u32, 0, 514, 1_000_000, 0, 516, 1_000_000, 0, 0, 0, 0, 0, 0] { le32(mut ask, v) }
+        for v in map { ask.push(v) }
+        let r = InWords { at: 0 }
+        let a = in_app(14, "", ask, 0)
+        assert a.len() == 16 * 4 + 5 * 8
+        assert in_word(a, mut r) == 0
+        assert in_word(a, mut r) == 0x0280_8080
+        r.at = 64
+        assert in_word64(a, mut r) == 0
+        r.at = 88
+        assert in_word64(a, mut r) == 1 << IN_MENU
+        assert in_app(14, "", [], 0).len() == 0
+        // Nothing, then A.
+        let moments: Vec<u8> = []
+        for v in [2u32, 0, 1, 0, 512, 1_000_000] { le32(mut moments, v) }
+        assert std.text.from_utf8_lossy(in_app(19, "", moments, 0)) == "`Button S`"
+        assert std.text.from_utf8_lossy(in_app(21, "/nowhere", std.bytes.of_str("-1 1 -1 -1\nThor\nPad\n"), 0)) == "0 1 -1 -1"
+        assert std.text.from_utf8_lossy(in_app(20, "", [0, 0, 0, 0, 0, 0, 0, 0], 0)).starts_with("0\n0.00 0.00\n0.00")
+        assert std.text.from_utf8_lossy(in_app(15, "/nowhere", std.bytes.of_str("GALE01"), 4)).starts_with("2\tGeneral/Emulation Menu\tEmulation Menu\tF1 | Back | Guide\t")
+        assert std.text.from_utf8_lossy(in_app(29, "/nowhere", std.bytes.of_str("[Gecko]\n"), 0)) == "[Gecko]\n"
+        let codes = in_app(28, "", std.bytes.of_str(""), 0)
+        r.at = 96 * 4
+        assert in_word(codes, mut r) == 512
+    } }
+}
+
+test "what can be plugged in" {
+    provide { std.Unsafe } { provide { Host } {
+        let all = in_plugs()
+        assert all.len() == 8
+        for p in all {
+            assert in_plug_now(p, "") is .Some(0)
+            assert in_plug_label(p, "") == p.choices[0].1
+            for k in 0..p.choices.len() { assert in_plug_now(p, p.choices[k].0) is .Some(n) && n == k }
+        }
+        assert in_plug_label(all[4], "sd /a b/card.img") == "SD card: card.img"
+        assert in_plug_label(all[4], "mic 7") == "mic 7"
+        assert in_plug_now(all[6], "network 10.0.0.2") is .None
+    } }
+}

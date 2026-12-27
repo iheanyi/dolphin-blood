@@ -40,12 +40,11 @@ fn au_format(p: u64, channels: u32, rate: u32) needs { std.Unsafe } {
     gekko.st32(p + 8, rate)
 }
 
-/// Opens the default output with `options` as in "volume=50". Without one, the machine just runs silently.
-fn au_begin(options: Vec<str>, heard: str) -> AuOut needs { std.Unsafe, gekko.Host, std.sys.Stdio, AuSdl, AuSym } {
+/// Opens the default output. Without one, the machine just runs silently.
+fn au_begin(heard: str) -> AuOut needs { std.Unsafe, gekko.Host, AuSdl, AuSym } {
     let s = AuOut { mixer: gekko.au_open(48000), heard: heard.clone(), taken: 0, kept: [] }
     let data = gekko.Host.zeroed(4096)
     if s.mixer.at == 0 || data == 0 { return s }
-    for o in options { if !gekko.au_option(s.mixer, o) { std.sys.Stdio.eprintln("no sound setting $o") } }
     if heard != "" { gekko.au_record(s.mixer) }
     gekko.st64(data, s.mixer.at)
     au_format(data + 16, 2, 48000)

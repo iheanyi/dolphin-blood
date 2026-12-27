@@ -30,7 +30,7 @@ def heard(where, name, speed, settings=(), program=None):
     source = os.path.join(where, name + '.wav')
     if os.path.exists(out): os.remove(out)
     subprocess.run([program, source, out, speed, *settings] if program else
-                   [gekko, '--heard', out, '--speed', speed, *(x for s in settings for x in ('--sound', s)), source], capture_output=True, check=True)
+                   [gekko, '--heard', out, '--speed', speed, *(x for s in settings for x in ('--set' if '.' in s else '--sound', s)), source], capture_output=True, check=True)
     return open(out, 'rb').read()[44:]
 
 def cases():
@@ -80,6 +80,15 @@ def check(report):
         m = measure(heard(where, 'tone32', '100', ['volume=50']))
         silent = [any(heard(where, 'tone32', '300', s)[48000 * 4:]) for s in (['muted=1'], ['hush=1', 'fast=1'], ['hush=1'], ['fast=1'])]
         report('speakers, volume and silence', abs(m[3] + 6.02) < .05 and silent == [False, False, True, True], 'half is %+.2f dB; silent when muted, and when fast if asked' % m[3])
+        # By the names that both apps' settings have, and by the mixer's own.
+        same = [('50', 'DSP.Volume=35', 'volume=35'), ('50', 'DSP.Muted=True', 'muted=1'), ('75', 'Core.AudioFillGaps=False', 'fill=0'), ('75', 'Core.AudioBufferSize=200', 'buffer=200')]
+        both = [('50', ['limit=50'], 'Core.AudioPreservePitch=True', 'pitch=1'), ('100', ['fast=1'], 'DSP.MuteOnDisabledSpeedLimit=True', 'hush=1')]
+        tried = [(speed, [], a, b) for speed, a, b in same] + both
+        bad = []
+        for speed, more, a, b in tried:
+            plain, one, other = (heard(where, 'tone32', speed, more + x) for x in ([], [a], [b]))
+            if one != other or one == plain: bad.append(a)
+        report('speakers, settings by name', not bad, f'{len(tried) - len(bad)} of {len(tried)} change the sound as they should {bad}')
 
 if __name__ == '__main__':
     if len(sys.argv) == 3 and sys.argv[1] == '--record':

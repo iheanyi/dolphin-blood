@@ -1,98 +1,117 @@
-/// Controllers: up to four gamepads, and the keyboard for port 1.
+/// Controllers: every gamepad and the keyboard, as the inputs that `gekko.in_step` knows.
 namespace desktop
 
 priv extern service Pads {
     fn SDL_OpenGamepad(id: u32) -> u64 = "SDL_OpenGamepad";
     fn SDL_CloseGamepad(pad: u64) = "SDL_CloseGamepad";
     fn SDL_GetGamepadID(pad: u64) -> u32 = "SDL_GetGamepadID";
+    fn SDL_GetGamepadName(pad: u64) -> u64 = "SDL_GetGamepadName";
     fn SDL_GetGamepadButton(pad: u64, button: i32) -> bool = "SDL_GetGamepadButton";
     fn SDL_GetGamepadAxis(pad: u64, axis: i32) -> i16 = "SDL_GetGamepadAxis";
     fn SDL_RumbleGamepad(pad: u64, low: u16, high: u16, ms: u32) -> bool = "SDL_RumbleGamepad";
 }
 
-struct Pad { hi: u32, lo: u32 }
-
+const KEY_DOWN: u32 = 0x300
+const PAD_DOWN: u32 = 0x651
 const ADDED: u32 = 0x653
 const REMOVED: u32 = 0x654
+/// The port of a gamepad that is on none.
+const NO_PORT: i32 = 9
 
-/// Gives a new gamepad the first free port, or frees the port of one that went away.
-fn pad_event(mut ports: [u64; 4], kind: u32, id: u32) needs { Pads } {
-    if kind == ADDED {
-        for k in 0..4u64 {
-            if ports[k] != 0 && Pads.SDL_GetGamepadID(ports[k]) == id { return }
-        }
-        for k in 0..4u64 {
-            if ports[k] == 0 {
-                ports[k] = Pads.SDL_OpenGamepad(id)
-                return
-            }
-        }
-    } else {
-        for k in 0..4u64 {
-            if ports[k] != 0 && Pads.SDL_GetGamepadID(ports[k]) == id {
-                Pads.SDL_CloseGamepad(ports[k])
-                ports[k] = 0
-            }
+/// `pads` are SDL's, 0 for those that went away, and `ports` says which of them is on each port, or -1. `taps` are inputs
+/// pressed since the last field, which count even if they are up again, and `mute` those that don't until they were let go of.
+struct Gamepads { keys: u64, pads: Vec<u64>, names: Vec<str>, ports: [i32; 4], taps: Vec<gekko.InHeld>, mute: Vec<u32>, map: gekko.InMap, was: gekko.InWas }
+
+/// Reads the controls again, for a game that starts or because they changed.
+fn pads_read(mut p: Gamepads, cf: gekko.InConfig) needs { std.Unsafe, gekko.Host, std.sys.Stdio } {
+    p.map = gekko.in_map_read(cf)
+    for w in p.map.wrong { std.sys.Stdio.eprintln("not understood, so without effect: $w") }
+    p.ports = gekko.in_assign(std.text.from_utf8_lossy(gekko.read_file("${cf.dir}/pads.ini")), p.names, p.ports)
+}
+
+/// Notes what an event says about gamepads and keys.
+fn pads_event(mut p: Gamepads, cf: gekko.InConfig, event: u64) needs { std.Unsafe, gekko.Host, Pads, std.sys.Stdio } {
+    let kind = gekko.ld32(event)
+    let id = gekko.ld32(event + 16)
+    let at: Option<u64> = .None
+    for k in 0..p.pads.len() { if p.pads[k] != 0 && Pads.SDL_GetGamepadID(p.pads[k]) == id { at = .Some(k) } }
+    if kind == KEY_DOWN && gekko.ld8(event + 37) == 0 && gekko.ld32(event + 24) < gekko.IN_PAD { p.taps.push(gekko.InHeld { port: -1, code: gekko.ld32(event + 24), value: 1.0 }) }
+    if kind == PAD_DOWN { if at is .Some(k) { p.taps.push(gekko.InHeld { port: port_of(p, k), code: gekko.IN_PAD + gekko.ld8(event + 20).to_u32(), value: 1.0 }) } }
+    if kind == ADDED && at is .None {
+        let pad = Pads.SDL_OpenGamepad(id)
+        if pad == 0 { return }
+        let name: Vec<u8> = []
+        let from = Pads.SDL_GetGamepadName(pad)
+        while from != 0 && name.len() < 100 && gekko.ld8(from + name.len()) != 0 { name.push(gekko.ld8(from + name.len())) }
+        p.pads.push(pad)
+        p.names.push(if name.len() == 0 { "Gamepad" } else { std.text.from_utf8_lossy(name) })
+        pads_read(mut p, cf)
+    }
+    if kind == REMOVED { if at is .Some(k) {
+        Pads.SDL_CloseGamepad(p.pads[k])
+        p.pads[k] = 0
+        p.names[k] = ""
+        pads_read(mut p, cf)
+    } }
+}
+fn port_of(p: Gamepads, k: u64) -> i32 {
+    for q in 0..4u64 { if p.ports[q] == k.to_i32() { return q.to_i32() } }
+    NO_PORT
+}
+
+fn pad_axis(pad: u64, a: u32) -> f64 needs { Pads } { std.f64.max(Pads.SDL_GetGamepadAxis(pad, a.to_i32()).to_f64() / 32767.0, -1.0) }
+
+/// Everything that is held now, and what was tapped.
+fn pads_held(mut p: Gamepads) -> Vec<gekko.InHeld> needs { std.Unsafe, Pads } {
+    let all: Vec<gekko.InHeld> = []
+    for k in 0..256u32 { if gekko.ld8(p.keys + k.to_u64()) != 0 { all.push(gekko.InHeld { port: -1, code: k, value: 1.0 }) } }
+    for k in 0..p.pads.len() {
+        let pad = p.pads[k]
+        if pad == 0 { continue }
+        let port = port_of(p, k)
+        for b in 0..26u32 { if Pads.SDL_GetGamepadButton(pad, b.to_i32()) { all.push(gekko.InHeld { port, code: gekko.IN_PAD + b, value: 1.0 }) } }
+        for a in 0..6u32 {
+            // SDL's sticks go down for more, Dolphin's names up.
+            let v = pad_axis(pad, a) * (if a == 1 || a == 3 { -1.0 } else { 1.0 })
+            if v != 0.0 { all.push(gekko.InHeld { port, code: gekko.IN_AXIS + a * 2 + (if v < 0.0 { 1 } else { 0 }), value: std.f64.abs(v) }) }
         }
     }
+    for t in p.taps { all.push(t) }
+    p.taps = []
+    let still: Vec<u32> = []
+    for m in p.mute { for h in all { if h.code == m && h.value > 0.3 {
+        still.push(m)
+        break
+    } } }
+    p.mute = move still
+    let out: Vec<gekko.InHeld> = []
+    for h in all {
+        let muted = false
+        for m in p.mute { if m == h.code { muted = true } }
+        if !muted { out.push(h) }
+    }
+    out
+}
+/// Leaves out what is held now until it is let go of, so that the button that closed a menu does nothing in the game.
+fn pads_mute(mut p: Gamepads) needs { std.Unsafe, Pads } {
+    p.taps = []
+    for h in pads_held(mut p) { p.mute.push(h.code) }
+    p.was = gekko.InWas { held: 0, waits: 0, spoilt: 0 }
 }
 
-/// A stick axis as the controller reports it, around 128. GameCube sticks reach about 100 either way.
-@overflow(wrap)
-fn axis(pad: u64, n: i32, up: bool) -> u32 needs { Pads } {
-    let v = Pads.SDL_GetGamepadAxis(pad, n).to_i32() * 100 / 32767
-    (128 + (if up { -v } else { v })).to_u32() & 255
-}
-@overflow(wrap)
-fn trigger(pad: u64, n: i32) -> u32 needs { Pads } { (Pads.SDL_GetGamepadAxis(pad, n).to_i32() * 255 / 32767).to_u32() & 255 }
-
-fn from_gamepad(pad: u64) -> Pad needs { Pads } {
-    let v: u32 = 0x80
-    // By position: A south, B west, X east, Y north, Z right shoulder.
-    let map: [(i32, u32); 9] = [
-        (13, 0x0001), (14, 0x0002), (12, 0x0004), (11, 0x0008), (10, 0x0010), (0, 0x0100), (2, 0x0200), (1, 0x0400), (3, 0x0800),
-    ]
-    for m in map { if Pads.SDL_GetGamepadButton(pad, m.0) { v |= m.1 } }
-    if Pads.SDL_GetGamepadButton(pad, 6) { v |= 0x1000 }
-    let l = trigger(pad, 4)
-    let r = trigger(pad, 5)
-    if r > 200 { v |= 0x20 }
-    if l > 200 { v |= 0x40 }
-    Pad { hi: v << 16 | axis(pad, 0, false) << 8 | axis(pad, 1, true), lo: axis(pad, 2, false) << 24 | axis(pad, 3, true) << 16 | l << 8 | r }
-}
-
-fn down(keys: u64, k: u64) -> bool needs { std.Unsafe } { gekko.ld8(keys + k) != 0 }
-fn pull(keys: u64, less: u64, more: u64) -> u32 needs { std.Unsafe } { if down(keys, less) { 0x1C } else if down(keys, more) { 0xE4 } else { 0x80 } }
-
-fn from_keys(keys: u64) -> Pad needs { std.Unsafe } {
-    let v: u32 = 0x80
-    let map: [(u64, u32); 12] = [
-        (13, 0x0001), (15, 0x0002), (14, 0x0004), (12, 0x0008), (7, 0x0010), (26, 0x0020), (20, 0x0040),
-        (27, 0x0100), (29, 0x0200), (22, 0x0400), (4, 0x0800), (40, 0x1000),
-    ]
-    for m in map { if down(keys, m.0) { v |= m.1 } }
-    let l: u32 = if down(keys, 20) { 255 } else { 0 }
-    let r: u32 = if down(keys, 26) { 255 } else { 0 }
-    Pad { hi: v << 16 | pull(keys, 80, 79) << 8 | pull(keys, 81, 82), lo: 0x8080_0000 | l << 8 | r }
-}
-
-/// Passes the controllers' state to the machine and its rumble to them.
-fn send_pads(c: gekko.Cpu, ports: [u64; 4], keys: u64) needs { std.Unsafe, Pads } {
+/// Passes the controllers' state to the machine and its rumble to them, and returns what the hotkeys did.
+fn pads_send(mut p: Gamepads, c: gekko.Cpu) -> gekko.InOut needs { std.Unsafe, Pads } {
+    let out = gekko.in_step(p.map, pads_held(mut p), p.was)
+    p.was = out.was
     for k in 0..4u32 {
-        let pad = ports[k]
-        gekko.plug_pad(c, k, k == 0 || pad != 0)
-        if pad == 0 && k != 0 { continue }
-        let p = if pad != 0 { from_gamepad(pad) } else { from_keys(keys) }
-        // The keyboard still works on port 1 with a gamepad there.
-        if pad != 0 && k == 0 {
-            let q = from_keys(keys)
-            p.hi |= q.hi & 0x1F7F_0000
-            if (q.hi & 0xFFFF) != 0x8080 { p.hi = p.hi & 0xFFFF_0000 | q.hi & 0xFFFF }
-        }
-        gekko.set_pad(c, k, p.hi, p.lo, 0)
-        if pad != 0 {
-            let s: u16 = if gekko.rumbling(c, k) { 0xC000 } else { 0 }
-            let _ = Pads.SDL_RumbleGamepad(pad, s, s, 100)
+        let q = out.ports[k]
+        // The keyboard makes the first port one that always has a controller.
+        gekko.plug_pad(c, k, k == 0 || q.there || p.ports[k] >= 0)
+        gekko.set_pad(c, k, q.hi, q.lo, 0)
+        if p.ports[k] >= 0 {
+            let s = (if gekko.rumbling(c, k) { q.rumble * 0xFFFF / 100 } else { 0 }).to_u16()
+            let _ = Pads.SDL_RumbleGamepad(p.pads[p.ports[k].to_u64()], s, s, 100)
         }
     }
+    out
 }

@@ -3,8 +3,8 @@
 /// they ask for, on the machine's thread, and `vkplay.blood` hands it to the GPU on another.
 ///
 /// Vulkan's structures are written as 64-bit words, two 32-bit fields to a word where they share one. The
-/// environment variable GEKKO_VK changes choices for testing: validate, sync, surface, nofetch, nodual,
-/// nologic, noclamp, noclip, nodynamic, fetch, zero. Where reads of the framebuffer have no order, fetch makes a pass per triangle.
+/// environment variable GEKKO_VK changes choices for testing: validate, sync, surface, noclock, nofetch, nodual,
+/// nologic, noclamp, noclip, nodynamic, noaside, fetch, zero. Where reads of the framebuffer have no order, fetch makes a pass per triangle.
 namespace gekko
 
 // Vulkan's block, at the address in GL_VK of the hardware renderer's.
@@ -44,6 +44,12 @@ const VKO_MAKING: u64 = 216 // u64 raised for every job
 const VKO_STALE: u64 = 0x150 // u64: the surface is lost, though the window may look the same
 const VKO_NUMBERED: u64 = 0x158 // u64: the slot that has the numbers of the vertex programs, and where
 const VKO_NUMBERS: u64 = 0x160
+const VKO_PASSED: u64 = 0x168 // u64: render passes recorded
+const VKO_BUSY: u64 = 0x170 // u64: ticks the GPU has worked
+const VKO_DUE: u64 = 0x310 // u32: hand over the slot after the next clear
+const VKO_LATEST: u64 = 0x178 // u64: tick at which it was last seen to finish
+const VKO_TICK: u64 = 0x308 // f32 nanoseconds, and how many bits of a tick count; 0 if there is no clock
+const VKO_TICKS: u64 = 0x30C
 const VKO_QUIT: u64 = 224
 const VKO_COUNTED: u64 = 232 // u64 x 3
 const VKO_MAIN: u64 = 256 // "main"
@@ -52,6 +58,8 @@ const VKO_MINE: u64 = 0x180 // pictures compared: where, how many
 const VKO_POSTED: u64 = 0x200 // u64 slots handed over
 const VKO_DONE: u64 = 0x280 // u64 slots recorded
 const VKO_RETIRED: u64 = 0x300 // u64 slots the GPU has finished
+const VKO_ACROSS: u64 = 0x318 // f32: width of the window over its height, once known
+const VKO_SHARPEST: u64 = 0x314 // u32: power of two of samples an anisotropic sampler may take
 const VKO_DIR: u64 = 0x400
 const VKO_REC: u64 = 0x800 // what vkplay.blood remembers
 const VKO_FN: u64 = 0x1000
@@ -79,6 +87,7 @@ const VKU_DYNAMIC: u32 = 2 // sets depth tests while recording
 const VKU_ZERO: u32 = 4 // the driver gets a combiner wrong whose first or second input is a constant 0
 const VKU_EXACT: u32 = 8 // queries count pixels
 const VKU_HEADLESS: u32 = 16 // presents to a surface that shows nothing
+const VKU_ASIDE: u32 = 32 // passes can leave the depths alone
 
 const VK_SLOTS: u64 = 4
 const VKS_SIZE: u64 = 0x800
@@ -96,7 +105,9 @@ const VKS_ASKED: u64 = 80 // queries used
 const VKS_ACQUIRE: u64 = 88 // semaphore
 const VKS_SETS: u64 = 96 // descriptor sets with the uniforms, one for each colour half
 const VKS_TAKEN: u64 = 112 // sets of textures taken from the pools
+const VKS_CLOCK: u64 = 120 // query pool for when the GPU started and finished, or 0
 const VKS_POOLS: u64 = 128 // descriptor pools
+const VKS_LAST: u64 = 0x180 // command buffer for the window's pass, which waits for the window's image
 const VKS_GROUP: u64 = 0x400 // u8 for each query: whose counter
 const VK_STREAM: u64 = 0x100_0000
 const VK_NUMBERS: u64 = 0x1000 // room for the vertex programs' numbers
@@ -230,7 +241,8 @@ const VKF_CMD_WRITE: u64 = 109
 const VKF_CMD_COMPARE: u64 = 110
 const VKF_CMD_INDICES: u64 = 111
 const VKF_CMD_DRAW_INDEXED: u64 = 112
-const VK_DEVICE_FNS: [str; 81] = [
+const VKF_CMD_STAMP: u64 = 113
+const VK_DEVICE_FNS: [str; 82] = [
     "vkGetDeviceQueue", "vkDestroyDevice", "vkDeviceWaitIdle", "vkAllocateMemory", "vkFreeMemory", "vkMapMemory",
     "vkInvalidateMappedMemoryRanges", "vkCreateBuffer", "vkDestroyBuffer", "vkGetBufferMemoryRequirements", "vkBindBufferMemory",
     "vkCreateImage", "vkDestroyImage", "vkGetImageMemoryRequirements", "vkBindImageMemory", "vkCreateImageView", "vkDestroyImageView",
@@ -246,7 +258,7 @@ const VK_DEVICE_FNS: [str; 81] = [
     "vkCmdPipelineBarrier", "vkCmdCopyBufferToImage", "vkCmdCopyImageToBuffer", "vkCmdResetQueryPool", "vkCmdBeginQuery",
     "vkCmdEndQuery", "vkCreateSwapchainKHR", "vkDestroySwapchainKHR", "vkGetSwapchainImagesKHR", "vkAcquireNextImageKHR",
     "vkQueuePresentKHR", "vkCmdSetDepthTestEnableEXT", "vkCmdSetDepthWriteEnableEXT", "vkCmdSetDepthCompareOpEXT",
-    "vkCmdBindIndexBuffer", "vkCmdDrawIndexed",
+    "vkCmdBindIndexBuffer", "vkCmdDrawIndexed", "vkCmdWriteTimestamp",
 ]
 
 // ---- Calling --------------------------------------------------------------------------------------
@@ -383,6 +395,7 @@ fn vk_open(g: u64, scale: u32, fast: bool, dir: [u8]) -> u32 needs { std.Unsafe,
     st32(v + VKO_WORKERS, count)
     let _ = Pool.vk_threads(std.ffi.CFn.raw(PoolSym.vk_work()), v, 0, count)
     st64(g + GL_VK, v)
+    st32(g + GL_SHARPEST, ld32(v + VKO_SHARPEST))
     ld32(v + VKO_CAPS)
 }
 
@@ -451,6 +464,7 @@ fn vk_device(v: u64, t: u64, scale: u32, fast: bool) -> bool needs { std.Unsafe,
     for k in 0..ld32(t) { if family == NONE && (ld32(t + 8 + k.to_u64() * 24) & 1) != 0 { family = k } }
     if family == NONE { return false }
     st32(v + VKO_FAMILY, family)
+    st32(v + VKO_TICKS, if vk_wish(v, "noclock") { 0 } else { ld32(t + 8 + family.to_u64() * 24 + 8) })
     let list = Host.zeroed(0x4_0000)
     st32(t, 1000)
     let _ = vk_run(v, VKF_EXTENSIONS, gpu, 0, t, list, 0, 0, 0, 0)
@@ -463,6 +477,7 @@ fn vk_device(v: u64, t: u64, scale: u32, fast: bool) -> bool needs { std.Unsafe,
     let adreno = vendor == 0x5143
     let limits = props + 296
     st32(v + VKO_ALIGN, ld64(limits + 320).to_u32())
+    st32(v + VKO_TICK, ld32(limits + 424))
     let times = limit(scale.to_i32(), 1, 8).to_u32()
     while times > 1 && EFB_W.to_u32() * times > ld32(limits + 4) { times -= 1 }
     st32(v + VKO_SCALE, times)
@@ -486,6 +501,7 @@ fn vk_device(v: u64, t: u64, scale: u32, fast: bool) -> bool needs { std.Unsafe,
     let logic = ld32(feature + 8 * 4) != 0 && !vk_wish(v, "nologic")
     let clamp = ld32(feature + 11 * 4) != 0 && !vk_wish(v, "noclamp")
     let exact = ld32(feature + 23 * 4) != 0
+    let sharp = ld32(feature + 19 * 4) != 0
     // What `glvertex.blood` needs. Everyone has to allow these numbers, but asking is cheap.
     let room = ld32(limits + 24).to_u64() >= VK_NUMBERS && ld32(limits + 128) >= 16 && ld32(limits + 144) >= 64 && ld32(limits + 200) >= 64
     let clip = ld32(feature + 37 * 4) != 0 && ld32(limits + 428) >= 2 && !vk_wish(v, "noclip")
@@ -493,14 +509,18 @@ fn vk_device(v: u64, t: u64, scale: u32, fast: bool) -> bool needs { std.Unsafe,
     if !hard { vk_tell("vulkan: the processor moves the vertices: ${if !clip { "no clip distances" } else { "too little room in programs" }}") }
     let reads = (ordered || vk_wish(v, "fetch")) && !vk_wish(v, "nofetch") && (!fast || !dual || vk_wish(v, "fetch"))
     let caps = GLC_ES | (if reads { GLC_FETCH } else { 0 }) | (if dual { GLC_DUAL } else { 0 }) | (if logic { GLC_LOGIC } else { 0 }) | (if clamp { GLC_CLAMP } else { 0 }) | (if hard { GLC_HARD } else { 0 })
+    let none = if vk_offers(list, count, "VK_KHR_load_store_op_none") { "VK_KHR_load_store_op_none" } else { "VK_EXT_load_store_op_none" }
+    let aside = vk_offers(list, count, none) && !vk_wish(v, "noaside")
     let zero = adreno && version >= 0x802B_C000 || vk_wish(v, "zero")
     st32(v + VKO_CAPS, caps)
-    st32(v + VKO_USES, (if reads && ordered { VKU_ORDERED } else { 0 }) | (if dynamic { VKU_DYNAMIC } else { 0 }) | (if zero { VKU_ZERO } else { 0 }) | (if exact { VKU_EXACT } else { 0 }) | (if vk_wish(v, "surface") { VKU_HEADLESS } else { 0 }))
+    if sharp { st32(v + VKO_SHARPEST, gl_power(ldf(limits + 272).to_u32())) }
+    st32(v + VKO_USES, (if reads && ordered { VKU_ORDERED } else { 0 }) | (if dynamic { VKU_DYNAMIC } else { 0 }) | (if zero { VKU_ZERO } else { 0 }) | (if exact { VKU_EXACT } else { 0 }) | (if vk_wish(v, "surface") { VKU_HEADLESS } else { 0 }) | (if aside { VKU_ASIDE } else { 0 }))
 
     for k in 0..55u64 { st32(feature + k * 4, 0) }
     st32(feature + 7 * 4, if dual { 1 } else { 0 })
     st32(feature + 8 * 4, if logic { 1 } else { 0 })
     st32(feature + 11 * 4, if clamp { 1 } else { 0 })
+    st32(feature + 19 * 4, if sharp { 1 } else { 0 })
     st32(feature + 23 * 4, if exact { 1 } else { 0 })
     st32(feature + 37 * 4, if hard { 1 } else { 0 })
     st32(f + 0x214, 0)
@@ -513,7 +533,7 @@ fn vk_device(v: u64, t: u64, scale: u32, fast: bool) -> bool needs { std.Unsafe,
     st64(f + 8, chain)
     let ptrs = f + 0x300
     let n: u64 = 0
-    for e in ["VK_KHR_swapchain", "VK_KHR_portability_subset", if dynamic { "VK_EXT_extended_dynamic_state" } else { "" }, if reads && ordered { ordered_name.clone() } else { "" }] {
+    for e in ["VK_KHR_swapchain", "VK_KHR_portability_subset", if dynamic { "VK_EXT_extended_dynamic_state" } else { "" }, if reads && ordered { ordered_name.clone() } else { "" }, if aside { none.clone() } else { "" }] {
         if e == "" || !vk_offers(list, count, e) { continue }
         st64(ptrs + n * 8, vk_text(f + 0x400 + n * 64, e))
         n += 1
@@ -533,7 +553,7 @@ fn vk_device(v: u64, t: u64, scale: u32, fast: bool) -> bool needs { std.Unsafe,
         st64(v + VKO_FN + (VKF_DEVICE + k) * 8, p)
     }
     let _ = vk_dev(v, VKF_GET_QUEUE, family.to_u64(), 0, v + VKO_QUEUE)
-    vk_tell("vulkan: blends ${if reads { if ordered { "in shaders, by $ordered_name" } else { "in shaders" } } else if dual { "with two source colours" } else { "plainly" }}, logic operations ${logic}, depth clamp ${clamp}, dynamic depth ${dynamic}, exact counts ${exact}, avoids constant zeros ${zero}, ${times}x")
+    vk_tell("vulkan: blends ${if reads { if ordered { "in shaders, by $ordered_name" } else { "in shaders" } } else if dual { "with two source colours" } else { "plainly" }}, logic operations ${logic}, depth clamp ${clamp}, dynamic depth ${dynamic}, exact counts ${exact}, avoids constant zeros ${zero}, leaves depths alone ${aside}, ${times}x")
     true
 }
 
@@ -579,14 +599,16 @@ fn vk_objects(v: u64, t: u64) -> bool needs { std.Unsafe, Host, Pool } {
     st64(v + VKO_LAYOUT, vk_make(v, VKF_LAYOUT, vk_put(t, [30, 0, vk_two(0, 2), v + VKO_SET0, 1, push])))
     st64(v + VKO_PLAIN, vk_sampler(v, t, 1 << 31))
     st64(v + VKO_SMOOTH, vk_sampler(v, t, 0x30))
-    for k in 0..VKP_WINDOW { st64(v + VKO_PASSES + k * 8, vk_pass_kind(v, t, k.to_u32(), 37)) }
+    for k in 0..VKP_ALL { if k != VKP_WINDOW && (k < VKP_ASIDE || vk_has(v, VKU_ASIDE)) { st64(v + VKO_PASSES + k * 8, vk_pass_kind(v, t, k.to_u32(), 37)) } }
     for k in 0..VK_SLOTS {
         let s = v + VKO_SLOTS + k * VKS_SIZE
         st64(s + VKS_FENCE, vk_make(v, VKF_FENCE, vk_put(t, [8, 0, 0])))
         st64(s + VKS_ACQUIRE, vk_make(v, VKF_SEMAPHORE, vk_put(t, [9, 0, 0])))
         st64(s + VKS_POOL, vk_make(v, VKF_COMMAND_POOL, vk_put(t, [39, 0, vk_two(1, ld32(v + VKO_FAMILY))])))
         if vk_dev(v, VKF_COMMANDS, vk_put(t, [40, 0, ld64(s + VKS_POOL), vk_two(0, 2)]), s + VKS_EARLY, 0) != 0 { return false }
+        if vk_dev(v, VKF_COMMANDS, vk_put(t, [40, 0, ld64(s + VKS_POOL), vk_two(0, 1)]), s + VKS_LAST, 0) != 0 { return false }
         st64(s + VKS_QUERIES, vk_make(v, VKF_QUERY_POOL, vk_put(t, [11, 0, vk_two(0, 0), VK_QUERIES.to_u64()])))
+        if ld32(v + VKO_TICKS) != 0 && ld64(v + VKO_FN + VKF_CMD_STAMP * 8) != 0 { st64(s + VKS_CLOCK, vk_make(v, VKF_QUERY_POOL, vk_put(t, [11, 0, vk_two(0, 2), 2]))) }
         if !vk_buffer(v, t, s + VKS_STREAM, VK_STREAM + VK_NUMBERS, 1 | 16 | 64 | 128, [7, 6]) { return false }
         st64(s + VKS_LIST, Host.zeroed(VK_LIST))
         if ld64(s + VKS_LIST) == 0 { return false }
@@ -620,7 +642,8 @@ fn vk_sampler(v: u64, t: u64, w: u32) -> u64 needs { std.Unsafe, Pool } {
     // Without mipmaps a little room above 0 still tells near from far.
     let least = if mips == 0 { 0.0f32 } else { (w >> 8 & 255).to_f32() / 16.0f32 }
     let most = if plain { 16.0f32 } else if mips == 0 { 0.25f32 } else { std.num.max((w >> 16 & 255).to_f32() / 16.0f32, least) }
-    let _ = vk_put(t, [31, 0, vk_two(0, if plain { 0 } else { w >> 4 & 1 }), vk_two(if plain { 0 } else { w >> 5 & 1 }, if mips == 2 { 1 } else { 0 }), vk_two(s, q), vk_two(2, 0), vk_two(0, 0x3F80_0000), 0, vk_two(least.to_bits(), most.to_bits()), 0])
+    let taps: u32 = if plain { 1 } else { 1 << (w >> 24 & 7) }
+    let _ = vk_put(t, [31, 0, vk_two(0, if plain { 0 } else { w >> 4 & 1 }), vk_two(if plain { 0 } else { w >> 5 & 1 }, if mips == 2 { 1 } else { 0 }), vk_two(s, q), vk_two(2, 0), vk_two(if taps > 1 { 1 } else { 0 }, taps.to_f32().to_bits()), 0, vk_two(least.to_bits(), most.to_bits()), 0])
     vk_make(v, VKF_SAMPLER, t)
 }
 
@@ -632,18 +655,23 @@ const VKP_READ: u64 = 20 // a picture to be read by the processor
 const VKP_COPY: u64 = 21 // or by shaders
 const VKP_SHOW: u64 = 22 // the window's stand-in
 const VKP_WINDOW: u64 = 23
+const VKP_ASIDE: u64 = 24 // the framebuffer, whose depths aren't used, + colour; and + 3 if they are only read
+const VKP_ALL: u64 = 30
 
 /// Makes render pass `k`. Between passes everything is ready to be read by shaders.
 @overflow(wrap)
 fn vk_pass_kind(v: u64, t: u64, k: u32, format: u32) -> u64 needs { std.Unsafe, Pool } {
     let n = k.to_u64()
-    let reads = (ld32(v + VKO_CAPS) & GLC_FETCH) != 0 && n < VKP_MARKS
-    let depth = n < VKP_READ
-    let load = if n < VKP_MARKS { k % 3 } else if n == VKP_MARKS { 0 } else if n == VKP_NO_MARKS || n >= VKP_SHOW { 1 } else { 2 }
-    let zload = if n < VKP_MARKS { k / 3 % 3 } else { 0 }
+    let aside = n >= VKP_ASIDE
+    let reads = (ld32(v + VKO_CAPS) & GLC_FETCH) != 0 && (n < VKP_MARKS || aside)
+    let depth = n < VKP_READ || aside
+    let load = if n < VKP_MARKS || aside { k % 3 } else if n == VKP_MARKS { 0 } else if n == VKP_NO_MARKS || n >= VKP_SHOW { 1 } else { 2 }
+    let marks = (n == VKP_MARKS || n == VKP_NO_MARKS) && vk_has(v, VKU_ASIDE)
+    let zload = if n < VKP_MARKS { k / 3 % 3 } else if aside && n < VKP_ASIDE + 3 || marks && n == VKP_NO_MARKS { 1000400000 } else { 0 }
+    let zstore: u32 = if aside || marks { 1000301000 } else if n < VKP_MARKS && k / 9 != 0 { 1 } else { 0 }
     let end: u32 = if n == VKP_READ || n == VKP_SHOW { 6 } else if n == VKP_WINDOW { 1000001002 } else { 5 }
-    let _ = vk_put32(t + 0x100, [0, format, 1, load, 0, 2, 1, if load == 0 || load == 1 && n < VKP_MARKS { 5 } else { 0 }, end])
-    let _ = vk_put32(t + 0x124, [0, 126, 1, zload, if n < VKP_MARKS && k / 9 != 0 { 1 } else { 0 }, 2, 1, if zload != 2 { 4 } else { 0 }, 4])
+    let _ = vk_put32(t + 0x100, [0, format, 1, load, 0, 2, 1, if load == 0 || load == 1 && (n < VKP_MARKS || aside) { 5 } else { 0 }, end])
+    let _ = vk_put32(t + 0x124, [0, 126, 1, zload, zstore, 2, 1, if zload != 2 { 4 } else { 0 }, 4])
     let here: u32 = if reads { 1 } else { 2 }
     let color = vk_put32(t + 0x180, [0, here])
     let deep = vk_put32(t + 0x188, [1, if n < VKP_MARKS { 3 } else { 4 }])

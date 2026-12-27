@@ -102,6 +102,7 @@ pub fn log_field(c: Cpu) needs { std.Unsafe, Host } {
     if get64(c, N_LAST) == 0 || field < get(c, N_FIELD) {
         put64(c, N_LAST, now)
         put(c, N_FIELD, field)
+        let _ = gl_log(c, 1)
         return
     }
     let fields = field - get(c, N_FIELD)
@@ -109,7 +110,7 @@ pub fn log_field(c: Cpu) needs { std.Unsafe, Host } {
     let ms = now - get64(c, N_LAST)
     let should = field_cycles(c) * fields.to_u64() / 486_000
     let draws = get(c, G_DRAWS)
-    log_line("field $field: $fields fields in $ms ms (${should * 100 / std.num.max(ms, 1)}% speed), ${draws - get(c, N_DRAWS)} draws; pc ${hex8(get(c, O_PC))} lr ${hex8(get(c, O_LR))} msr ${hex8(get(c, O_MSR))}")
+    log_line("field $field: $fields fields in $ms ms (${should * 100 / std.num.max(ms, 1)}% speed), ${draws - get(c, N_DRAWS)} draws${gl_log(c, fields)}; pc ${hex8(get(c, O_PC))} lr ${hex8(get(c, O_LR))} msr ${hex8(get(c, O_MSR))}")
     put64(c, N_LAST, now)
     put(c, N_FIELD, field)
     put(c, N_DRAWS, draws)

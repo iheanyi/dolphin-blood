@@ -64,11 +64,11 @@ fn au_begin() -> AuOut needs { std.Unsafe, gekko.Host, AuDevice, AuSym } {
     s
 }
 
-/// Asks the app what to do, as `Front.poll`. After ASK_REST the next call waits until the game goes on, and the
-/// output rests until that returns.
-fn au_poll(mut s: AuOut, pads: u64) -> u32 needs { std.Unsafe, AuDevice, Front } {
+/// Asks the app what to do, as `Front.poll`. With IN_ASK_WAIT the next call waits for something to do, so the output rests
+/// until that is gone.
+fn au_poll(mut s: AuOut, pads: u64) -> u64 needs { std.Unsafe, AuDevice, Front } {
     let ask = Front.poll(pads)
-    let rest = (ask & ASK_REST) != 0
+    let rest = (ask & gekko.IN_ASK_WAIT) != 0
     if rest != s.resting {
         s.resting = rest
         gekko.au_set(s.mixer, gekko.AU_RUNNING, if rest { 0 } else { 1 })
@@ -79,12 +79,7 @@ fn au_poll(mut s: AuOut, pads: u64) -> u32 needs { std.Unsafe, AuDevice, Front }
 
 /// Call after each field.
 @overflow(wrap)
-fn au_play(mut s: AuOut, c: gekko.Cpu, fast: bool) needs { std.Unsafe, gekko.Host, gekko.Pool, AuDevice, AuSym, Front } {
-    for k in 0..7u32 {
-        let v = Front.sound_option(k)
-        if v >= 0 { gekko.au_set(s.mixer, k.to_u64() * 4, v.to_u32()) }
-    }
-    gekko.au_set(s.mixer, gekko.AU_FAST, if fast { 1 } else { 0 })
+fn au_play(mut s: AuOut, c: gekko.Cpu) needs { std.Unsafe, gekko.Host, gekko.Pool, AuDevice, AuSym } {
     gekko.au_hear(s.mixer, c)
     gekko.au_log(s.mixer, c)
     // Headphones came or went: there is a new output.

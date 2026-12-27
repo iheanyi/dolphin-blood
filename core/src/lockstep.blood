@@ -32,6 +32,7 @@ fn differs(a: Cpu, b: Cpu, block: u32, n: u32) -> bool needs { std.Unsafe, std.s
         std.sys.Stdio.eprintln("cr jit ${hex(cr_all(a).to_u64())} interp ${hex(cr_all(b).to_u64())}")
         bad = true
     }
+    if pg_differs(a, b) { bad = true }
     if bad {
         std.sys.Stdio.eprintln("in block ${hex(block.to_u64())}, $n instructions:")
         for k in 0..n {
