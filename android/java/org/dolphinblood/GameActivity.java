@@ -34,11 +34,14 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
 
     /** Settings for `start`, which comes after. `language` is 0 to 5. */
     native void options(int language, boolean component, boolean interpretedSound);
+    /** Changes sound setting number `what`, the place of its name in SOUND, at any time. */
+    native void sound(int what, int value);
     /**
-     * Sound settings, at any time: volume 0 to 100, muted, milliseconds of sound to keep waiting (40 to 512), whether to
-     * repeat sound when the game is too slow, and whether to be silent at full speed.
+     * Volume, 0 to 100; muted; milliseconds of sound to keep waiting, 40 to 512; repeat sound when the game is too slow;
+     * keep the pitch at another speed limit; silent at full speed; the speed limit in percent.
      */
-    native void sound(int volume, boolean muted, int buffer, boolean fill, boolean hush);
+    static final String[] SOUND = {"volume", "muted", "buffer", "fill", "pitch", "hush", "limit"};
+    static final int[] SOUND_DEFAULTS = {100, 0, 80, 1, 0, 0, 100};
     native void start(String path, String saves, String name, boolean pal, int renderer, int scale);
     native void stop();
     native void surface(Surface s);
@@ -196,8 +199,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     private boolean option(String name) { return getPreferences(MODE_PRIVATE).getBoolean(name, false); }
     /** Passes on the sound settings: call it after changing one. */
     void applySound() {
-        android.content.SharedPreferences p = getPreferences(MODE_PRIVATE);
-        sound(p.getInt("volume", 100), p.getBoolean("muted", false), p.getInt("buffer", 80), p.getBoolean("fill", true), p.getBoolean("hush", false));
+        for (int k = 0; k < SOUND.length; k++) sound(k, getPreferences(MODE_PRIVATE).getInt("sound." + SOUND[k], SOUND_DEFAULTS[k]));
     }
     private void flip(String name) { getPreferences(MODE_PRIVATE).edit().putBoolean(name, !option(name)).apply(); }
 

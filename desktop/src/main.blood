@@ -124,7 +124,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         return 2
     }
     provide { std.Unsafe } {
-        provide { gekko.Host, gekko.Code, gekko.Sym, gekko.Pool, gekko.PoolSym, Sdl, AppSym, Audio, SoundSym, Pads } {
+        provide { gekko.Host, gekko.Code, gekko.Sym, gekko.Pool, gekko.PoolSym, Sdl, AppSym, AuSdl, AuSym, Pads } {
             if moves {
                 let good = move_saves(o)
                 if o.path == "" { return if good { 0 } else { 1 } }
@@ -213,7 +213,7 @@ fn film(o: Options, c: gekko.Cpu, w: i32, h: i32) needs { std.Unsafe, gekko.Host
 
 /// Shows the loading screen while the game starts. The machine stops when it has something to show, until
 /// the loading screen is over; any key ends it. False if the window was closed.
-fn splash(mut j: gekko.Jit, s: Screen, o: Options, event: u64, mut sound: Sound, mut cheats: gekko.RtCheats) -> bool needs { std.sys.Stdio, std.sys.Fs, std.Unsafe, gekko.Host, gekko.Code, gekko.Pool, Sdl, Audio, Pads } {
+fn splash(mut j: gekko.Jit, s: Screen, o: Options, event: u64, mut sound: AuOut, mut cheats: gekko.RtCheats) -> bool needs { std.sys.Stdio, std.sys.Fs, std.Unsafe, gekko.Host, gekko.Code, gekko.Pool, Sdl, AuSdl, Pads } {
     let c = j.machine()
     let p = gekko.splash_open()
     let ren = s.ren
@@ -232,7 +232,7 @@ fn splash(mut j: gekko.Jit, s: Screen, o: Options, event: u64, mut sound: Sound,
         if !ready {
             let _ = gekko.app_cheats_run(c, mut cheats)
             gekko.run_jit(mut j, gekko.get(c, gekko.H_FRAMES) + 1)
-            play(mut sound, c)
+            au_play(mut sound, c)
             ready = if ren != 0 { gekko.showing(c) } else { gekko.gl_showing(c) }
             // The machine waits from then on.
             if ready { gekko.au_set(sound.mixer, gekko.AU_RUNNING, 0) }
@@ -260,7 +260,7 @@ fn splash(mut j: gekko.Jit, s: Screen, o: Options, event: u64, mut sound: Sound,
     true
 }
 
-fn show(mut j: gekko.Jit, o: Options) -> u8 needs { std.Unsafe, gekko.Host, gekko.Code, gekko.Pool, gekko.PoolSym, Sdl, AppSym, Audio, SoundSym, Pads, std.sys.Stdio, std.sys.Fs } {
+fn show(mut j: gekko.Jit, o: Options) -> u8 needs { std.Unsafe, gekko.Host, gekko.Code, gekko.Pool, gekko.PoolSym, Sdl, AppSym, AuSdl, AuSym, Pads, std.sys.Stdio, std.sys.Fs } {
     let c = j.machine()
     if !Sdl.SDL_Init(0x2020) {
         std.sys.Stdio.eprintln("SDL could not open a display")
@@ -276,7 +276,7 @@ fn show(mut j: gekko.Jit, o: Options) -> u8 needs { std.Unsafe, gekko.Host, gekk
     let tex: u64 = 0
     let size = (0u32, 0u32)
     let full = false
-    let sound = open_sound(o.sounds, o.heard)
+    let sound = au_begin(o.sounds, o.heard)
     let cheats = gekko.rt_cheats_read(read_cheats(c, o))
     if o.splash && o.shot_at == 0 && !splash(mut j, screen, o, event, mut sound, mut cheats) { return 0 }
     gekko.au_set(sound.mixer, gekko.AU_RUNNING, 1)
@@ -336,7 +336,7 @@ fn show(mut j: gekko.Jit, o: Options) -> u8 needs { std.Unsafe, gekko.Host, gekk
             menu(c, screen, over, o, event, mut cheats, true)
             gekko.au_set(sound.mixer, gekko.AU_RUNNING, 1)
         }
-        play(mut sound, c)
+        au_play(mut sound, c)
         // 486 MHz: field_cycles / 0.486 nanoseconds.
         due += gekko.field_cycles(c) * 1000 / 486
         let now = std.perf.now_ns()

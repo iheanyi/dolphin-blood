@@ -27,7 +27,7 @@ static uint32_t tapped[4];
 static uint32_t asked;
 static int paused, fast;
 static int options[3];  // language, component cable, interpreted sound
-static _Atomic int sounds[5] = {100, 0, 80, 1, 0};  // see sound_option in main.blood
+static _Atomic int sounds[8] = {-1, -1, -1, -1, -1, -1, -1, -1};  // see sound_option in main.blood; -1 is not set
 static int next_disc = -1;  // the file of the disc to change to
 static pthread_t runner;
 static int running;
@@ -229,9 +229,7 @@ static void j_fast(JNIEnv *e, jobject self, jboolean on) { fast = on; }
 static void j_options(JNIEnv *e, jobject self, jint language, jboolean component, jboolean lle) {
   options[0] = language, options[1] = component, options[2] = lle;
 }
-static void j_sound(JNIEnv *e, jobject self, jint volume, jboolean muted, jint buffer, jboolean fill, jboolean hush) {
-  sounds[0] = volume, sounds[1] = muted, sounds[2] = buffer, sounds[3] = fill, sounds[4] = hush;
-}
+static void j_sound(JNIEnv *e, jobject self, jint what, jint value) { sounds[what & 7] = value; }
 static void j_disc(JNIEnv *e, jobject self, jint fd) {
   pthread_mutex_lock(&lock);
   next_disc = fd;
@@ -261,7 +259,7 @@ int32_t front_on_load(uint64_t v) {
       {"start", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZII)V", j_start}, {"stop", "()V", j_stop},
       {"surface", "(Landroid/view/Surface;)V", j_surface}, {"pad", "(IZII)V", j_pad},
       {"ask", "(I)V", j_ask}, {"pause", "(Z)V", j_pause}, {"fast", "(Z)V", j_fast},
-      {"options", "(IZZ)V", j_options}, {"sound", "(IZIZZ)V", j_sound}, {"disc", "(I)V", j_disc}};
+      {"options", "(IZZ)V", j_options}, {"sound", "(II)V", j_sound}, {"disc", "(I)V", j_disc}};
   jclass k = (*e)->FindClass(e, "org/dolphinblood/GameActivity");
   if (!k || (*e)->RegisterNatives(e, k, m, sizeof m / sizeof *m) != 0) return -1;
   static const JNINativeMethod call = {"call", "(ILjava/lang/String;[BI)[B", j_call};

@@ -16,7 +16,7 @@ const AU_GRAINS: u64 = 256 // most in a queue
 /// Dolphin's rates are this over a divisor: 3372 for 32 kHz and 2248 for 48 kHz, as a GameCube really runs.
 const AU_DIVIDEND: f64 = 108000000.0
 
-// Settings, u32 each, for `au_set`.
+// Settings, u32 each, for `au_set`. Android counts them in this order: see SOUND in GameActivity.java.
 pub const AU_VOLUME: u64 = 0 // 0 to 100
 pub const AU_MUTED: u64 = 4
 /// Milliseconds of sound to keep waiting, 16 to 512. The apps hand over a field at a time, so less than 40 crackles.
@@ -309,7 +309,7 @@ pub fn au_report(a: Au) -> str needs { std.Unsafe } {
         let f = a.at + AU_SIDE + k * AU_SIDE_SIZE
         for q in [(0u64, AU_FILLS), (1, AU_SKIPS), (2, AU_DROPS)] { n[q.0] = std.num.max(n[q.0], ld32(f + q.1)) }
     }
-    "sound: ${n[0]} gaps filled, ${n[1]} skips, ${n[2]} grains lost"
+    "sound: ${n[0]} gaps filled, ${n[1]} skips, ${n[2]} grains lost in ${ld64(a.at + AU_PLAYED) * 1000 / ld32(a.at + AU_RATE).to_u64()} ms played"
 }
 
 /// Writes that to the log now and then. Call after each field.
