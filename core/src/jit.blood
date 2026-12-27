@@ -722,10 +722,12 @@ fn sp_quant_other(mut j: Jit, pc: u32, i: u32, half: u32) needs { std.Unsafe } {
             e(mut j, a64.r2(if bytes == 1 { 0x0E21_4800 | signed } else { a64.REV16_8B }, 0, 0))
         }
     }
-    e(mut j, a64.ldr(0, ST, O_SPR + (912 + q) * 4))
-    e(mut j, if is_load { a64.ubfm(0, 0, 16, 31) } else { a64.ubfm(0, 0, 0, 15) })
-    imm(mut j, 2, half)
-    e(mut j, a64.r3(a64.EOR, 0, 0, 2))
+    let at = (O_SPR + (912 + q) * 4).to_u32() / 2 + (if is_load { 1u32 } else { 0 })
+    e(mut j, 0x7940_0000 | at << 10 | ST << 5) // ldrh w0, [state, at * 2]
+    if half != 0 {
+        imm(mut j, 2, half)
+        e(mut j, a64.r3(a64.EOR, 0, 0, 2))
+    }
     sites.push(hole(mut j, a64.cbnz(0)))
     sp_quant_address(mut j, i)
     let site = mark_site(mut j)
@@ -930,13 +932,13 @@ fn paired(mut j: Jit, pc: u32, i: u32) -> bool needs { std.Unsafe } {
 }
 
 /// Puts the inputs frA, frC and frB of a paired instruction, as pairs of doubles, in the registers returned; v1 to
-/// v3 take those that aren't in one already.
-fn sp_pair_inputs(mut j: Jit, i: u32, op: u32) -> (u32, u32, u32) needs { std.Unsafe } {
+/// v3 take those that aren't in one already. `both`: opcodes 12 to 15 get the half of frC they use twice.
+fn sp_pair_inputs(mut j: Jit, i: u32, op: u32, both: bool) -> (u32, u32, u32) needs { std.Unsafe } {
     let m = i >> 6 & 31
     let vm: u32 = 3
     if op != 18 && op != 20 && op != 21 {
         vm = sp_qsrc(mut j, m, 3)
-        if op >= 12 && op <= 15 {
+        if both && op >= 12 && op <= 15 {
             e(mut j, a64.r2(if (op & 1) == 0 { a64.DUP_D0 } else { a64.DUP_D1 }, 3, vm))
             vm = 3
         }
@@ -963,13 +965,16 @@ fn sp_halfway(mut j: Jit) needs { std.Unsafe } {
 fn sp_pair_doubles(mut j: Jit, pc: u32, i: u32, op: u32) needs { std.Unsafe } {
     let d = i >> 21 & 31
     let forms = j.forms
-    let (va, vm, vb) = sp_pair_inputs(mut j, i, op)
+    let (va, vm, vb) = sp_pair_inputs(mut j, i, op, false)
+    // Opcodes 12 to 15 multiply by one half of frC.
+    let half = op >= 12 && op <= 15
+    let lane = (op & 1) << 11
     let site: u64 = 0
     match op {
         18 => e(mut j, a64.r3(a64.FDIV_2D, 0, va, vb)),
         20 => e(mut j, a64.r3(a64.FSUB_2D, 0, va, vb)),
         21 => e(mut j, a64.r3(a64.FADD_2D, 0, va, vb)),
-        25 | 12 | 13 => e(mut j, a64.r3(a64.FMUL_2D, 0, va, vm)),
+        25 | 12 | 13 => e(mut j, a64.r3(if half { a64.FMUL_2D_AT | lane } else { a64.FMUL_2D }, 0, va, vm)),
         10 | 11 => {
             e(mut j, a64.r2(a64.DUP_D1, 0, vb))
             e(mut j, a64.r3(a64.FADD_2D, 0, va, 0))
@@ -989,7 +994,7 @@ fn sp_pair_doubles(mut j: Jit, pc: u32, i: u32, op: u32) needs { std.Unsafe } {
         }
         _ => {
             e(mut j, if op == 28 || op == 30 { a64.r2(a64.FNEG_2D, 0, vb) } else { a64.mov_v(0, vb) })
-            e(mut j, a64.r3(a64.FMLA_2D, 0, va, vm))
+            e(mut j, a64.r3(if half { a64.FMLA_2D_AT | lane } else { a64.FMLA_2D }, 0, va, vm))
             if op >= 30 { e(mut j, a64.r2(a64.FNEG_2D, 0, 0)) }
             // As in `scalar_arith`, a result halfway between two singles needs more care.
             sp_halfway(mut j)
@@ -1008,7 +1013,7 @@ fn sp_pair_doubles(mut j: Jit, pc: u32, i: u32, op: u32) needs { std.Unsafe } {
 fn sp_nudge(mut j: Jit, pc: u32, i: u32, on: u64, back: u64) needs { std.Unsafe } {
     let op = i >> 1 & 31
     if op >= 30 { e(mut j, a64.r2(a64.FNEG_2D, 0, 0)) }
-    let (va, vm, vb) = sp_pair_inputs(mut j, i, op)
+    let (va, vm, vb) = sp_pair_inputs(mut j, i, op, true)
     if va != 1 { e(mut j, a64.mov_v(1, va)) }
     if vm != 3 { e(mut j, a64.mov_v(3, vm)) }
     if op == 28 || op == 30 { e(mut j, a64.r2(a64.FNEG_2D, 2, vb)) } else if vb != 2 { e(mut j, a64.mov_v(2, vb)) }
