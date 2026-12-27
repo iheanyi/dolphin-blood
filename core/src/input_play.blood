@@ -1,0 +1,285 @@
+/// A game being played, as far as both apps do the same with it: hotkeys, speed, pause, and saved states.
+///
+/// An app makes an `InPlay` when a game starts, tells it which hotkeys were pressed before each field, and asks it
+/// whether to run the field and how long that should take. What the player should read is in `says`.
+namespace gekko
+
+/// Besides the hotkeys, what an app can ask for: bits of `pressed` over those.
+pub const IN_ASK_QUIT: u64 = 1 << 56
+pub const IN_ASK_CHEATS: u64 = 1 << 57 // read their file again
+pub const IN_ASK_DISC: u64 = 1 << 58
+pub const IN_ASK_SETTINGS: u64 = 1 << 59 // they changed
+pub const IN_ASK_LEAVE: u64 = 1 << 60 // the player goes elsewhere, maybe for good
+pub const IN_ASK_WAIT: u64 = 1 << 61 // a menu is open, so no field is to run
+pub const IN_ASK_OLD: u64 = 1 << 62 // load the only state there was before there were slots
+
+const IN_SLOTS: u32 = 10
+const IN_SMALL_W: u32 = 160
+const IN_SMALL_H: u32 = 120
+
+/// `base` is the path of the game's states without what tells them apart, `old` that of the only state there was before
+/// there were slots. `held` counts the fields that the key for frame advance was held.
+pub struct InPlay { cf: InConfig, base: str, old: str, slot: u32, paused: bool, fast: bool, faster: bool, step: bool, held: u32, moved: bool, undo: Vec<u8>, says: Vec<str> }
+
+/// For the game in `c`, whose file is called `name`.
+pub fn in_play(c: Cpu, cf: InConfig, name: str) -> InPlay needs { std.Unsafe } {
+    let id = rt_game_id(c)
+    InPlay { cf: cf.clone(), base: "${cf.dir}/${if id == "" { name.clone() } else { id }}", old: "${cf.dir}/$name.state", slot: 1, paused: false, fast: false, faster: false, step: false, held: 0, moved: false, undo: [], says: [] }
+}
+
+fn in_hot(pressed: u64, k: u64) -> bool { (pressed >> k & 1) != 0 }
+
+/// Does what was asked for. `held` has the hotkeys that are down.
+pub fn in_play_keys(mut g: InPlay, c: Cpu, pressed: u64, held: u64) needs { std.Unsafe, Host, Pool } {
+    if in_hot(pressed, IN_PAUSE) {
+        g.paused = !g.paused
+        g.says.push(if g.paused { "Paused" } else { "Running" })
+    }
+    if in_hot(pressed, IN_RESET) { press_reset(c) }
+    for q in [(IN_SLOWER, false), (IN_FASTER, true)] { if in_hot(pressed, q.0) {
+        let _ = in_told(mut g.cf.run, "App.Speed=${in_speed_step(in_number(g.cf, "App.Speed"), q.1)}")
+        g.says.push("Speed: ${in_percent(in_number(g.cf, "App.Speed"))}")
+    } }
+    g.fast = in_hot(held, IN_FAST)
+    if in_hot(pressed, IN_FAST_SWITCH) {
+        g.faster = !g.faster
+        g.says.push(if g.faster { "Fast forward: ${in_percent(in_number(g.cf, "App.FastSpeed"))}" } else { "Fast forward off" })
+    }
+    // As in Dolphin, the first press only stops the game, and holding the key for half a second goes on and on.
+    g.held = if in_hot(held, IN_ADVANCE) { g.held + 1 } else { 0 }
+    if in_hot(pressed, IN_ADVANCE) || g.held > 30 {
+        if g.paused { g.step = true }
+        g.paused = true
+    }
+    for q in [(IN_SLOT_UP, 1u32), (IN_SLOT_DOWN, IN_SLOTS - 1)] { if in_hot(pressed, q.0) {
+        g.slot = (g.slot - 1 + q.1) % IN_SLOTS + 1
+        g.says.push("Slot ${g.slot}: ${in_slot_text(in_slot(g.base, g.slot))}")
+    } }
+    if in_hot(pressed, IN_SAVE) { in_save(mut g, c, g.slot) }
+    if in_hot(pressed, IN_SAVE_OLDEST) { in_save(mut g, c, in_slot_oldest(in_slots(g.base))) }
+    if in_hot(pressed, IN_LOAD) { in_load_slot(mut g, c, g.slot) }
+    if in_hot(pressed, IN_LOAD_LAST) { if in_slot_last(in_slots(g.base)) is .Some(n) { in_load_slot(mut g, c, n) } else { in_load_slot(mut g, c, 1) } }
+    for n in 1..=IN_SLOTS {
+        if in_hot(pressed, IN_SAVE_SLOT + n.to_u64() - 1) { in_save(mut g, c, n) }
+        if in_hot(pressed, IN_LOAD_SLOT + n.to_u64() - 1) { in_load_slot(mut g, c, n) }
+    }
+    if in_hot(pressed, IN_UNDO_LOAD) {
+        let ok = g.undo.len() != 0 && load_state(c, g.undo)
+        g.says.push(if ok { "Back to before the state was loaded" } else { "Nothing was loaded yet" })
+    }
+    if in_hot(pressed, IN_UNDO_SAVE) { in_load(mut g, c, "${g.base}.undo", "The state that was saved over", "No state was saved over yet") }
+    if (pressed & IN_ASK_OLD) != 0 { in_load_old(mut g, c) }
+    if (pressed & IN_ASK_LEAVE) != 0 { in_leave(mut g, c) }
+}
+
+/// Presses the button on the microphones, after `pe_keys`, which knows only the key M.
+pub fn in_play_mic(c: Cpu, held: u64) needs { std.Unsafe } { if in_hot(held, IN_MIC) { for k in 0..2u32 { pe_mic_button(c, k, true) } } }
+
+/// Whether to run a field now.
+pub fn in_play_runs(mut g: InPlay) -> bool {
+    let go = !g.paused || g.step
+    g.step = false
+    if go { g.moved = true }
+    go
+}
+/// How fast the game should run, in percent; 0 is as fast as it can. For sound, too.
+pub fn in_play_speed(g: InPlay) -> i32 { in_number(g.cf, if g.fast || g.faster { "App.FastSpeed" } else { "App.Speed" }) }
+/// How long a field should take, in nanoseconds; 0 is no longer than it does.
+pub fn in_play_pace(g: InPlay, c: Cpu) -> u64 needs { std.Unsafe } {
+    let speed = in_play_speed(g)
+    // 486 MHz.
+    if speed <= 0 { 0 } else { field_cycles(c) * 1000 / 486 * 100 / speed.to_u64() }
+}
+
+fn in_percent(v: i32) -> str { if v == 0 { "no limit" } else { "$v%" } }
+/// Ten percent more or less, between the least and the most there is. Slower than no limit is the most.
+fn in_speed_step(v: i32, up: bool) -> i32 {
+    if v == 0 { return if up { 0 } else { 300 } }
+    std.num.clamp(if up { v / 10 * 10 + 10 } else { (v + 9) / 10 * 10 - 10 }, 10, 300)
+}
+
+// ---- Saved states -----------------------------------------------------------------------------------------
+
+/// `at` is when it was saved, in seconds since 1970 where the player is, or 0 if that isn't known.
+@derive(Copy) pub struct InSlot { n: u32, there: bool, at: u32 }
+
+/// Files of states: `GALE01.s01` to `.s10` as Dolphin names them, `.auto` from leaving, and `.undo`, the last one saved over.
+/// Beside each is its picture, a BMP file whose spare field has the time.
+pub fn in_slot_file(base: str, n: u32) -> str { "$base.s${if n < 10 { "0" } else { "" }}$n" }
+fn in_there(path: str) -> bool needs { std.Unsafe, Host } {
+    let p = Host.file_map(std.bytes.of_str(path))
+    if p == 0 { return false }
+    Host.unmap(p, Host.file_size())
+    true
+}
+fn in_slot(base: str, n: u32) -> InSlot needs { std.Unsafe, Host } {
+    let file = in_slot_file(base, n)
+    let small = read_file("$file.bmp")
+    InSlot { n, there: in_there(file), at: if small.len() > 10 { small[6].to_u32() | small[7].to_u32() << 8 | small[8].to_u32() << 16 | small[9].to_u32() << 24 } else { 0 } }
+}
+/// All ten.
+pub fn in_slots(base: str) -> Vec<InSlot> needs { std.Unsafe, Host } {
+    let out: Vec<InSlot> = []
+    for n in 1..=IN_SLOTS { out.push(in_slot(base, n)) }
+    out
+}
+/// The slot saved last, if any is.
+pub fn in_slot_last(all: [InSlot]) -> Option<u32> {
+    let best: Option<InSlot> = .None
+    for s in all { if s.there { if best is .Some(b) { if s.at > b.at { best = .Some(s) } } else { best = .Some(s) } } }
+    if best is .Some(b) { .Some(b.n) } else { .None }
+}
+/// The first empty slot, or else the one saved longest ago.
+pub fn in_slot_oldest(all: [InSlot]) -> u32 {
+    let best = all[0]
+    for s in all {
+        if !s.there { return s.n }
+        if s.at < best.at { best = s }
+    }
+    best.n
+}
+pub fn in_slot_text(s: InSlot) -> str { if !s.there { "empty" } else if s.at == 0 { "saved" } else { in_when(s.at.to_u64()) } }
+
+/// A time as `2026-12-26 19:59`.
+pub fn in_when(seconds: u64) -> str {
+    // Days are counted from a first of March, so that a leap day is the last of its year.
+    let z = seconds / 86400 + 719468
+    let day = z % 146097
+    let year = (day - day / 1460 + day / 36524 - day / 146096) / 365
+    let left = day - (365 * year + year / 4 - year / 100)
+    let m = (5 * left + 2) / 153
+    let month = if m < 10 { m + 3 } else { m - 9 }
+    let y = year + z / 146097 * 400 + (if month <= 2 { 1 } else { 0 })
+    "$y-${in_pair(month)}-${in_pair(left - (153 * m + 2) / 5 + 1)} ${in_pair(seconds / 3600 % 24)}:${in_pair(seconds / 60 % 60)}"
+}
+fn in_pair(v: u64) -> str { if v < 10 { "0$v" } else { "$v" } }
+
+/// Writes the machine and its picture.
+fn in_save_as(c: Cpu, file: str) -> bool needs { std.Unsafe, Host, Pool } {
+    // The picture first: saving hands back to the console's memory what is on the GPU.
+    let small = in_picture(c, IN_SMALL_W, IN_SMALL_H)
+    let now = Host.local_seconds().to_u32()
+    for k in 0..4u32 { small[6 + k.to_u64()] = (now >> k * 8 & 255).to_u8() }
+    if Host.file_write(std.bytes.of_str(file), save_state(c)) == 0 { return false }
+    let _ = Host.file_write(std.bytes.of_str("$file.bmp"), small)
+    true
+}
+fn in_save(mut g: InPlay, c: Cpu, n: u32) needs { std.Unsafe, Host, Pool } {
+    let file = in_slot_file(g.base, n)
+    g.slot = n
+    if in_there(file) {
+        for kind in ["", ".bmp"] { let _ = Host.file_write(std.bytes.of_str("${g.base}.undo$kind"), read_file("$file$kind")) }
+    }
+    g.says.push(if in_save_as(c, file) { "Saved to slot $n" } else { "Could not save the state" })
+}
+fn in_load_slot(mut g: InPlay, c: Cpu, n: u32) needs { std.Unsafe, Host, Pool } {
+    // States from before there were slots count until the first is saved in one.
+    if in_slot_last(in_slots(g.base)) is .None && in_there(g.old) {
+        in_load(mut g, c, g.old, "State loaded", "This state is from another version or game")
+        return
+    }
+    g.slot = n
+    if !in_there(in_slot_file(g.base, n)) {
+        g.says.push("Slot $n is empty")
+        return
+    }
+    in_load(mut g, c, in_slot_file(g.base, n), "Loaded slot $n", "The state in slot $n is from another version or game")
+}
+/// Loads the only state there was before there were slots.
+pub fn in_load_old(mut g: InPlay, c: Cpu) needs { std.Unsafe, Host, Pool } { in_load(mut g, c, g.old, "State loaded", "There is no such state, or it is from another version") }
+/// Loads a state, keeping what was before. One that fails half way leaves nothing to go on with, so that goes back at once.
+fn in_load(mut g: InPlay, c: Cpu, file: str, good: str, bad: str) needs { std.Unsafe, Host, Pool } {
+    let b = read_file(file)
+    if b.len() == 0 {
+        g.says.push(bad.clone())
+        return
+    }
+    let before = save_state(c)
+    if load_state(c, b) {
+        g.undo = move before
+        g.says.push(good.clone())
+    } else {
+        let _ = load_state(c, before)
+        g.says.push(bad.clone())
+    }
+}
+
+/// Call when the player leaves, for good or not: saves the state if that is wanted and something happened since.
+pub fn in_leave(mut g: InPlay, c: Cpu) needs { std.Unsafe, Host, Pool } {
+    if !g.moved || !in_on(g.cf, "App.StateOnExit") { return }
+    if in_save_as(c, "${g.base}.auto") { g.moved = false }
+}
+/// Call once the game is in and before it runs: goes on where the player left, if that is wanted.
+pub fn in_resume(mut g: InPlay, c: Cpu) needs { std.Unsafe, Host, Pool } {
+    if !in_on(g.cf, "App.ResumeOnStart") || !in_on(g.cf, "App.StateOnExit") || !in_there("${g.base}.auto") { return }
+    in_load(mut g, c, "${g.base}.auto", "Resumed", "The state from last time can't be used")
+    g.undo = []
+}
+
+/// What the console shows as a BMP file of `w` by `h`. Nothing on the screen changes.
+@overflow(wrap)
+pub fn in_picture(c: Cpu, w: u32, h: u32) -> Vec<u8> needs { std.Unsafe, Host, Pool } {
+    if gl_alone(c) {
+        let layer = in_layer(c, 0)
+        let uses = in_no_window(c, 0)
+        let there = gl_present(c, w.to_i32(), h.to_i32())
+        let out = if there { gl_shot(c, w, h) } else { [] }
+        let _ = in_layer(c, layer)
+        let _ = in_no_window(c, uses)
+        if out.len() != 0 { return out }
+    }
+    let out: Vec<u8> = [66, 77]
+    for v in [w * h * 4 + 54, 0, 54, 40, w, h, 0x0020_0001, 0, w * h * 4, 0, 0, 0, 0] { le32(mut out, v) }
+    let (at, wide, high, stride) = display(c)
+    let blank = wide == 0 || high == 0 || at + stride * high > RAM_SIZE
+    for y in 0..h { for x in 0..w {
+        if blank {
+            le32(mut out, 0xFF00_0000)
+            continue
+        }
+        let col = x * wide / w
+        let p = c.mem + (at + (h - 1 - y) * high / h * stride + col / 2 * 4).to_u64()
+        let luma = 298 * (ld8(p + (col % 2 * 2).to_u64()).to_i32() - 16)
+        let u = ld8(p + 1).to_i32() - 128
+        let v = ld8(p + 3).to_i32() - 128
+        let red = std.num.clamp(luma + 409 * v + 128 >> 8, 0, 255).to_u32()
+        let green = std.num.clamp(luma - 100 * u - 208 * v + 128 >> 8, 0, 255).to_u32()
+        let blue = std.num.clamp(luma + 516 * u + 128 >> 8, 0, 255).to_u32()
+        le32(mut out, 0xFF00_0000 | red << 16 | green << 8 | blue)
+    } }
+    out
+}
+/// Writes a picture of the screen to a file of its own in the folder `screenshots`.
+pub fn in_shot(mut g: InPlay, c: Cpu, w: u32, h: u32) needs { std.Unsafe, Host, Pool } {
+    let dir = "${g.cf.dir}/screenshots"
+    let _ = Host.make_dir(std.bytes.of_str(dir))
+    let n: u32 = 1
+    let base = "$dir/${if g.cf.id == "" { "program" } else { g.cf.id.clone() }}"
+    while in_there("$base-$n.bmp") { n += 1 }
+    let ok = Host.file_write(std.bytes.of_str("$base-$n.bmp"), in_picture(c, w, h)) != 0
+    g.says.push(if ok { "Picture written to $base-$n.bmp" } else { "Could not write the picture" })
+}
+/// Vulkan's pictures can't be read while it has a window, so with 0 it lets go of that until the app gives it again. A window
+/// that only stands in for one comes by itself, so that is put off until this is called with the answer.
+fn in_no_window(c: Cpu, uses: u32) -> u32 needs { std.Unsafe, Pool } {
+    let g = get64(c, GL_AT)
+    let v = ld64(g + GL_VK)
+    if v == 0 { return 0 }
+    let old = ld32(v + VKO_USES)
+    if uses == 0 { vk_or_window(g, 0) }
+    st32(v + VKO_USES, if uses == 0 { old & ~VKU_HEADLESS } else { uses })
+    old
+}
+/// Metal only lets a window's pictures be read if it is told before they are made. With 0, tells it and returns the
+/// window's layer; with that, takes it back.
+fn in_layer(c: Cpu, layer: u64) -> u64 needs { std.Unsafe, Pool } {
+    if std.os.target() is .MacOs {
+        let g = get64(c, GL_AT)
+        if mtl_on(g) {
+            let at = ld64(ld64(g + GL_METAL) + MT_LAYER)
+            if at != 0 { mtl_to_layer(c, at, layer == 0) }
+            return at
+        }
+    }
+    0
+}

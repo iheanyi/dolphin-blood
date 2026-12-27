@@ -1,0 +1,91 @@
+/// Settings that make the hardware renderer's pictures nicer than the console's, after those Dolphin has.
+/// All of them are 0 unless asked for, and 0 is what the console does.
+namespace gekko
+
+const GL_SETS: u64 = 0x340 // u32 x 24, in the hardware renderer's block
+const GL_SHARPEST: u64 = 0x330 // the most GLS_SHARP this GPU can do
+
+pub const GLS_FILTER: u32 = 0 // 0 as the game says, 1 nearest, 2 linear
+pub const GLS_SHARP: u32 = 1 // anisotropic filtering: 1, 2, 3 or 4 for up to 2, 4, 8 or 16 samples
+pub const GLS_ASPECT: u32 = 2 // shape of the picture: 0 4:3, 1 what the game seems made for, 2 16:9, 3 the window's
+pub const GLS_WIDE: u32 = 3 // 1 to show more of the world where the picture is wider than the game's, not stretch it
+
+@inline(always) @overflow(wrap) fn gl_setting(g: u64, which: u32) -> u32 needs { std.Unsafe } { ld32(g + GL_SETS + which.to_u64() * 4) }
+
+/// Changes a setting, from what is drawn next on. Only for the thread that runs the game, after `gl_start`;
+/// without the hardware renderer it does nothing.
+@overflow(wrap)
+pub fn gl_set(c: Cpu, which: u32, value: u32) needs { std.Unsafe } {
+    let g = get64(c, GL_AT)
+    if g == 0 || which >= 24 || gl_setting(g, which) == value { return }
+    st32(g + GL_SETS + which.to_u64() * 4, value)
+    gx_dirty(c)
+}
+
+/// The setting and value a command line option stands for, if it is one of these.
+pub fn gl_option(name: str, value: str) -> Option<(u32, u32)> {
+    match name {
+        "--filter" => .Some((GLS_FILTER, match value {
+            "nearest" => 1u32,
+            "linear" => 2,
+            _ => 0,
+        })),
+        "--anisotropy" => .Some((GLS_SHARP, match value {
+            "2" => 1u32,
+            "4" => 2,
+            "8" => 3,
+            "16" => 4,
+            _ => 0,
+        })),
+        "--aspect" => .Some((GLS_ASPECT, match value {
+            "auto" => 1u32,
+            "16:9" => 2,
+            "stretch" => 3,
+            _ => 0,
+        })),
+        "--widescreen-hack" => .Some((GLS_WIDE, if value == "on" { 1 } else { 0 })),
+        _ => .None,
+    }
+}
+/// The same as a setting for `in_told`.
+pub fn gl_told(s: (u32, u32)) -> str {
+    match s.0 {
+        GLS_FILTER => "Video_Enhancements.ForceTextureFiltering=${s.1}",
+        GLS_SHARP => "Video_Enhancements.MaxAnisotropy=${s.1}",
+        GLS_ASPECT => "Video_Settings.AspectRatio=${[2u32, 0, 1, 3][s.1.to_u64()]}",
+        _ => "Video_Settings.wideScreenHack=${s.1}",
+    }
+}
+/// Hands on what the player set; before the game runs, and whenever that changed.
+pub fn gl_apply(c: Cpu, cf: InConfig) needs { std.Unsafe } {
+    gl_set(c, GLS_FILTER, in_number(cf, "Video_Enhancements.ForceTextureFiltering").to_u32())
+    gl_set(c, GLS_SHARP, in_number(cf, "Video_Enhancements.MaxAnisotropy").to_u32())
+    // Dolphin counts the shapes otherwise.
+    gl_set(c, GLS_ASPECT, [1u32, 2, 0, 3][in_number(cf, "Video_Settings.AspectRatio").to_u64()])
+    gl_set(c, GLS_WIDE, if in_on(cf, "Video_Settings.wideScreenHack") { 1 } else { 0 })
+}
+pub const GL_OPTIONS: str = "[--filter game|nearest|linear] [--anisotropy 1|2|4|8|16] [--aspect 4:3|auto|16:9|stretch] [--widescreen-hack on|off]"
+
+/// How unit `u` filters, as in the key: as the game says, changed by the settings where the game bears it. `can`
+/// is whether the hardware does the filtering. From `GetSamplerState` in Dolphin's TextureCacheBase.cpp.
+@overflow(wrap)
+fn gl_filter(c: Cpu, g: u64, u: u64, can: bool) -> u32 needs { std.Unsafe } {
+    let mode = ld32(u + T_MODE)
+    let near = mode >> 4 & 1
+    let far = mode >> 7 & 1
+    let mip = mode >> 5 & 3
+    // What the game never filters is mostly text and signs, which would end up beside their pixels.
+    // Nor may levels that are different pictures be taken from farther away.
+    let sharp = can && (near | far) != 0 && gl_sharp(g) != 0 && !(mip != 0 && pg_owns_mips(u))
+    let way = if sharp { 2 } else if pg_on(c, PG_FILTER) { gl_setting(g, GLS_FILTER) } else { 0 }
+    if way != 0 {
+        near = way - 1
+        far = near
+        if mip != 0 { mip = way }
+    }
+    let flat = if sharp || mip != 0 || near != far { 0 } else { 1 + near }
+    near << 4 | far << 5 | mip << 6 | flat << 10 | (if sharp { 0x2000 } else { 0 })
+}
+/// The largest power of two within `n`.
+fn gl_power(n: u32) -> u32 { if n == 0 { 0 } else { 31 - n.leading_zeros() } }
+@inline(always) fn gl_sharp(g: u64) -> u32 needs { std.Unsafe } { std.num.min(gl_setting(g, GLS_SHARP), ld32(g + GL_SHARPEST)) }

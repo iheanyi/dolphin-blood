@@ -8,20 +8,33 @@
 ///     $Name of the code
 ///
 /// and the same under [ActionReplay] and [ActionReplay_Enabled], where lines may also be encrypted, like
-/// `ABCD-1234-EFGH5` (`pe_ar.blood`). The front end keeps the `RtCheats` and calls `rt_cheats_run` once per field.
+/// `ABCD-1234-EFGH5` (`pe_ar.blood`), and under [OnFrame] for patches, with lines like 0x80001234:dword:0x60000000 and,
+/// to be written only over a certain value, :0x4182000C after that. The names under [.._Disabled] are off. The front
+/// end keeps the `RtCheats` and calls `rt_cheats_run` once per field.
 namespace gekko
 
 const RT_GECKO_AT: u32 = 0x8000_1800 // the handler, then the codes, up to RT_GECKO_END
 const RT_GECKO_END: u32 = 0x8000_3000
 const RT_GECKO_MARK: u32 = 0xD01F_1BAD
 
-pub struct RtCheat { name: str, gecko: bool, on: bool, lines: Vec<(u32, u32)> }
+/// Two `lines` for each of a patch: (address, bytes to write and 256 if only over a certain value), (what to write,
+/// over what).
+pub struct RtCheat { name: str, gecko: bool, patch: bool, on: bool, lines: Vec<(u32, u32)> }
 pub struct RtCheats { list: Vec<RtCheat>, installed: bool }
 
 /// Reads the codes in `text`, with those switched on that it says are.
-pub fn rt_cheats_read(text: str) -> RtCheats {
+pub fn rt_cheats_read(text: str) -> RtCheats { pg_codes("", text) }
+/// The codes of a game and then the player's, which can also switch the game's.
+pub fn pg_codes(game: str, text: str) -> RtCheats {
     let ch = RtCheats { list: [], installed: false }
-    let enabled: Vec<(str, bool)> = []
+    rt_cheats_add(mut ch, game)
+    rt_cheats_add(mut ch, text)
+    ch
+}
+const PG_KINDS: [str; 3] = ["OnFrame", "Gecko", "ActionReplay"]
+fn pg_kind(x: RtCheat) -> str { if x.patch { "OnFrame" } else if x.gecko { "Gecko" } else { "ActionReplay" } }
+fn rt_cheats_add(mut ch: RtCheats, text: str) {
+    let switched: Vec<(str, str, bool)> = [] // names, kinds
     let coded: Vec<u8> = []
     let section = ""
     for raw in text.split("\n") {
@@ -35,23 +48,46 @@ pub fn rt_cheats_read(text: str) -> RtCheats {
             section = l.clone()
             continue
         }
-        let gecko = section == "[Gecko]" || section == "[Gecko_Enabled]"
-        if section == "[Gecko]" || section == "[ActionReplay]" {
+        let gecko = section.starts_with("[Gecko")
+        let patch = section.starts_with("[OnFrame")
+        if section == "[Gecko]" || section == "[ActionReplay]" || section == "[OnFrame]" {
             if l.starts_with("$") || l.starts_with("+$") {
-                ch.list.push(RtCheat { name: rt_cheat_name(l, gecko), gecko, on: l.starts_with("+"), lines: [] })
+                ch.list.push(RtCheat { name: rt_cheat_name(l, gecko), gecko, patch, on: l.starts_with("+"), lines: [] })
+            } else if patch && ch.list.len() != 0 {
+                pg_patch_line(mut ch.list[ch.list.len() - 1].lines, l)
             } else if ch.list.len() != 0 {
                 let w: Vec<str> = []
                 for p in l.split(" ") { if p.len() != 0 { w.push(p.clone()) } }
                 if w.len() >= 2 && w[0].len() == 8 && w[1].len() == 8 { ch.list[ch.list.len() - 1].lines.push((base16(w[0]), base16(w[1]))) }
                 if !gecko { for b in pe_ar_coded(l) { coded.push(b) } }
             }
-        } else if (section == "[Gecko_Enabled]" || section == "[ActionReplay_Enabled]") && l.starts_with("$") {
-            enabled.push((rt_cheat_name(l, gecko), gecko))
+        } else if l.starts_with("$") {
+            for kind in PG_KINDS {
+                if section == "[${kind}_Enabled]" { switched.push((rt_cheat_name(l, gecko), kind.clone(), true)) }
+                if section == "[${kind}_Disabled]" { switched.push((rt_cheat_name(l, gecko), kind.clone(), false)) }
+            }
         }
     }
     pe_cheat_decoded(mut ch, coded)
-    for e in enabled { for k in 0..ch.list.len() { if ch.list[k].name == e.0 && ch.list[k].gecko == e.1 { ch.list[k].on = true } } }
-    ch
+    for on in [true, false] { for e in switched { for k in 0..ch.list.len() {
+        if e.2 == on && ch.list[k].name == e.0 && pg_kind(ch.list[k]) == e.1 { ch.list[k].on = on }
+    } } }
+}
+/// Reads address:size:value or address:size:value:over. With an equals sign, Dolphin takes the line for a setting.
+fn pg_patch_line(mut lines: Vec<(u32, u32)>, l: str) {
+    let w: Vec<str> = []
+    for a in l.split(":") { w.push(a.trim().clone()) }
+    if w.len() < 3 || l.contains("=") { return }
+    let n: u32 = if w[1] == "byte" { 1 } else if w[1] == "word" { 2 } else if w[1] == "dword" { 4 } else { return }
+    lines.push((pg_patch_number(w[0]), if w.len() > 3 { n | 256 } else { n }))
+    lines.push((pg_patch_number(w[2]), if w.len() > 3 { pg_patch_number(w[3]) } else { 0 }))
+}
+@overflow(wrap)
+fn pg_patch_number(s: str) -> u32 {
+    if s.starts_with("0x") || s.starts_with("0X") { return base16(s[2..]) }
+    let v: u32 = 0
+    for b in std.bytes.of_str(s) { v = v * 10 + (b.to_u32() - 48) }
+    v
 }
 /// Adds the encrypted lines of the last code to it, after any plain ones. A code that was mistyped stays empty.
 fn pe_cheat_decoded(mut ch: RtCheats, coded: Vec<u8>) {
@@ -103,11 +139,26 @@ fn rt_cheat_changed(c: Cpu, a: u32) needs { std.Unsafe } { if ld8(mmu_line(c, a 
 
 /// Runs the codes that are on. Between slices only.
 pub fn rt_cheats_run(c: Cpu, mut ch: RtCheats) needs { std.Unsafe, Host, Pool } {
+    pg_patches_run(c, ch)
     let any = false
-    for x in ch.list { if x.on && x.lines.len() != 0 { any = true } }
+    for x in ch.list { if x.on && !x.patch && x.lines.len() != 0 { any = true } }
     if !any || stopped(c) || !rt_cheat_moment(c) { return }
-    for k in 0..ch.list.len() { if ch.list[k].on && !ch.list[k].gecko && !rt_replay_run(c, ch, k) { ch.list[k].on = false } }
+    for k in 0..ch.list.len() { if ch.list[k].on && !ch.list[k].gecko && !ch.list[k].patch && !rt_replay_run(c, ch, k) { ch.list[k].on = false } }
     rt_gecko_run(c, mut ch)
+}
+
+/// Writes the patches that are on. They only touch memory, so any moment is good, the start of the game too.
+fn pg_patches_run(c: Cpu, ch: RtCheats) needs { std.Unsafe } {
+    for x in ch.list {
+        if !x.on || !x.patch { continue }
+        for i in 0..x.lines.len() / 2 {
+            let (a, how) = x.lines[i * 2]
+            let (v, over) = x.lines[i * 2 + 1]
+            let n = how & 255
+            let mask: u32 = if n == 4 { 0xFFFF_FFFF } else { (1u32 << n * 8) - 1 }
+            if how < 256 || rt_cheat_get(c, a, n) == (over & mask) { rt_cheat_put(c, a, n, v) }
+        }
+    }
 }
 
 /// Gets the game out of an exception handler, if it is in one: codes need its normal address translation and

@@ -144,6 +144,7 @@ pub extern service Pool {
     @target(os: "macos") @objc("setMipFilter:") fn mtl_set_mip(o: MtlId, v: u64)
     @target(os: "macos") @objc("setLodMinClamp:") fn mtl_set_least(o: MtlId, v: f32)
     @target(os: "macos") @objc("setLodMaxClamp:") fn mtl_set_most(o: MtlId, v: f32)
+    @target(os: "macos") @objc("setMaxAnisotropy:") fn mtl_set_taps(o: MtlId, v: u64)
     @target(os: "macos") @objc("newSamplerStateWithDescriptor:") fn mtl_new_sampler(o: MtlId, d: u64) -> u64
     @target(os: "macos") @objc("setDepthCompareFunction:") fn mtl_set_compare(o: MtlId, v: u64)
     @target(os: "macos") @objc("setDepthWriteEnabled:") fn mtl_set_depth_write(o: MtlId, on: bool)

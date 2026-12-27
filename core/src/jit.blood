@@ -377,7 +377,6 @@ fn sync_fpr(mut j: Jit, r: u32) needs { std.Unsafe } {
 @overflow(wrap)
 fn fallback(mut j: Jit, pc: u32, i: u32, after: u8) needs { std.Unsafe } {
     let fpu = uses_fpu(i)
-    let forms = j.forms
     if fpu {
         sync_fpr(mut j, i >> 21 & 31)
         if i >> 26 == 4 || i >> 26 == 59 || i >> 26 == 63 {
@@ -390,11 +389,7 @@ fn fallback(mut j: Jit, pc: u32, i: u32, after: u8) needs { std.Unsafe } {
     imm(mut j, 1, i)
     go(mut j, a64.BL, j.s_interp)
     j.flags = NOREG
-    if !j.ending && may_raise(j, i) {
-        e(mut j, a64.ldr(0, ST, O_EXC))
-        let site = hole(mut j, a64.cbnz(0))
-        j.far.push(.Leave { site, n: (pc - j.first) / 4 + 1, forms })
-    }
+    if after != FP { leave_raised(mut j, pc, i) }
     if fpu && HF[(i >> 21 & 31).to_u64()] != NOREG && writes_fpr(i) {
         let k = (i >> 21 & 31).to_u64()
         let h = HF[k]
@@ -412,11 +407,21 @@ fn fallback(mut j: Jit, pc: u32, i: u32, after: u8) needs { std.Unsafe } {
         }
         j.forms[k] = after
     }
+    // Some write their result and then raise. Read back in full, one that isn't written stays as it was.
+    if after == FP { leave_raised(mut j, pc, i) }
+}
+/// Leaves the block if the interpreter raised an exception.
+@overflow(wrap)
+fn leave_raised(mut j: Jit, pc: u32, i: u32) needs { std.Unsafe } {
+    if j.ending || !may_raise(j, i) { return }
+    e(mut j, a64.ldr(0, ST, O_EXC))
+    let site = hole(mut j, a64.cbnz(0))
+    j.far.push(.Leave { site, n: (pc - j.first) / 4 + 1, forms: j.forms })
 }
 /// Whether the interpreter may raise an exception for an instruction that isn't known to end the block.
-fn may_raise(j: Jit, i: u32) -> bool {
+fn may_raise(j: Jit, i: u32) -> bool needs { std.Unsafe } {
     let op = i >> 26
-    op != 19 && op != 23 && op != 59 && (j.mmu || op < 32 || op == 63)
+    op != 19 && op != 23 && op != 59 && (j.mmu || op < 32 || op == 63) || pg_divides(j.c, i)
 }
 fn writes_fpr(i: u32) -> bool {
     let op = i >> 26
@@ -1676,6 +1681,10 @@ fn emit(mut j: Jit, pc: u32, i: u32, n: u32) -> bool needs { std.Unsafe } {
         j.far.push(.Raise { site, pc, inst: i, n, forms: j.forms })
         j.fpu_ok = true
     }
+    if pg_divides(j.c, i) {
+        fallback(mut j, pc, i, FP)
+        return false
+    }
     match op {
         7 => {
             let x = src(mut j, ra, 0)
@@ -1897,12 +1906,12 @@ fn emit(mut j: Jit, pc: u32, i: u32, n: u32) -> bool needs { std.Unsafe } {
         }
         48 | 49 | 50 | 51 | 52 | 53 | 54 | 55 => float_access(mut j, pc, i, op - 48 >> 1, false, (op & 1) != 0),
         56 | 57 | 60 | 61 => quant_access(mut j, pc, i, n),
-        4 => if !paired(mut j, pc, i) { fallback(mut j, pc, i, result_form(i)) },
-        59 => if !scalar_arith(mut j, pc, i, true) { fallback(mut j, pc, i, result_form(i)) },
+        4 => if paired(mut j, pc, i) { pg_note(mut j, i) } else { fallback(mut j, pc, i, result_form(i)) },
+        59 => if scalar_arith(mut j, pc, i, true) { pg_note(mut j, i) } else { fallback(mut j, pc, i, result_form(i)) },
         63 => {
             let x5 = i >> 1 & 31
             let ok = if x5 >= 18 { scalar_arith(mut j, pc, i, false) } else { scalar_misc(mut j, i) }
-            if !ok { fallback(mut j, pc, i, result_form(i)) }
+            if ok { pg_note(mut j, i) } else { fallback(mut j, pc, i, result_form(i)) }
         }
         23 => {
             let s = src(mut j, rd, 0)
