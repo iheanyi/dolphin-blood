@@ -6,10 +6,15 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.Surface;
 import java.io.File;
+import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.IntBuffer;
+import java.nio.channels.FileChannel;
 import java.util.Arrays;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
 
 /** What the library needs of the activity, without a screen. */
 class GameActivity {
@@ -198,13 +203,84 @@ class Check {
         g.stop();
     }
 
+    // What include/aaudio.c shows, in its order.
+    static final int OPENED = 0, CLOSED = 1, STATE = 2, ASKED = 3, PLAYED = 4, SOUNDING = 5, STARTS = 6, REFUSED = 7, SIZE = 8, UNPLUG = 9, LATE = 10;
+    static final int STARTED = 4, PAUSED = 6;
+    static IntBuffer out;
+    static void waits(String what, BooleanSupplier until) throws InterruptedException {
+        for (int k = 0; k < 600 && !until.getAsBoolean(); k++) Thread.sleep(50);
+        expect(what, until.getAsBoolean(), true);
+    }
+    /** Whether more than silence is played from now on. The music rests for a quarter of a second at most. */
+    static void sounds(String what, boolean want) throws InterruptedException {
+        if (want) {
+            int from = out.get(SOUNDING);
+            waits(what, () -> out.get(SOUNDING) > from + 4000);
+            return;
+        }
+        // What was on its way goes first.
+        Thread.sleep(500);
+        int from = out.get(SOUNDING), played = out.get(PLAYED);
+        waits(what + ", the output goes on", () -> out.get(PLAYED) > played + 44100);
+        expect(what, out.get(SOUNDING) - from, 0);
+    }
+    static void set(GameActivity g, String name, String value) {
+        Core.set(c, "", name, value, false);
+        g.keys(1L << 59, 0);
+    }
+    static void sound(String path, String file) throws Exception {
+        try (RandomAccessFile f = new RandomAccessFile(file, "rw")) {
+            out = f.getChannel().map(FileChannel.MapMode.READ_WRITE, 0, 64).order(ByteOrder.LITTLE_ENDIAN).asIntBuffer();
+        }
+        GameActivity g = new GameActivity();
+        g.surface(new Surface());
+        g.start(path, Core.folder(c), "game.dol");
+        sounds("music", true);
+        expect("what the output is asked for", out.get(ASKED) + " " + out.get(OPENED) + " " + out.get(SIZE), "1 1 384");
+        set(g, "DSP.Muted", "True"); sounds("muted", false);
+        set(g, "DSP.Muted", "False"); sounds("no longer muted", true);
+        set(g, "DSP.Volume", "0"); sounds("no volume", false);
+        set(g, "DSP.Volume", "100"); sounds("volume", true);
+        // The hotkey only stops the game, a menu the output, too.
+        g.keys(1L << 1, 0); says(g, "Paused"); sounds("stopped", false);
+        g.keys(1L << 1, 0); says(g, "Running"); sounds("running again", true);
+        g.pause(true);
+        waits("a menu rests the output", () -> out.get(STATE) == PAUSED);
+        int played = out.get(PLAYED);
+        // Something asked for in the menu doesn't wake it.
+        g.keys(1L << 20, 0); says(g, "Slot 2 is empty");
+        Thread.sleep(500);
+        expect("nothing is played meanwhile", out.get(PLAYED) - played, 0);
+        g.pause(false);
+        sounds("after the menu", true);
+        // Going on before the output has come to rest: it refuses, and has to be asked again.
+        int refused = out.get(REFUSED);
+        for (int k = 0; k < 50 && out.get(REFUSED) == refused; k++) {
+            waits("playing", () -> out.get(STATE) == STARTED);
+            g.pause(true);
+            for (int n = 0; n < 10000 && out.get(STATE) == STARTED; n++) Thread.sleep(0, 100000);
+            g.pause(false);
+            Thread.sleep(100);
+        }
+        expect("refused", out.get(REFUSED) > refused, true);
+        sounds("after a short menu", true);
+        out.put(LATE, 1);
+        waits("more is kept after it ran dry", () -> out.get(SIZE) == 576);
+        out.put(LATE, 0);
+        out.put(UNPLUG, 1);
+        waits("another output", () -> out.get(OPENED) == 2 && out.get(CLOSED) == 1);
+        sounds("on the other output", true);
+        g.stop();
+        waits("closed", () -> out.get(CLOSED) == 2);
+    }
+
     public static void main(String[] a) throws Exception {
         File files = new File(a[1]);
         c = new Context(files);
         new File(Core.folder(c)).mkdirs();
         // A process plays one game, as in the app.
         Core.set(c, "", "App.Renderer", a[2], false);
-        if (a.length > 3) resume(a[0]); else { controls(); game(a[0], !a[2].equals("software")); }
+        if (a.length > 4) sound(a[0], a[4]); else if (a.length > 3) resume(a[0]); else { controls(); game(a[0], !a[2].equals("software")); }
         System.out.println(bad == 0 ? "ok: " + good + " things" : bad + " wrong");
         System.exit(bad == 0 ? 0 : 1);
     }
