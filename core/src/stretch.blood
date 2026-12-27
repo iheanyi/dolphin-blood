@@ -19,7 +19,8 @@ const AU_DIVIDEND: f64 = 108000000.0
 // Settings, u32 each, for `au_set`.
 pub const AU_VOLUME: u64 = 0 // 0 to 100
 pub const AU_MUTED: u64 = 4
-pub const AU_BUFFER: u64 = 8 // milliseconds of sound to keep waiting, 16 to 512
+/// Milliseconds of sound to keep waiting, 16 to 512. The apps hand over a field at a time, so less than 40 crackles.
+pub const AU_BUFFER: u64 = 8
 pub const AU_FILL: u64 = 12 // whether to repeat sound when the machine is too slow
 pub const AU_PITCH: u64 = 16 // whether to keep the pitch when a speed limit other than 100% is set
 pub const AU_HUSH: u64 = 20 // whether to be silent while AU_FAST is on
@@ -310,6 +311,9 @@ pub fn au_report(a: Au) -> str needs { std.Unsafe } {
     }
     "sound: ${n[0]} gaps filled, ${n[1]} skips, ${n[2]} grains lost"
 }
+
+/// Writes that to the log now and then. Call after each field.
+pub fn au_log(a: Au, c: Cpu) needs { std.Unsafe, Host } { if get(c, H_FRAMES) % 300 == 0 { log_line(au_report(a)) } }
 
 /// Keeps what is played, for `au_taken`.
 pub fn au_record(a: Au) needs { std.Unsafe, Host } { if a.at != 0 { st64(a.at + AU_TAP, Host.zeroed(A_CAP.to_u64() * 4)) } }
