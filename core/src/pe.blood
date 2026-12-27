@@ -146,9 +146,10 @@ pub fn pe_start(c: Cpu, saves: str) -> str needs { std.Unsafe, Host, Pool } {
 }
 
 /// What `name` is set to in the apps, as `pe_start` reads it; "" if it isn't set.
-pub fn pe_chosen(saves: str, name: str) -> str needs { std.Unsafe, Host } {
+pub fn pe_chosen(saves: str, name: str) -> str needs { std.Unsafe, Host } { pe_line_of(std.text.from_utf8_lossy(read_file("$saves/devices.txt")), name) }
+fn pe_line_of(text: str, name: str) -> str {
     let out = ""
-    for raw in std.text.from_utf8_lossy(read_file("$saves/devices.txt")).split("\n") {
+    for raw in text.split("\n") {
         let parts = raw.split("=")
         if parts.len() > 1 && parts[0].trim() == name { out = raw[parts[0].len() + 1..].trim().clone() }
     }
@@ -156,10 +157,11 @@ pub fn pe_chosen(saves: str, name: str) -> str needs { std.Unsafe, Host } {
 }
 /// Sets it, from the next start of a game on; "" goes back to what is there without a setting.
 pub fn pe_choose(saves: str, name: str, value: str) -> bool needs { std.Unsafe, Host } {
+    let file = std.bytes.of_str("$saves/devices.txt")
+    Host.file_write(file, std.bytes.of_str(pe_with_line(std.text.from_utf8_lossy(read_file("$saves/devices.txt")), name, value))) != 0
+}
+fn pe_with_line(text: str, name: str, value: str) -> str {
     let out = ""
-    for raw in std.text.from_utf8_lossy(read_file("$saves/devices.txt")).split("\n") {
-        if raw.trim() != "" && raw.split("=")[0].trim() != name { out = "$out$raw\n" }
-    }
-    if value != "" { out = "$out$name = $value\n" }
-    Host.file_write(std.bytes.of_str("$saves/devices.txt"), std.bytes.of_str(out)) != 0
+    for raw in text.split("\n") { if raw.trim() != "" && raw.split("=")[0].trim() != name { out = "$out$raw\n" } }
+    if value == "" { out } else { "$out$name = $value\n" }
 }

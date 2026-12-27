@@ -38,6 +38,14 @@ class Core {
         return b == null ? null : new String(b, StandardCharsets.UTF_8);
     }
 
+    /** What is plugged in at `name` (port1 to port4, slot-a, slot-b, serial1, serial2), as `pe_set` in pe.blood has it; "" without a setting. */
+    static String device(Context c, String name) {
+        byte[] b = call(7, folder(c), name.getBytes(StandardCharsets.UTF_8), 0);
+        return b == null ? "" : new String(b, StandardCharsets.UTF_8);
+    }
+    /** Plugs in something else, from the next start of a game on. */
+    static boolean setDevice(Context c, String name, String value) { return call(8, folder(c), (name + "=" + value).getBytes(StandardCharsets.UTF_8), 0) != null; }
+
     static String folder(Context c) { return c.getFilesDir() + "/saves"; }
     private static String[] lines(byte[] b) { return b == null ? new String[0] : new String(b, StandardCharsets.UTF_8).split("\n"); }
 }

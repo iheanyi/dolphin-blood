@@ -148,6 +148,11 @@ fn app_card_copy(path: str, most: u64) -> (u64, u64) needs { std.Unsafe, Host } 
 pub fn app_saves(dir: str) -> Vec<AppSave> needs { std.Unsafe, Host } {
     let out: Vec<AppSave> = []
     for slot in ["a", "b"] { for kind in ["", ".251", ".59", ".jp", ".jp.251", ".jp.59"] {
+        let folder = pe_saves_folder(dir, slot)
+        if folder != "" {
+            if kind == "" { pe_folder_saves(folder, mut out) }
+            continue
+        }
         let card = "$dir/card-$slot$kind.raw"
         let (p, n) = app_card_copy(card, 0xA000)
         if p == 0 { continue }
@@ -168,6 +173,7 @@ pub fn app_saves(dir: str) -> Vec<AppSave> needs { std.Unsafe, Host } {
 }
 /// A save as a GCI file; empty if the card is damaged there.
 pub fn app_save_get(s: AppSave) -> Vec<u8> needs { std.Unsafe, Host } {
+    if s.at == PF_FILE { return read_file(s.card) }
     let (p, n) = app_card_copy(s.card, 0x100_0000)
     if p == 0 { return [] }
     let out = rt_save_export(p, n, s.at)
@@ -180,6 +186,8 @@ pub fn app_save_get(s: AppSave) -> Vec<u8> needs { std.Unsafe, Host } {
 pub fn app_save_add(dir: str, gci: [u8]) -> str needs { std.Unsafe, Host } {
     if gci.len() < 64 || gci.len() != 64 + (gci[0x38].to_u64() << 8 | gci[0x39].to_u64()) * 0x2000 || gci.len() == 64 { return "This is not a .gci save" }
     let _ = Host.make_dir(std.bytes.of_str(dir))
+    let folder = pe_saves_folder(dir, "a")
+    if folder != "" { return pe_folder_add(folder, "$dir/card-a.raw", gci) }
     let c = Cpu { st: Host.zeroed(STATE_SIZE), mem: 0 }
     if c.st == 0 { return "Out of memory" }
     load_sram(c, read_file("$dir/sram.raw"))
