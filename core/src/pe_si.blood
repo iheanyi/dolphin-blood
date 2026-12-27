@@ -289,9 +289,10 @@ fn pe_gba_command(c: Cpu, k: u32) -> i32 needs { std.Unsafe, Pool } {
         0x14 => 5,
         _ => 1,
     }
-    // One that answered before gets a second to do it again.
+    // One that answered before gets a second to do it again. Dolphin doesn't wait for the others, so theirs only
+    // counts if this computer is slow enough; a few milliseconds let the first answer arrive.
     let alive = pe_word(PE_ALIVE, k)
-    if pe_hear(line.to_i32() - 1, most, if get(c, alive) != 0 { 1000 } else { 0 }) is .Some(b) {
+    if pe_hear(line.to_i32() - 1, most, if get(c, alive) != 0 { 1000 } else { 5 }) is .Some(b) {
         put(c, alive, if b.len() != 0 { 1 } else { 0 })
         if b.len() == 0 { return -1 }
         // Dolphin always writes five bytes, zeros after what came.

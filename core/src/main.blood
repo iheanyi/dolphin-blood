@@ -583,6 +583,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             } }
             gpu_finish(c)
             if hash { std.sys.Stdio.eprintln("gpu draws ${get(c, G_DRAWS)} pixels ${get(c, G_PERF + 16)}") }
+            if hash && gl_on(c) { std.sys.Stdio.eprintln(gl_report(c)) }
             if hash { std.sys.Stdio.eprintln("state ${state_hash(c)}") }
             if vk_close(c) != 0 {
                 std.sys.Stdio.eprintln("Vulkan's validation layers complained")

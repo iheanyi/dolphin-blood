@@ -418,6 +418,7 @@ fn decode(c: Cpu, p: u64, len: u32) -> u32 needs { std.Unsafe, Pool } {
 
 @overflow(wrap)
 fn load_xf(c: Cpu, addr: u32, n: u32, p: u64) needs { std.Unsafe } {
+    gl_moved(c)
     if addr < 0x400 || (addr < 0x600 && addr + n > 0x500) { put(c, SP_MATRICES, 0) }
     for k in 0..n {
         let a = addr + k

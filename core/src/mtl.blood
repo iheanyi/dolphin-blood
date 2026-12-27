@@ -9,7 +9,7 @@
 namespace gekko
 
 const GL_METAL: u64 = 80 // in the hardware renderer's block: host address of the block below, or 0 for OpenGL
-const MT_SIZE: u64 = 0x24_0000
+const MT_SIZE: u64 = 0x28_0000
 
 const MT_DEVICE: u64 = 0
 const MT_QUEUE: u64 = 8
@@ -53,6 +53,8 @@ const MT_GROUP: u64 = 0x150
 const MT_BOXED: u64 = 0x154 // the pass has marks
 const MT_RECT: u64 = 0x158 // i32 x 4: scissor
 const MT_SHIFT: u64 = 0x168 // f32 x 2: added to positions
+const MT_CULL: u64 = 0x174 // u32, as GLR_CULL
+const MT_NUMBERED: u64 = 0x178 // u32, the vertices' numbers have been sent
 const MT_TEXS: u64 = 0x180 // u64 x 8
 const MT_SAMPS: u64 = 0x1C0
 const MT_UNIFORMS: u64 = 0x200 // the last block sent, its first word is MT_SENT
@@ -157,7 +159,7 @@ fn mtl_open(g: u64, scale: u32, dir: [u8]) -> u32 needs { std.Unsafe, Host, Pool
     Pool.mtl_unpool(pool)
     if ld64(m + MT_COLOR) == 0 || ld64(m + MT_DEPTH) == 0 || ld64(m + MT_RINGP) == 0 || ld64(m + MT_BACKP) == 0 { return 0 }
     if dir.len() != 0 { mtl_remember(g, dir) }
-    GLC_FETCH | GLC_CLAMP | GLC_METAL
+    GLC_FETCH | GLC_CLAMP | GLC_METAL | GLC_HARD
 }
 
 fn mtl_scale(g: u64) -> u32 needs { std.Unsafe } { ld32(ld64(g + GL_METAL) + MT_SCALE) }
@@ -343,6 +345,7 @@ fn mtl_pass(m: u64, boxed: bool) -> MtlId needs { std.Unsafe, Pool } {
     Pool.mtl_clip(e, 1)
     Pool.mtl_vertex_buffer(e, ld64(m + MT_RING), 0, 0)
     Pool.mtl_vertex_bytes(e, m + MT_SHIFT, 8, 1)
+    Pool.mtl_vertex_buffer(e, ld64(m + MT_RING), 0, 2)
     Pool.mtl_fragment_buffer(e, ld64(m + MT_RING), 0, 0)
     e
 }
@@ -369,6 +372,12 @@ fn mtl_test(m: u64, e: MtlId, how: u32) needs { std.Unsafe, Pool } {
     if ld64(m + MT_TEST) == ld64(at) { return }
     st64(m + MT_TEST, ld64(at))
     Pool.mtl_set_test(e, ld64(at))
+}
+/// `how` is a record's GLR_CULL.
+fn mtl_cull(m: u64, e: MtlId, how: u32) needs { std.Unsafe, Pool } {
+    if ld32(m + MT_CULL) == how { return }
+    st32(m + MT_CULL, how)
+    Pool.mtl_set_cull(e, how.to_u64())
 }
 /// Limits drawing to a rectangle in the console's pixels. False if nothing is left of it.
 @overflow(wrap)
@@ -414,12 +423,17 @@ fn mtl_draw(g: u64, r: u64, vertices: u64, n: u32, bytes: u32) needs { std.Unsaf
     let group = gl_get(r, GLR_GROUP)
     if group != 0 && ld32(m + MT_COUNTED) >= MT_COUNT_ROOM - 1 { mtl_tally(m) }
     let l = gl_get(r, GLR_LAYOUT)
-    let stride = (12 + (l & 15) * 16 + (l >> 4 & 15) * 12).to_u64()
+    let hard = gl_get(r, GLR_HARD) != 0
+    let stride = ld32(g + GL_STRIDE).to_u64()
     let size = n.to_u64() * stride
+    // Of vertices the program transforms there are also indices and numbers.
+    let corners = if hard { ld32(g + GL_INDICES).to_u64() } else { 0 }
+    let numbers = if hard { ld32(g + GL_NUMBERS).to_u64() * 16 } else { 0 }
     // Finding room may end the pass, so that comes first.
-    let at = mtl_room(m, size + 256 + bytes.to_u64(), stride)
+    let at = mtl_room(m, size + corners * 2 + 1024 + numbers + bytes.to_u64(), stride)
     let to = (at + size + 255) / 256 * 256
-    blit(ld64(m + MT_RINGP) + at, vertices, size.to_u32())
+    let ring = ld64(m + MT_RINGP)
+    blit(ring + at, vertices, size.to_u32())
     let boxed = ld32(g + GL_BOXING) != 0
     let e = mtl_pass(m, boxed)
     let pipe = mtl_pipeline(m, prog, gl_get(r, GLR_MASK) & 3 | ld32(m + MT_BOXED) << 2)
@@ -436,9 +450,21 @@ fn mtl_draw(g: u64, r: u64, vertices: u64, n: u32, bytes: u32) needs { std.Unsaf
     if !same {
         st32(m + MT_SENT, 1)
         blit(m + MT_UNIFORMS, u, bytes)
-        blit(ld64(m + MT_RINGP) + to, u, bytes)
+        blit(ring + to, u, bytes)
         Pool.mtl_fragment_offset(e, to, 0)
     }
+    let index = (to + bytes.to_u64() + 255) / 256 * 256
+    if hard {
+        if ld32(g + GL_SEND) != 0 || ld32(m + MT_NUMBERED) == 0 {
+            st32(g + GL_SEND, 0)
+            st32(m + MT_NUMBERED, 1)
+            let there = (index + corners * 2 + 255) / 256 * 256
+            blit(ring + there, g + GL_VREC, numbers.to_u32())
+            Pool.mtl_vertex_offset(e, there, 2)
+        }
+        blit(ring + index, g + GL_INDEX, (corners * 2).to_u32())
+    }
+    mtl_cull(m, e, gl_get(r, GLR_CULL))
     for k in 0..8u64 {
         let image = gl_get(r, GLR_TEX + k * 2)
         if image == 0 { continue }
@@ -460,14 +486,15 @@ fn mtl_draw(g: u64, r: u64, vertices: u64, n: u32, bytes: u32) needs { std.Unsaf
     for k in 0..gl_get(r, GLR_RECTS).to_u64() {
         let q = first + k * 24
         if !mtl_scissor(m, e, ld32(q + 8).to_i32(), ld32(q + 12).to_i32(), ld32(q + 16).to_i32(), ld32(q + 20).to_i32()) { continue }
-        let dx = (ld32(first) - ld32(q)).to_i32().to_f32()
-        let dy = (ld32(first + 4) - ld32(q + 4)).to_i32().to_f32()
+        // Vertices from the processor are where the first rectangle has them.
+        let dx = ((if hard { 0 } else { ld32(first) }) - ld32(q)).to_i32().to_f32()
+        let dy = ((if hard { 0 } else { ld32(first + 4) }) - ld32(q + 4)).to_i32().to_f32()
         if ldf(m + MT_SHIFT) != dx || ldf(m + MT_SHIFT + 4) != dy {
             stf(m + MT_SHIFT, dx)
             stf(m + MT_SHIFT + 4, dy)
             Pool.mtl_vertex_bytes(e, m + MT_SHIFT, 8, 1)
         }
-        Pool.mtl_draw(e, 3, at / stride, n.to_u64())
+        if hard { Pool.mtl_draw_indexed(e, 3, corners, 0, ld64(m + MT_RING), index, 1, (at / stride).to_i64(), 0) } else { Pool.mtl_draw(e, 3, at / stride, n.to_u64()) }
     }
 }
 
@@ -547,6 +574,7 @@ fn mtl_compile(m: u64, text: [u8], to: u64) -> bool needs { std.Unsafe, Pool } {
     let o = mtl_id(Pool.mtl_new(Pool.mtl_class(c"MTLCompileOptions")))
     // The programs count on numbers being rounded as written.
     Pool.mtl_set_fast(o, false)
+    Pool.mtl_set_same(o, true)
     let source = mtl_string(text)
     let error = [0u64]
     let lib = Pool.mtl_new_library(mtl_at(m, MT_DEVICE), source, o.raw, mut error)
@@ -613,7 +641,7 @@ fn mtl_pipeline(m: u64, prog: u32, how: u32) -> u64 needs { std.Unsafe, Pool } {
 }
 /// The seed stands for the meaning of the key and has to change with it.
 fn mtl_entry_sum(e: u64) -> u64 needs { std.Unsafe } {
-    let h: u64 = 0x4D54_4C31
+    let h: u64 = 0x4D54_4C32
     for k in 0..MT_ENTRY_BYTES / 8 - 1 { h = stir(h, ld64(e + k * 8)) }
     h
 }
@@ -706,6 +734,7 @@ fn mtl_cover(m: u64, kind: u32, what: u32, x0: i32, y0: i32, x1: i32, y1: i32, s
     mtl_use(m, e, mtl_small(m, kind + (what & 3) + (if boxed { 4 } else { 0 })))
     mtl_test(m, e, if (what & 4) != 0 { 1 | 7 << 4 | 1 << 8 } else { 0 })
     mtl_count(m, e, 0)
+    mtl_cull(m, e, 0)
     if kind == MTP_LOAD { Pool.mtl_fragment_buffer(e, ld64(m + MT_RING), from, 3) }
     Pool.mtl_fragment_bytes(e, settings, 48, 2)
     Pool.mtl_draw(e, 3, 0, 3)

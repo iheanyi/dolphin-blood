@@ -123,7 +123,7 @@ fn play(path: str, saves: str, name: str) -> i32 needs { std.Unsafe, gekko.Host,
         let vulkan = gekko.in_text(cf, "Core.GFXBackend") == "Vulkan"
         let mode: u32 = (if renderer == "exact" { 0u32 } else { 6 }) | (if vulkan { 8 } else { 0 })
         let ready = gekko.gl_start(c, 0, scale, mode, std.bytes.of_str(programs))
-        if !ready && vulkan && gekko.gl_start(c, 0, scale, mode & 7, std.bytes.of_str(programs)) {
+        if !ready && vulkan && gekko.gl_start(c, 0, scale, mode & ~8u32, std.bytes.of_str(programs)) {
             Front.say(std.bytes.of_str("This device's Vulkan can't be used, so drawing with OpenGL"))
         } else if !ready { Front.say(std.bytes.of_str("This device's GPU can't be used, so drawing without it")) }
     }
