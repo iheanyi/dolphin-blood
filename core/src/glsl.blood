@@ -375,7 +375,7 @@ fn gl_inputs(mut b: std.bytes.Bytes, k: u64) needs { std.Unsafe } {
 
 @overflow(wrap)
 fn gl_fragment(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
-    if gl_get(k, GLK_UBER) != 0 { return ub_fragment(k) }
+    if gl_get(k, GLK_UBER) == UB_GENERAL { return ub_fragment(k) }
     let b = gl_text()
     let gen = gl_get(k, GLK_GEN)
     let ntex = gen & 15

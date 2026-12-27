@@ -503,6 +503,7 @@ pub fn gl_flush(c: Cpu) needs { std.Unsafe, Pool } {
     st32(g + GL_COUNT, 0)
     let r = g + GL_REC
     gl_ready(c, gl_get(r, GLR_SIX))
+    ub_poll(g)
     let first = ub_first(g, r)
     let from = if first { std.perf.now_ns() } else { 0 }
     mtl_via_draw(g, r, g + GL_VERTS, n, GLU_WORDS.to_u32() * 4)

@@ -26,6 +26,9 @@ pub extern service Pool {
     fn glx_file_size() -> u64 = "host_file_size";
     fn glx_unmap(p: u64, n: u64) -> i32 = "munmap";
     fn glx_save(path: [u8], bytes: u64, n: u64) -> i32 = "host_file_write";
+    fn ub_open(path: u64, how: std.ffi.CStr) -> u64 = "fopen";
+    fn ub_write(from: u64, size: u64, n: u64, file: u64) -> u64 = "fwrite";
+    fn ub_close(file: u64) -> i32 = "fclose";
     fn glx_save_bytes(path: [u8], bytes: [u8]) -> i32 = "host_file_write";
     @indirect fn glx_0(f: u64);
     @indirect fn glx_1(f: u64, a: u32);
@@ -164,6 +167,7 @@ pub extern service Pool {
 }
 pub extern service PoolSym {
     @c_symbol("gekko_work") fn work() -> std.ffi.CFn<fn(u64, u64, u32, u32)>;
+    @c_symbol("gekko_shaders") fn shaders() -> std.ffi.CFn<fn(u64, u64, u32, u32)>;
     @c_symbol("gekko_read") fn read() -> std.ffi.CFn<fn(u64, u64, u32, u32)>;
 }
 

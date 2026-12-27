@@ -157,7 +157,6 @@ fn mtl_open(g: u64, scale: u32, dir: [u8]) -> u32 needs { std.Unsafe, Host, Pool
     st32(m + MT_CLEAR, 1)
     Pool.mtl_unpool(pool)
     if ld64(m + MT_COLOR) == 0 || ld64(m + MT_DEPTH) == 0 || ld64(m + MT_RINGP) == 0 || ld64(m + MT_BACKP) == 0 { return 0 }
-    if dir.len() != 0 { mtl_remember(g, dir) }
     GLC_FETCH | GLC_CLAMP | GLC_METAL
 }
 
@@ -591,6 +590,7 @@ fn mtl_program(g: u64, k: u64) -> u32 needs { std.Unsafe, Pool } {
         }
     }
     blit(m + MT_KEYS + (n - 1).to_u64() * GLK_WORDS * 4, k, GLK_WORDS.to_u32() * 4)
+    if mtl_handed(g, m + MT_FUNCS + (n - 1).to_u64() * 16) { return n }
     let text = mtl_vertex(k)
     text.push_bytes(gl_fragment(k).view_of())
     if mtl_compile(m, text.view_of(), m + MT_FUNCS + (n - 1).to_u64() * 16) { n } else { 0 }

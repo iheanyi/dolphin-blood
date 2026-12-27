@@ -1,0 +1,393 @@
+/// Makes programs on other threads, after Dolphin's AsyncShaderCompiler, and keeps a list for each game of the
+/// ones it used, which are made again when it starts. The machine's thread asks and takes over what was made;
+/// only it touches the renderer's tables. With OpenGL each thread has a context that shares its programs with
+/// the machine's, and draws once with every program because some drivers finish their work only then.
+namespace gekko
+
+/// Starts making programs elsewhere: `mode` is one of UBM_..., `threads` how many to use, or 0 to have that
+/// decided, or NONE for none. This game's list is kept in `dir`, unless that is empty. Call after `gl_start`,
+/// when the game is loaded.
+@overflow(wrap)
+pub fn ub_start(c: Cpu, mode: u32, threads: u32, dir: [u8]) needs { std.Unsafe, Host, Pool, PoolSym } {
+    let g = get64(c, GL_AT)
+    if g == 0 || ld64(g + GL_UB) == 0 { return }
+    let u = ld64(g + GL_UB)
+    ub_choose(c, mode)
+    let metal = mtl_on(g)
+    if mode == UBM_WAIT && dir.len() == 0 { return }
+    // As many as Dolphin has for this. OpenGL's drivers mostly take one at a time anyway.
+    let most = if metal { UB_CREW } else { 1 }
+    let count = if threads == NONE { 0 } else if threads != 0 { std.num.min(threads, most) } else { std.num.clamp(Pool.cpus().to_i32() - 3, 1, most.to_i32()).to_u32() }
+    if !metal && count != 0 && !ub_context(g, u) { count = 0 }
+    if count != 0 && Pool.start(std.ffi.CFn.raw(PoolSym.shaders()), g, 0, count) != 0 { st32(u + UB_THREADS, count) }
+    if ld32(u + UB_THREADS) == 0 { return }
+    if mode != UBM_WAIT && mode != UBM_SKIP { ub_prepare(g, u) }
+    if dir.len() != 0 && dir.len() < 1000 { ub_recall(c, g, u, std.text.from_utf8_lossy(dir)) }
+}
+/// Lets the threads finish what they are at and end. Call before the renderer's context or the program goes.
+pub fn ub_stop(c: Cpu) needs { std.Unsafe, Pool } {
+    let g = get64(c, GL_AT)
+    if g == 0 || ld64(g + GL_UB) == 0 { return }
+    let u = ld64(g + GL_UB)
+    let n = ld32(u + UB_THREADS).to_u64()
+    if n == 0 { return }
+    st32(u + UB_THREADS, 0)
+    Pool.store(u + UB_STOP, 1)
+    ub_ring(u)
+    for i in 0..n { Pool.wait(u + UB_LEFT + i * 8, 0) }
+}
+/// How many of the programs asked for aren't made yet, so that an app can wait for them before it starts.
+pub fn ub_waiting(c: Cpu) -> u32 needs { std.Unsafe, Pool } {
+    let n: u32 = 0
+    ub_each_waiting(c) { _ => n += 1 }
+    n
+}
+/// Waits for all of them.
+pub fn ub_warm(c: Cpu) needs { std.Unsafe, Pool } {
+    ub_each_waiting(c) { j => for seen in 0..2u64 { Pool.wait(j + UBJ_STEP, seen) } }
+    let g = get64(c, GL_AT)
+    if g != 0 { ub_poll(g) }
+}
+/// Calls `f` with the job of each.
+@inline(always)
+fn ub_each_waiting(c: Cpu, f: u64 -> ()) needs { std.Unsafe, Pool } {
+    let g = get64(c, GL_AT)
+    if g == 0 || ld64(g + GL_UB) == 0 { return }
+    let u = ld64(g + GL_UB)
+    if ld32(u + UB_THREADS) == 0 { return }
+    for id in 1..ld32(u + UB_COUNT) + 1 {
+        let j = ub_job(u, id)
+        if (ld64(j) == UBS_LATER || ld64(j) == UBS_WANTED) && Pool.load(j + UBJ_STEP) != 2 { f(j) }
+    }
+}
+
+/// The general programs a game is most likely to need first.
+fn ub_prepare(g: u64, u: u64) needs { std.Unsafe, Pool } {
+    let caps = ld32(g + GL_CAPS)
+    let metal = (caps & GLC_METAL) != 0
+    let flags = caps & GLC_ES | (if metal { GLF_METAL | ld32(g + GL_SCALE) << 8 } else { 0 }) | (if ld32(g + GL_FAST) == 0 || (caps & GLC_CLAMP) == 0 { GLF_DEPTH } else { 0 })
+    // A record with nothing but opaque drawing.
+    let n = u + UB_KEYED
+    for i in 0..GLR_UNI / 2 { st64(n + i * 8, 0) }
+    gl_put(n, GLR_MASK, if (caps & GLC_FETCH) != 0 { 3 } else { 1 })
+    for ntex in 0..9u32 {
+        ub_static(u + UB_STATIC, caps, ntex, flags)
+        let id = ub_key(g, u, u + UB_STATIC, n)
+        if id != 0 { ub_ask(u, id, false) }
+    }
+}
+
+/// Queues key `id` with the thread it belongs to, unless it already is, or was.
+@overflow(wrap)
+fn ub_ask(u: u64, id: u32, soon: bool) needs { std.Unsafe, Pool } {
+    let j = ub_job(u, id)
+    let want = if soon { UBS_WANTED } else { UBS_LATER }
+    if ld64(j) >= want { return }
+    Pool.store(j, want)
+    let q = (id % ld32(u + UB_THREADS)).to_u64() * 2 + (if soon { 0 } else { 1 })
+    let tail = ld64(u + UB_TAIL + q * 8)
+    st64(u + UB_QUEUES + (q * UB_QUEUE + tail % UB_QUEUE) * 8, id.to_u64())
+    Pool.store(u + UB_TAIL + q * 8, tail + 1)
+    ub_ring(u)
+}
+@overflow(wrap) fn ub_ring(u: u64) needs { std.Unsafe, Pool } { Pool.post(u + UB_POSTED, ld64(u + UB_POSTED) + 1) }
+
+/// Takes over what was made since the last time.
+@overflow(wrap)
+fn ub_poll(g: u64) needs { std.Unsafe, Pool } {
+    let u = ld64(g + GL_UB)
+    if u == 0 { return }
+    for i in 0..ld32(u + UB_THREADS).to_u64() {
+        while true {
+            let slot = u + UB_RESULTS + (i * UB_QUEUE + ld64(u + UB_SEEN + i * 8)) * 8
+            let id = Pool.load(slot).to_u32()
+            if id == 0 { break }
+            st64(u + UB_SEEN + i * 8, ld64(u + UB_SEEN + i * 8) + 1)
+            let from = std.perf.now_ns()
+            ub_take(g, u, id)
+            ub_waited(g, UBK_TAKE, from)
+            // Whatever is drawn next may use it.
+            st32(ld64(u + UB_STATE) + R_DIRTY, 1)
+        }
+    }
+}
+@overflow(wrap)
+fn ub_take(g: u64, u: u64, id: u32) needs { std.Unsafe, Pool } {
+    let j = ub_job(u, id)
+    let made = j + UBJ_MADE
+    let metal = mtl_on(g)
+    if ld64(j) >= UBS_READY {
+        // The game couldn't wait and has its own.
+        if metal { if std.os.target() is .MacOs { for k in 0..3u64 { if ld64(made + k * 8) != 0 { Pool.mtl_release(ld64(made + k * 8)) } } } } else if ld64(made) != 0 { glx1(ld64(g + GL_GLX), GLX_DELETE_PROGRAM, ld32(made)) }
+        return
+    }
+    let p: u32 = 0
+    if ld64(made) != 0 {
+        if metal {
+            let k = u + UB_KEYED
+            blit(k, ub_at(u, id), GLK_WORDS.to_u32() * 4)
+            if gl_get(k, GLK_UBER) != UB_GENERAL { gl_put(k, GLK_UBER, 0) }
+            if std.os.target() is .MacOs { p = mtl_adopt(g, k, made, ub_how(ub_at(u, id))) }
+        } else {
+            p = glx_adopt(ld64(g + GL_GLX), ld32(made))
+        }
+    }
+    st32(j + UBJ_PROG, p)
+    // See `ub_program` for what happens to one that failed.
+    Pool.store(j, if p == 0 { 0 } else { UBS_READY })
+    if p != 0 { ub_keep(u, id) }
+}
+/// What `mtl_pipeline` calls `how`, for a kept key.
+fn ub_how(k: u64) -> u32 needs { std.Unsafe } {
+    gl_get(k, UB_OTHERS + 6) & 3 | (if (gl_get(k, GLK_FLAGS) & GLF_BOX) != 0 { 4 } else { 0 })
+}
+
+// ---- Other threads --------------------------------------------------------------------------------------
+
+@c_fn("gekko_shaders") @overflow(wrap)
+fn on_shaders(g: u64, mem: u64, index: u32, count: u32) {
+    provide { std.Unsafe } { provide { Pool } {
+        let u = ld64(g + GL_UB)
+        let own = ld64(u + UB_WORKER)
+        let ok = own == 0 || ub_context_use(own)
+        // What it has seen of its two queues, and made.
+        let heads = [0u64; 2]
+        let made: u64 = 0
+        while Pool.load(u + UB_STOP) == 0 {
+            let seen = Pool.load(u + UB_POSTED)
+            let id: u32 = 0
+            for k in 0..2u64 {
+                let q = index.to_u64() * 2 + k
+                if id != 0 || heads[k] == Pool.load(u + UB_TAIL + q * 8) { continue }
+                id = ld64(u + UB_QUEUES + (q * UB_QUEUE + heads[k] % UB_QUEUE) * 8).to_u32()
+                heads[k] += 1
+            }
+            if id == 0 {
+                // It may have been the stop that was posted.
+                if Pool.load(u + UB_STOP) == 0 { Pool.wait(u + UB_POSTED, seen) }
+                continue
+            }
+            let j = ub_job(u, id)
+            // One that was wanted sooner than planned is in both queues, and for some the game couldn't wait.
+            if ld64(j + UBJ_STEP) != 0 || Pool.load(j) >= UBS_READY { continue }
+            Pool.store(j + UBJ_STEP, 1)
+            let k = ub_at(u, id)
+            if !ok { } else if own != 0 { ub_make_gl(own, k, j + UBJ_MADE) } else if std.os.target() is .MacOs { mtl_prepare(ld64(g + GL_METAL), k, ub_how(k), j + UBJ_MADE) }
+            Pool.store(u + UB_RESULTS + (index.to_u64() * UB_QUEUE + made) * 8, id.to_u64())
+            made += 1
+            Pool.post(j + UBJ_STEP, 2)
+        }
+        if own != 0 { ub_context_leave(own) }
+        Pool.post(u + UB_LEFT + index.to_u64() * 8, 1)
+    } }
+}
+
+/// Makes a context for the other thread that shares programs with the one in use, and a block to go with it.
+@overflow(wrap)
+fn ub_context(g: u64, u: u64) -> bool needs { std.Unsafe, Host, Pool } {
+    let d = ld64(g + GL_GLX)
+    let own = Host.zeroed(GL_REC)
+    let e = Host.zeroed(GLD_SIZE)
+    if own == 0 || e == 0 || !glx_share(d, e) { return false }
+    st64(own + GL_GLX, e)
+    st32(own + GL_CAPS, ld32(g + GL_CAPS))
+    st64(u + UB_WORKER, own)
+    true
+}
+fn ub_context_use(own: u64) -> bool needs { std.Unsafe, Pool } {
+    let d = ld64(own + GL_GLX)
+    if !glx_share_use(d, true) { return false }
+    glx_open_small(d)
+    true
+}
+fn ub_context_leave(own: u64) needs { std.Unsafe, Pool } {
+    Pool.glx_0(glx_find(ld64(own + GL_GLX), "glFinish"))
+    let _ = glx_share_use(ld64(own + GL_GLX), false)
+}
+/// Makes the program for kept key `k` and draws with it in the state that belongs to it.
+@overflow(wrap)
+fn ub_make_gl(own: u64, k: u64, to: u64) needs { std.Unsafe, Pool } {
+    let d = ld64(own + GL_GLX)
+    // Each is asked for once, and numbers aren't used for anything here.
+    st32(d + GLD_PROGS, 0)
+    glx_forget(d)
+    let p = glx_program(own, gl_vertex(k), gl_fragment(k))
+    if p == 0 { return }
+    let r = d + GLD_FETCHED
+    for i in 0..GLR_BYTES / 8 { st64(r + i * 8, 0) }
+    for q in 0..UB_TAKEN.len() { gl_put(r, UB_TAKEN[q], gl_get(k, UB_OTHERS + q)) }
+    let gen = gl_get(k, GLK_GEN)
+    gl_put(r, GLR_PROG, p)
+    gl_put(r, GLR_LAYOUT, gen >> 4 & 15 | (gen & 15) << 4)
+    gl_put(r, GLR_RECTS, 1)
+    gl_put(r, GLR_RECT + 4, 16)
+    gl_put(r, GLR_RECT + 5, 16)
+    // A triangle of nothing. Its zeros also do for the key a general program reads.
+    glx_draw(own, r, d + GLD_PIXELS, 3, GLU_WORDS.to_u32() * 4)
+    Pool.glx_0(glx_find(d, "glFinish"))
+    st64(to, ld32(d + GLD_PROGRAMS).to_u64())
+}
+
+// What the two interfaces have to do for that.
+
+/// Functions and pipeline for kept key `k`, or zeros.
+fn mtl_prepare(m: u64, k: u64, how: u32, to: u64) needs { std.Unsafe, Pool } {
+    let text = mtl_vertex(k)
+    text.push_bytes(gl_fragment(k).view_of())
+    if !mtl_compile(m, text.view_of(), to) { return }
+    st64(to + 16, mtl_make(m, to, MTL_RGBA8, true, how))
+    if ld64(to + 16) != 0 { return }
+    for i in 0..2u64 {
+        Pool.mtl_release(ld64(to + i * 8))
+        st64(to + i * 8, 0)
+    }
+}
+/// Gives the functions and pipeline at `made` a number, or finds the one that functions for key `k` have.
+@overflow(wrap)
+fn mtl_adopt(g: u64, k: u64, made: u64, how: u32) -> u32 needs { std.Unsafe, Pool } {
+    let u = ld64(g + GL_UB)
+    let m = ld64(g + GL_METAL)
+    let running = ld32(u + UB_RUNNING)
+    st32(u + UB_RUNNING, 0)
+    for i in 0..2u64 { st64(u + UB_HANDED + i * 8, ld64(made + i * 8)) }
+    let p = gl_program(g, k)
+    st32(u + UB_RUNNING, running)
+    if ld64(u + UB_HANDED) != 0 { for i in 0..2u64 { Pool.mtl_release(ld64(u + UB_HANDED + i * 8)) } }
+    st64(u + UB_HANDED, 0)
+    let at = m + MT_PIPES + ((p - 1) * 8 + how).to_u64() * 8
+    if p == 0 || ld64(at) != 0 { Pool.mtl_release(ld64(made + 16)) } else { st64(at, ld64(made + 16)) }
+    p
+}
+/// Whether there are functions for `mtl_program` to take, which this puts at `to`.
+@inline(always)
+fn mtl_handed(g: u64, to: u64) -> bool needs { std.Unsafe } {
+    let u = ld64(g + GL_UB)
+    if u == 0 || ld64(u + UB_HANDED) == 0 { return false }
+    st64(to, ld64(u + UB_HANDED))
+    st64(to + 8, ld64(u + UB_HANDED + 8))
+    st64(u + UB_HANDED, 0)
+    true
+}
+
+/// Gives a program made elsewhere a number. The other thread already told it where its textures are.
+@overflow(wrap)
+fn glx_adopt(d: u64, p: u32) -> u32 needs { std.Unsafe, Pool } {
+    let n = ld32(d + GLD_PROGS)
+    if n == GLD_MOST { return 0 }
+    let e = d + GLD_PROGRAMS + n.to_u64() * 8
+    st32(e, p)
+    st32(e + 4, glx_uniform(d, p, "at"))
+    st32(d + GLD_PROGS, n + 1)
+    n + 1
+}
+/// Makes a context that shares its programs with the current one, for block `e`.
+@overflow(wrap)
+fn glx_share(d: u64, e: u64) -> bool needs { std.Unsafe, Pool } {
+    // The functions, the display and what it can do.
+    blit(e, d, GLD_SCALE.to_u32())
+    blit(e + GLD_DIR, d + GLD_DIR, 1024)
+    let display = ld64(d + GLD_DISPLAY)
+    if display != 0 {
+        let version = glx_words(d, 0x40, [0x3098, 3, 0x3038])
+        let small = glx_words(d, 0x60, [0x3057, 16, 0x3056, 16, 0x3038])
+        st64(e + GLD_CONTEXT, Pool.egl_4(ld64(d + GLX_EGL_CONTEXT), display, ld64(d + GLD_CONFIG), ld64(d + GLD_CONTEXT), version))
+        st64(e + GLD_SURFACE, Pool.egl_3(ld64(d + GLX_EGL_PBUFFER), display, ld64(d + GLD_CONFIG), small))
+        return ld64(e + GLD_CONTEXT) != 0 && ld64(e + GLD_SURFACE) != 0
+    }
+    if !(std.os.target() is .MacOs) { return false }
+    let mine = Pool.egl_1(glx_find(d, "CGLGetCurrentContext"), 0)
+    if mine == 0 { return false }
+    Pool.egl_3u(glx_find(d, "CGLCreateContext"), Pool.egl_1(glx_find(d, "CGLGetPixelFormat"), mine), mine, e + GLD_CONTEXT) == 0
+}
+/// Makes the context of block `d` the calling thread's, or takes it away.
+fn glx_share_use(d: u64, on: bool) -> bool needs { std.Unsafe, Pool } {
+    if ld64(d + GLD_DISPLAY) != 0 {
+        if on { return glx_current(d) }
+        return Pool.egl_4u(ld64(d + GLX_EGL_CURRENT), ld64(d + GLD_DISPLAY), 0, 0, 0) != 0
+    }
+    Pool.egl_1u(glx_find(d, "CGLSetCurrentContext"), if on { ld64(d + GLD_CONTEXT) } else { 0 }) == 0
+}
+/// As much of `glx_open` as `glx_draw` needs to draw into a tiny framebuffer like the real one.
+@overflow(wrap)
+fn glx_open_small(d: u64) needs { std.Unsafe, Pool } {
+    st32(d + GLD_SCALE, 1)
+    st32(d + GLD_W, 16)
+    st32(d + GLD_H, 16)
+    st32(d + GLD_ALIGN, glx_integer(d, 0x8A34))
+    glx_forget(d)
+    st32(d + GLD_COLOR, glx_new_texture(d, GLE_RGBA8, 16, 16, GLE_RGBA, GLE_BYTE))
+    st32(d + GLD_DEPTH, glx_new_texture(d, 0x8CAC, 16, 16, 0x1902, GLE_FLOAT))
+    st32(d + GLD_EFB, glx_new_framebuffer(d, ld32(d + GLD_COLOR), ld32(d + GLD_DEPTH)))
+    for q in [(GLD_VBO, GLE_VERTICES, GL_VBO_SIZE), (GLD_UBO, GLE_NUMBERS, GL_UBO_SIZE)] {
+        st32(d + q.0, glx_make(d, GLX_GEN_BUFFERS))
+        glx2(d, GLX_BIND_BUFFER, q.1, ld32(d + q.0))
+        glx_buffer_new(d, q.1, q.2)
+    }
+    // Zeros do for the key a general program reads.
+    Pool.glx_range(ld64(d + GLX_BIND_BUFFER_RANGE), GLE_NUMBERS, 1, ld32(d + GLD_UBO), 0, (UB_WORDS * 4).to_i64())
+    let plain = glx_make(d, GLX_GEN_SAMPLERS)
+    st32(d + GLD_PLAIN, plain)
+    for q in [GLE_MIN, GLE_MAG] { glx3(d, GLX_SAMPLER_I, plain, q, GLE_NEAREST) }
+    glx1(d, GLX_ENABLE, 0x0C11) // GL_SCISSOR_TEST
+    if (ld32(d + GLD_CAPS) & GLC_CLAMP) != 0 { glx1(d, GLX_ENABLE, 0x864F) } // GL_DEPTH_CLAMP
+    glx1(d, GLX_DISABLE, 0x0BD0) // GL_DITHER
+}
+
+// ---- Lists ------------------------------------------------------------------------------------------------
+
+/// Opens this game's list and asks for everything on it. A file is a row of keys as UB_KEYS has them, each with
+/// a sum at its end.
+@overflow(wrap)
+fn ub_recall(c: Cpu, g: u64, u: u64, dir: str) needs { std.Unsafe, Pool } {
+    let game = rt_game_id(c)
+    let clean = game.len() == 6
+    for b in std.bytes.of_str(game) { if !(b >= 48 && b <= 57 || b >= 65 && b <= 90) { clean = false } }
+    let caps = ld32(g + GL_CAPS) & 0xFFFF
+    // Changes with the meaning of a key. What OpenGL can do changes the keys, so each has its own file.
+    st64(u + UB_SEED, 0x5542_0001 | GLK_WORDS << 32)
+    let name = "$dir/${if clean { game } else { "program" }}-${if mtl_on(g) { "metal" } else { "gl" }}-${glx_hex(caps)}.list"
+    Pool.glx_put(u + UB_FILE, std.bytes.of_str("$name\0"))
+    let file = Pool.glx_file(std.bytes.of_str(name))
+    if file == 0 { return }
+    let size = Pool.glx_file_size()
+    let at: u64 = 0
+    let flags = if mtl_on(g) { ld32(g + GL_SCALE) << 8 } else { 0 }
+    while at + UB_KEY <= size {
+        let k = file + at
+        // Damaged, perhaps cut short: what follows can't be trusted either.
+        if ld64(k + UB_KEY - 8) != ub_sum(u, k) { break }
+        at += UB_KEY
+        // Without special programs only the general ones matter.
+        if gl_get(k, GLK_FLAGS) & 0xFF00 != flags || ld32(u + UB_MODE) == UBM_GENERAL && gl_get(k, GLK_UBER) != UB_GENERAL { continue }
+        let key = u + UB_STATIC
+        let n = u + UB_KEYED
+        blit(key, k, GLK_WORDS.to_u32() * 4)
+        if gl_get(key, GLK_UBER) != UB_GENERAL { gl_put(key, GLK_UBER, 0) }
+        for q in 0..UB_TAKEN.len() { gl_put(n, UB_TAKEN[q], gl_get(k, UB_OTHERS + q)) }
+        let id = ub_key(g, u, key, n)
+        if id == 0 { break }
+        st32(ub_job(u, id) + UBJ_KEPT, 1)
+        ub_ask(u, id, false)
+    }
+    if at != size { let _ = Pool.glx_save(std.bytes.of_str(name), file, at) }
+    let _ = Pool.glx_unmap(file, size)
+}
+@overflow(wrap)
+fn ub_sum(u: u64, k: u64) -> u64 needs { std.Unsafe } {
+    let h = ld64(u + UB_SEED)
+    for i in 0..UB_KEY / 8 - 1 { h = stir(h, ld64(k + i * 8)) }
+    h
+}
+/// Adds key `id` to the list if it isn't on it.
+@overflow(wrap)
+fn ub_keep(u: u64, id: u32) needs { std.Unsafe, Pool } {
+    let j = ub_job(u, id)
+    if ld8(u + UB_FILE) == 0 || ld32(j + UBJ_KEPT) != 0 { return }
+    st32(j + UBJ_KEPT, 1)
+    let k = ub_at(u, id)
+    st64(k + UB_KEY - 8, ub_sum(u, k))
+    let file = Pool.ub_open(u + UB_FILE, c"ab")
+    if file == 0 { return }
+    let _ = Pool.ub_write(k, UB_KEY, 1, file)
+    let _ = Pool.ub_close(file)
+}
