@@ -226,6 +226,7 @@ fn pe_lan_send(c: Cpu, m: u64, b: [u8]) -> bool needs { std.Unsafe, Pool } {
     }
     if kind != 0x800 || n < 34 { return false }
     let at = 14 + (b[14] & 15).to_u64() * 4
+    if at < 34 || n < at { return false }
     match b[23] {
         2 => pe_lan_give(m, b), // IGMP: joining a group
         17 => {
