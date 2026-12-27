@@ -244,50 +244,7 @@ fn sp_l_part(mut p: u64, at: u32, n: u32, to: u32) needs { std.Unsafe } {
 
 // ---- Check ----------------------------------------------------------------------------------------
 
-/// What the code above does, one attribute at a time.
-@overflow(wrap)
-fn sp_l_slow(c: Cpu, attrs: u64, count: u32, size: u32, stride: u32, lo: u32, p: u64, n: u32, to: u64) -> u32 needs { std.Unsafe } {
-    let o = to
-    for i in 0..n {
-        let q = p + (i * size).to_u64()
-        let keep = true
-        for k in 0..count.to_u64() {
-            let a = sp_attr(attrs + k * 32)
-            let s = q + a.at.to_u64()
-            if a.kind != 1 {
-                let ix = if a.kind == 2 { ld8(s).to_u32() } else { be16(s) }
-                if a.array == 0 && ix == (if a.kind == 2 { 0xFFu32 } else { 0xFFFF }) {
-                    keep = false
-                    break
-                }
-                s = phys(c, cp(c, 0xA0 + a.array) + ix * (cp(c, 0xB0 + a.array) & 0xFF)) + a.skip.to_u64()
-            }
-            let d = o + a.to.to_u64()
-            if a.format >= SP_COLOR {
-                st32(d, color(s, a.format - SP_COLOR).swap_bytes())
-                continue
-            }
-            for e in 0..a.n.to_u64() { stf(d + e * 4, comp(s + e * comp_size(a.format).to_u64(), a.format) * a.scale) }
-            if a.n == 1 { stf(d + 4, 0.0) }
-            if a.array == 0 && a.n == 2 { stf(d + 8, 0.0) }
-        }
-        if !keep { continue }
-        if (lo & 0x1FF) != 0 {
-            st64(o + 12, 0)
-            st32(o + 20, 0)
-            let at = q
-            for k in 0..9u32 {
-                if (lo >> k & 1) == 0 { continue }
-                st8(o + 12 + k.to_u64(), ld8(at) & 63)
-                at += 1
-            }
-        }
-        o += stride.to_u64()
-    }
-    ((o - to) / stride.to_u64()).to_u32()
-}
-
-/// Compares both on `rounds` random formats with random vertices. Returns how many vertices were compared.
+/// Compares it with `gl_unpack` on `rounds` random formats with random vertices. Returns how many vertices were compared.
 @overflow(wrap)
 pub fn sp_loader_check(c: Cpu, rounds: u64, seed: u64) -> Option<u64> needs { std.Unsafe, std.sys.Stdio, Pool } {
     let r = Rng { s: seed * 0x9E37_79B9_7F4A_7C15 | 1 }
@@ -296,6 +253,7 @@ pub fn sp_loader_check(c: Cpu, rounds: u64, seed: u64) -> Option<u64> needs { st
     let table = c.mem + 0x150_0000
     let ours = c.mem + 0x151_0000
     let slow = c.mem + 0x153_0000
+    let kept = c.mem + 0x155_0000
     let total: u64 = 0
     for k in 0..0x4_0000u64 { st32(data + k * 4, next(mut r)) }
     for round in 0..rounds {
@@ -339,7 +297,7 @@ pub fn sp_loader_check(c: Cpu, rounds: u64, seed: u64) -> Option<u64> needs { st
         let code = sp_loader(c, table, count, size, stride, lo)
         if code == 0 { return .None }
         let a = sp_load(c, code, from, n, ours, stride)
-        let b = sp_l_slow(c, table, count, size, stride, lo, from, n, slow)
+        let b = gl_unpack(c, table, count, lo & 0x1FF, from, n, size, slow, stride, kept)
         let bad = a != b
         // One vertex more, to see that nothing is written past the end. The slow way makes NaNs quiet.
         for k in 0..((a + 1) * stride / 4).to_u64() {
