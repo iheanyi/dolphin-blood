@@ -273,6 +273,24 @@ else:
         bad = [k for k in far if s[k][2] == 0]
         report('graphics, ' + name, len(s) >= 2500 and len(bad) <= known and len(far) <= most and not said, f'{len(s) - len(far)} of {len(s)} scenes close; {len(bad)} others can\'t be excused ({known} known) {bad[:6]}; {how}, {len(said)} complaints {said[:1]}')
 
+# Settings that make pictures nicer. The first scene filters in every way the console has, the next two as forced
+# filtering should make it, and the last is a floor that anisotropic filtering makes sharper.
+def scene(r, k, *how):
+    run('--renderer', r, *how, '--shot', os.path.join(tmp, 'nice'), 40 * k + 30, '--fields', 40 * k + 30, dol('nicetest.dol'))
+    p = os.path.join(tmp, f'nice{40 * k + 30}.bmp')
+    if not os.path.exists(p): return None
+    b = open(p, 'rb').read()
+    os.remove(p)
+    return b
+for r in ['gl'] + ['metal'] * (sys.platform == 'darwin') + ['vulkan'] * (scene('vulkan', 0) is not None):
+    own = [scene(r, k) for k in range(4)]
+    near, far = scene(r, 0, '--filter', 'nearest'), scene(r, 0, '--filter', 'linear')
+    report('forced filtering, ' + r, None not in own and len(set(own)) == 4 and (near, far) == (own[1], own[2]), 'as if the game had asked for it')
+    # Only what the game filters somehow may change.
+    own = [scene(r + '-fast', k) for k in (1, 3)]
+    sharp = [scene(r + '-fast', k, '--anisotropy', 16) for k in (1, 3)]
+    report('anisotropic filtering, ' + r, None not in own and own[0] == sharp[0] and own[1] != sharp[1], 'changes the floor and leaves unfiltered textures alone')
+
 for n in 'mp3player', 'oggplayer', 'modplay':
     wav = os.path.join(tmp, n + '.wav')
     run('--fields', 480, '--wav', wav, dol(f'snd_{n}.dol'))

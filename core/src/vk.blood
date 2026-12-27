@@ -58,6 +58,7 @@ const VKO_MINE: u64 = 0x180 // pictures compared: where, how many
 const VKO_POSTED: u64 = 0x200 // u64 slots handed over
 const VKO_DONE: u64 = 0x280 // u64 slots recorded
 const VKO_RETIRED: u64 = 0x300 // u64 slots the GPU has finished
+const VKO_SHARPEST: u64 = 0x314 // u32: power of two of samples an anisotropic sampler may take
 const VKO_DIR: u64 = 0x400
 const VKO_REC: u64 = 0x800 // what vkplay.blood remembers
 const VKO_FN: u64 = 0x1000
@@ -393,6 +394,7 @@ fn vk_open(g: u64, scale: u32, fast: bool, dir: [u8]) -> u32 needs { std.Unsafe,
     st32(v + VKO_WORKERS, count)
     let _ = Pool.vk_threads(std.ffi.CFn.raw(PoolSym.vk_work()), v, 0, count)
     st64(g + GL_VK, v)
+    st32(g + GL_SHARPEST, ld32(v + VKO_SHARPEST))
     ld32(v + VKO_CAPS)
 }
 
@@ -498,6 +500,7 @@ fn vk_device(v: u64, t: u64, scale: u32, fast: bool) -> bool needs { std.Unsafe,
     let logic = ld32(feature + 8 * 4) != 0 && !vk_wish(v, "nologic")
     let clamp = ld32(feature + 11 * 4) != 0 && !vk_wish(v, "noclamp")
     let exact = ld32(feature + 23 * 4) != 0
+    let sharp = ld32(feature + 19 * 4) != 0
     // What `glvertex.blood` needs. Everyone has to allow these numbers, but asking is cheap.
     let room = ld32(limits + 24).to_u64() >= VK_NUMBERS && ld32(limits + 128) >= 16 && ld32(limits + 144) >= 64 && ld32(limits + 200) >= 64
     let clip = ld32(feature + 37 * 4) != 0 && ld32(limits + 428) >= 2 && !vk_wish(v, "noclip")
@@ -509,12 +512,14 @@ fn vk_device(v: u64, t: u64, scale: u32, fast: bool) -> bool needs { std.Unsafe,
     let aside = vk_offers(list, count, none) && !vk_wish(v, "noaside")
     let zero = adreno && version >= 0x802B_C000 || vk_wish(v, "zero")
     st32(v + VKO_CAPS, caps)
+    if sharp { st32(v + VKO_SHARPEST, gl_power(ldf(limits + 272).to_u32())) }
     st32(v + VKO_USES, (if reads && ordered { VKU_ORDERED } else { 0 }) | (if dynamic { VKU_DYNAMIC } else { 0 }) | (if zero { VKU_ZERO } else { 0 }) | (if exact { VKU_EXACT } else { 0 }) | (if vk_wish(v, "surface") { VKU_HEADLESS } else { 0 }) | (if aside { VKU_ASIDE } else { 0 }))
 
     for k in 0..55u64 { st32(feature + k * 4, 0) }
     st32(feature + 7 * 4, if dual { 1 } else { 0 })
     st32(feature + 8 * 4, if logic { 1 } else { 0 })
     st32(feature + 11 * 4, if clamp { 1 } else { 0 })
+    st32(feature + 19 * 4, if sharp { 1 } else { 0 })
     st32(feature + 23 * 4, if exact { 1 } else { 0 })
     st32(feature + 37 * 4, if hard { 1 } else { 0 })
     st32(f + 0x214, 0)
@@ -636,7 +641,8 @@ fn vk_sampler(v: u64, t: u64, w: u32) -> u64 needs { std.Unsafe, Pool } {
     // Without mipmaps a little room above 0 still tells near from far.
     let least = if mips == 0 { 0.0f32 } else { (w >> 8 & 255).to_f32() / 16.0f32 }
     let most = if plain { 16.0f32 } else if mips == 0 { 0.25f32 } else { std.num.max((w >> 16 & 255).to_f32() / 16.0f32, least) }
-    let _ = vk_put(t, [31, 0, vk_two(0, if plain { 0 } else { w >> 4 & 1 }), vk_two(if plain { 0 } else { w >> 5 & 1 }, if mips == 2 { 1 } else { 0 }), vk_two(s, q), vk_two(2, 0), vk_two(0, 0x3F80_0000), 0, vk_two(least.to_bits(), most.to_bits()), 0])
+    let taps: u32 = if plain { 1 } else { 1 << (w >> 24 & 7) }
+    let _ = vk_put(t, [31, 0, vk_two(0, if plain { 0 } else { w >> 4 & 1 }), vk_two(if plain { 0 } else { w >> 5 & 1 }, if mips == 2 { 1 } else { 0 }), vk_two(s, q), vk_two(2, 0), vk_two(if taps > 1 { 1 } else { 0 }, taps.to_f32().to_bits()), 0, vk_two(least.to_bits(), most.to_bits()), 0])
     vk_make(v, VKF_SAMPLER, t)
 }
 

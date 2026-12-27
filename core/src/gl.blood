@@ -86,7 +86,7 @@ const GLK_ALPHA: u64 = 76 // functions and logic + 1 << 8, or 0
 const GLK_FOG: u64 = 77 // type, projection << 3, range << 4
 const GLK_ZTEX: u64 = 78
 const GLK_BLEND: u64 = 79
-const GLK_UNIT: u64 = 80 // wrap s, t << 2, linear when near << 4, far << 5, mipmaps << 6, diagonal << 8, fast << 9, flat << 10
+const GLK_UNIT: u64 = 80 // wrap s, t << 2, linear when near << 4, far << 5, mipmaps << 6, diagonal << 8, fast << 9, flat << 10, used << 12, anisotropic << 13
 const GLF_ES: u32 = 1
 const GLF_SCALED: u32 = 2
 const GLF_DEPTH: u32 = 4 // the program works the depth out
@@ -288,11 +288,10 @@ fn gl_key(c: Cpu, k: u64) needs { std.Unsafe } {
         let mip = m >> 5 & 3
         // A copy still on the GPU may be larger than it was, so only sampling by proportion will do.
         let kept = ld32(u + T_IMAGE) >= C_WAYS.to_u32()
-        let v = m & 15 | (m >> 4 & 1) << 4 | (m >> 7 & 1) << 5 | mip << 6 | (m >> 8 & 1) << 8 | ld32(u + T_FLAT) << 10 | 0x1000
         // Hardware can only do sizes and wraps that it agrees with the console about.
         let odd = odd_w && ((m & 3) == 1 || (m & 3) == 2) || odd_h && ((m >> 2 & 3) == 1 || (m >> 2 & 3) == 2) || (odd_w || odd_h) && mip != 0
-        if ld32(g + GL_FAST) != 0 && !odd || kept { v |= 0x200 }
-        gl_put(k, GLK_UNIT + i.to_u64(), v)
+        let fast = ld32(g + GL_FAST) != 0 && !odd || kept
+        gl_put(k, GLK_UNIT + i.to_u64(), m & 15 | (m >> 8 & 1) << 8 | gl_filter(g, m, fast) | (if fast { 0x1200 } else { 0x1000 }))
     }
 }
 
@@ -318,7 +317,14 @@ fn gl_fixed(c: Cpu, g: u64, k: u64, n: u64) needs { std.Unsafe } {
             2 => 2,
             _ => 1,
         }
-        gl_put(n, o + 1, if (v & 0x200) != 0 { v & 63 | mips << 6 | 255 << 16 } else { 1 << 31 })
+        // An anisotropic sampler works the level of detail out itself, so it has to know the limits.
+        let lim: u32 = 0xFF00
+        if (v & 0x2000) != 0 {
+            let t = ld32(tex_unit(c, i) + T_LODS)
+            if mips != 0 { lim = std.num.min(t & 255, t >> 8 & 255) | t & 0xFF00 }
+            lim |= gl_sharp(g) << 16
+        }
+        gl_put(n, o + 1, if (v & 0x200) != 0 { v & 63 | mips << 6 | lim << 8 } else { 1 << 31 })
     }
 
     let bm = bp(c, 0x41)

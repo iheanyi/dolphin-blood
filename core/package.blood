@@ -19,7 +19,7 @@ Package {
             "setVisibilityResultBuffer:", "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
             "setMipmapLevelCount:", "setUsage:", "setStorageMode:", "newTextureWithDescriptor:",
             "replaceRegion:mipmapLevel:withBytes:bytesPerRow:", "setSAddressMode:", "setTAddressMode:",
-            "setMagFilter:", "setMinFilter:", "setMipFilter:", "setLodMinClamp:", "setLodMaxClamp:",
+            "setMagFilter:", "setMinFilter:", "setMipFilter:", "setLodMinClamp:", "setLodMaxClamp:", "setMaxAnisotropy:",
             "newSamplerStateWithDescriptor:", "setDepthCompareFunction:", "setDepthWriteEnabled:",
             "newDepthStencilStateWithDescriptor:", "setFastMathEnabled:", "setPreserveInvariance:", "newLibraryWithSource:options:error:",
             "newFunctionWithName:", "setVertexFunction:", "setFragmentFunction:", "setPixelFormat:", "setWriteMask:",
