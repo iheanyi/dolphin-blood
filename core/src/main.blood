@@ -606,6 +606,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                 return 1
             }
             let began = get(c, H_FRAMES)
+            let slowest = (0u64, 0u32) // the field that took longest, and how many took longer than they last
+            let late: u32 = 0
             let codes = pg_codes(pg_game_text(c), mine)
             if shapes != 0 {
                 if sp_loader_check(c, shapes, seed) is .Some(n) {
@@ -656,7 +658,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                     std.sys.Stdio.eprintln(if same { "lockstep ok" } else { "lockstep MISMATCH" })
                     return if same { 0 } else { 1 }
                 }
-                if wav == "" && aloud == "" && every == 0 && presses.len() == 0 && save == "" && !pg_any(codes) && voice == "" {
+                if !stalls && wav == "" && aloud == "" && every == 0 && presses.len() == 0 && save == "" && !pg_any(codes) && voice == "" {
                     run_jit(mut j, fields)
                 } else {
                     let sound: Vec<u8> = []
@@ -675,7 +677,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                         f += 1
                         rt_cheats_run(c, mut codes)
                         spoken = pe_speak(c, voice_at, voice_len, spoken)
+                        let from = std.perf.now_ns()
                         run_jit(mut j, f)
+                        let took = std.perf.now_ns() - from
+                        if took > slowest.0 { slowest = (took, f) }
+                        if took > 16_683_333 { late += 1 }
                         let _ = pe_cards_sync(c)
                         heard = take_sound(c, A_FRAMES, A_RING, heard, mut sound)
                         played = take_sound(c, D_FRAMES, D_RING, played, mut music)
@@ -714,7 +720,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             } }
             gpu_finish(c)
             ub_stop(c)
-            if stalls { std.sys.Stdio.eprintln(ub_report(c)) }
+            if stalls { std.sys.Stdio.eprintln("${ub_report(c)}fields: longest ${ub_ms(slowest.0)}, number ${slowest.1}; $late took longer than they last") }
             if hash { std.sys.Stdio.eprintln("gpu draws ${get(c, G_DRAWS)} pixels ${get(c, G_PERF + 16)}") }
             if hash && gl_on(c) { std.sys.Stdio.eprintln("${gl_report(c)}${gl_log(c, std.num.max(get(c, H_FRAMES), began + 1) - began)}") }
             if hash { std.sys.Stdio.eprintln("state ${state_hash(c)}") }

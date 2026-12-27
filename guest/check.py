@@ -479,6 +479,14 @@ for r in ['gl'] + ['metal'] * (sys.platform == 'darwin') + ['vulkan'] * (scene('
     show = lambda p, how='wait': scene(r + '-fast', 3, *p, GEKKO_TEXTURES=how)
     a, b = show(red), show(near)
     report('texture packs, ' + r, own is not None and show(same) == show(bad) == own != a != b and show(bc1) == show(bc1, 'unpack') == a and show(bc7) == show(bc7, 'unpack') == b, 'PNG and compressed ones, unpacked by the GPU or by us')
+    if r != 'vulkan':
+        # Twice the size, with every level the other way round in brightness.
+        def double(w, h, t):
+            rows = [b''.join(bytes(255 - v for v in t[k:k + 3]) + t[k + 3:k + 4] for k in range(y * w * 4, (y + 1) * w * 4, 4) for _ in range(2)) for y in range(h)]
+            return '.png', png(2 * w, 2 * h, b''.join(row * 2 for row in rows))
+        large = pack('large', double)
+        seen = [[scene(r + how, k, '--shaders', m, *large, GEKKO_VERTICES='cpu', GEKKO_TEXTURES='wait') for k in (0, 3)] for how in ('', '-fast') for m in ('wait', 'general')]
+        report('general program with texture packs, ' + r, None not in seen[0] and seen[0] == seen[1] and seen[2] == seen[3] and own != seen[2][1], 'as the special ones')
 
 for n in 'mp3player', 'oggplayer', 'modplay':
     wav = os.path.join(tmp, n + '.wav')
