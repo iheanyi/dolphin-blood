@@ -1,0 +1,58 @@
+namespace gekko
+
+fn in_of(run: str, game: str, known: str, all: str) -> InConfig { InConfig { dir: "", id: "GALE01", run: run.clone(), game: game.clone(), known: known.clone(), all: all.clone() } }
+
+fn in_speed(v: str) -> str { "[App]\nSpeed = $v\n" }
+
+test "settings are read and written like Dolphin's files" {
+    let text = "# mine\n[Core]\nMMU = True\ndsphle=False\n\n[Gecko]\n$$A = b\n04000000 00000001\n"
+    assert in_ini(text, "core", "DSPHLE") is .Some("False")
+    assert in_ini(text, "Gecko", "$$A") is .None
+    assert in_ini("[a]\nk = \"x y\"\nk = z = 1\n", "a", "k") is .Some("z = 1")
+    let a = in_ini_set(text, "Core", "DSPHLE", .Some("True"))
+    assert a == "# mine\n[Core]\nMMU = True\nDSPHLE = True\n\n[Gecko]\n$$A = b\n04000000 00000001\n"
+    assert in_ini_set(text, "Core", "New", .Some("1")) == "# mine\n[Core]\nMMU = True\ndsphle=False\nNew = 1\n\n[Gecko]\n$$A = b\n04000000 00000001\n"
+    assert in_ini_set(text, "App", "Speed", .Some("50")) == "${text}\n[App]\nSpeed = 50\n"
+    assert in_ini_set("", "App", "Speed", .Some("50")) == "[App]\nSpeed = 50\n"
+    assert in_ini_set("[App]\nSpeed = 50\nSpeed = 60\nx = 1\n", "App", "Speed", .None) == "[App]\nx = 1\n"
+    assert in_ini_set("[App]\nSpeed = 50\nSpeed = 60\nx = 1\n", "App", "Speed", .Some("70")) == "[App]\nSpeed = 70\nx = 1\n"
+    // Windows' line ends.
+    assert in_ini("[App]\r\nSpeed = 50\r\n", "App", "Speed") is .Some("50")
+}
+
+test "the run wins over the game, that over what is known, and that over the rest" {
+    assert in_number(in_of("", "", "", ""), "App.Speed") == 100
+    assert in_number(in_of("", "", "", in_speed("50")), "App.Speed") == 50
+    assert in_number(in_of("", "", in_speed("60"), in_speed("50")), "App.Speed") == 60
+    assert in_number(in_of("", in_speed("70"), in_speed("60"), in_speed("50")), "App.Speed") == 70
+    assert in_number(in_of(in_speed("80"), in_speed("70"), in_speed("60"), in_speed("50")), "App.Speed") == 80
+    // What isn't a choice doesn't count, but numbers between two steps do.
+    assert in_number(in_of(in_speed("fast"), in_speed("9"), in_speed("55"), in_speed("50")), "App.Speed") == 55
+    assert in_label(in_of(in_speed("55"), "", "", ""), in_find("App.Speed") ?? in_settings()[0].clone()) == "55%"
+    assert in_label(in_of(in_speed("0"), "", "", ""), in_find("App.Speed") ?? in_settings()[0].clone()) == "No limit"
+}
+
+test "every setting has a name of its own and starts as one of its choices" {
+    let all = in_settings()
+    for k in 0..all.len() {
+        let s = all[k].clone()
+        for j in 0..k { assert !in_same(all[j].name, s.name) }
+        if s.values == "text" { continue }
+        assert in_choices(s).len() > 1
+        assert in_choice(s, s.start) is .Some(_)
+        for q in in_choices(s) { assert in_choice(s, q.0) is .Some(_) }
+        for part in [s.page.clone(), s.title.clone(), s.help.clone(), s.values.clone()] { assert !std.text.contains(part, "\t") }
+    }
+}
+
+test "command lines and new files of cheats" {
+    let run = ""
+    assert in_told(mut run, "app.speed = 150") == ""
+    assert in_told(mut run, "Core.DSPHLE=false") == ""
+    assert run == "[App]\nSpeed = 150\n\n[Core]\nDSPHLE = False\n"
+    assert in_told(mut run, "App.Speed=5000") != ""
+    assert in_told(mut run, "App.Sped=50") != ""
+    assert in_told(mut run, "App.Speed") != ""
+    let kept = in_carry("[App]\nSpeed = 50\n[Controls]\nPadProfile1 = mine\n[Gecko]\n$$Old\n", "[Gecko]\n$$New\n04000000 00000001\n")
+    assert kept == "[Gecko]\n$$New\n04000000 00000001\n\n[App]\nSpeed = 50\n\n[Controls]\nPadProfile1 = mine\n"
+}
