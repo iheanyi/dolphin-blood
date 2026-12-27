@@ -10,6 +10,10 @@ extern service Front {
     fn present(pixels: u64, w: u32, h: u32, stride: u32) = "front_present";
     fn window() -> u64 = "front_window";
     fn window_done() = "front_window_done";
+    /// Whether the window changed its size since this was last asked.
+    fn window_moved() -> i32 = "front_window_moved";
+    /// The picture's width over its height: 0 is 4:3, less all of the screen.
+    fn shape(across: f32) = "front_shape";
     fn sound(source: u32, frames: u64, n: u32, rate: u32) = "front_sound";
     fn pace(ns: u64) -> i32 = "front_pace";
     fn say(text: [u8]) = "front_say";
@@ -160,7 +164,7 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
     while cover != 0 && left > 0 && !gekko.stopped(c) {
         early = early | Front.poll(pads)
         if (early & ASK_QUIT) != 0 { break }
-        gekko.gl_to_window(c, Front.window())
+        to_window(c)
         if !ready {
             let _ = gekko.app_cheats_run(c, mut cheats)
             gekko.run_jit(mut j, gekko.get(c, gekko.H_FRAMES) + 1)
@@ -208,6 +212,7 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
         if gekko.app_disc_due(c, mut wait) { Front.want_disc(gekko.app_disc_number(c)) }
         feed(mut speaker, 0, c.st + gekko.A_RING, gekko.get(c, gekko.A_FRAMES), gekko.speaker_rate(c))
         feed(mut disc, 1, c.st + gekko.D_RING, gekko.get(c, gekko.D_FRAMES), gekko.stream_rate(c))
+        Front.shape(gekko.gl_shape(c))
         // 486 MHz. Pacing says when the machine is behind; a few pictures are then not shown.
         let late = Front.pace(if (ask & ASK_FAST) != 0 { 0 } else { gekko.field_cycles(c) * 1000 / 486 }) != 0
         if late && skipped < 4 {
@@ -216,7 +221,7 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
         }
         skipped = 0
         if gekko.gl_alone(c) {
-            gekko.gl_to_window(c, Front.window())
+            to_window(c)
             if gekko.gl_present(c, 0, 0) { gekko.gl_shown(c) }
             Front.window_done()
             continue
@@ -229,6 +234,11 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
     let _ = gekko.Host.file_write(std.bytes.of_str("$saves/sram.raw"), gekko.save_sram(c))
     let _ = gekko.vk_close(c)
     0
+}
+/// Has the hardware renderer draw to the window until `window_done`.
+fn to_window(c: gekko.Cpu) needs { std.Unsafe, gekko.Pool, Front } {
+    if Front.window_moved() != 0 { gekko.gl_window_moved(c) }
+    gekko.gl_to_window(c, Front.window())
 }
 fn unsaved(wrong: str) needs { Front } { if wrong != "" { Front.say(std.bytes.of_str(wrong)) } }
 

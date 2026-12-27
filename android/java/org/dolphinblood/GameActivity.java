@@ -39,6 +39,8 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     native void start(String path, String saves, String name, boolean pal, int renderer, int scale);
     native void stop();
     native void surface(Surface s);
+    /** The surface is this big now. */
+    native void resized(int w, int h);
     native void pad(int port, boolean there, int hi, int lo);
     native void ask(int what);
     native void pause(boolean on);
@@ -51,6 +53,9 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     static final int SAVE = 2, LOAD = 4, RESET = 8, CHEATS = 32;
     private static final int PICK_DISC = 1, PICK_CHEATS = 2;
     private PadView touch;
+    private SurfaceView picture;
+    /** Width of the picture over its height; 0 for 4:3, less for all of the screen. */
+    private float across;
     /** Open files, kept because one that is garbage closes. */
     private final ArrayList<ParcelFileDescriptor> files = new ArrayList<>();
     /** The game's six-character code, "" for a program, and its discs: a digit, 0 for the first, then the address. */
@@ -71,11 +76,16 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         getWindow().getAttributes().layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
         FrameLayout box = new FrameLayout(this);
         box.setBackgroundColor(Color.BLACK);
-        // The picture is 4:3 whatever its size in pixels.
-        SurfaceView picture = new SurfaceView(this) {
+        // The picture's shape has nothing to do with its size in pixels. Sizes are as in `gl_frame`.
+        picture = new SurfaceView(this) {
             @Override protected void onMeasure(int w, int h) {
                 int mw = MeasureSpec.getSize(w), mh = MeasureSpec.getSize(h);
-                if (mw * 3 > mh * 4) mw = mh * 4 / 3; else mh = mw * 3 / 4;
+                if (across == 0) {
+                    if (mw * 3 > mh * 4) mw = mh * 4 / 3; else mh = mw * 3 / 4;
+                } else if (across > 0) {
+                    int w1 = (int) (mh * across + 0.5f);
+                    if (w1 <= mw) mw = w1; else mh = Math.min((int) (mw / across + 0.5f), mh);
+                }
                 setMeasuredDimension(mw, mh);
             }
         };
@@ -126,11 +136,17 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         android.os.Process.killProcess(android.os.Process.myPid());
     }
     @Override public void surfaceCreated(SurfaceHolder h) { surface(h.getSurface()); }
-    @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int hh) {}
+    @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int hh) { resized(w, hh); }
     @Override public void surfaceDestroyed(SurfaceHolder h) { surface(null); }
 
     /** Called from the machine's thread. */
     void say(String text) { runOnUiThread(() -> Toast.makeText(this, text, Toast.LENGTH_SHORT).show()); }
+    void shape(float to) {
+        runOnUiThread(() -> {
+            across = to;
+            picture.requestLayout();
+        });
+    }
     void rumble(int port, boolean on) {
         InputDevice d = devices[port] >= 0 ? InputDevice.getDevice(devices[port]) : null;
         Vibrator v = d != null ? d.getVibrator() : port == 0 ? (Vibrator) getSystemService(VIBRATOR_SERVICE) : null;

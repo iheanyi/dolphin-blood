@@ -17,11 +17,12 @@ extern void gekko_app(int32_t what, const uint8_t *path, size_t, const uint8_t *
 
 static JavaVM *vm;
 static jobject screen;  // the GameActivity
-static jmethodID m_say, m_rumble, m_want_disc;
+static jmethodID m_say, m_rumble, m_want_disc, m_shape;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 static ANativeWindow *window;
 static int win_w, win_h;
+static int view_w, view_h, moved;  // the size on the screen, and whether it changed since the machine last asked
 static uint32_t pads[4][3] = {{1, 0x00808080u, 0x80800000u}};
 // Buttons touched since the machine last looked, so that a tap shorter than a field still counts.
 static uint32_t tapped[4];
@@ -89,6 +90,13 @@ void front_want_disc(uint32_t now) {
   JNIEnv *e = env_here();
   (*e)->CallVoidMethod(e, screen, m_want_disc, (jint)now);
 }
+void front_shape(float across) {
+  static float was;
+  if (across == was) return;
+  was = across;
+  JNIEnv *e = env_here();
+  (*e)->CallVoidMethod(e, screen, m_shape, (jfloat)across);
+}
 static _Thread_local uint8_t *answer;
 static _Thread_local size_t answer_len;
 void front_answer(const uint8_t *b, size_t n) {
@@ -130,6 +138,13 @@ static pthread_mutex_t drawing = PTHREAD_MUTEX_INITIALIZER;
 uint64_t front_window(void) {
   pthread_mutex_lock(&drawing);
   return (uint64_t)window;
+}
+int32_t front_window_moved(void) {
+  pthread_mutex_lock(&lock);
+  int m = moved;
+  moved = 0;
+  pthread_mutex_unlock(&lock);
+  return m;
 }
 void front_window_done(void) { pthread_mutex_unlock(&drawing); }
 
@@ -238,6 +253,7 @@ static void j_start(JNIEnv *e, jobject self, jstring path, jstring saves, jstrin
   m_say = (*e)->GetMethodID(e, k, "say", "(Ljava/lang/String;)V");
   m_rumble = (*e)->GetMethodID(e, k, "rumble", "(IZ)V");
   m_want_disc = (*e)->GetMethodID(e, k, "wantDisc", "(I)V");
+  m_shape = (*e)->GetMethodID(e, k, "shape", "(F)V");
   struct job *j = malloc(sizeof *j);
   *j = (struct job){text(e, path), text(e, saves), text(e, name), pal, renderer, scale};
   pthread_attr_t a;
@@ -261,6 +277,12 @@ static void j_surface(JNIEnv *e, jobject self, jobject s) {
   win_w = win_h = 0;
   pthread_mutex_unlock(&lock);
   pthread_mutex_unlock(&drawing);
+}
+static void j_resized(JNIEnv *e, jobject self, jint w, jint h) {
+  pthread_mutex_lock(&lock);
+  if (view_w && (w != view_w || h != view_h)) moved = 1;
+  view_w = w, view_h = h;
+  pthread_mutex_unlock(&lock);
 }
 static void j_pad(JNIEnv *e, jobject self, jint port, jboolean there, jint hi, jint lo) {
   pthread_mutex_lock(&lock);
@@ -312,7 +334,7 @@ int32_t front_on_load(uint64_t v) {
   if ((*vm)->GetEnv(vm, (void **)&e, JNI_VERSION_1_6) != JNI_OK) return -1;
   static const JNINativeMethod m[] = {
       {"start", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZII)V", j_start}, {"stop", "()V", j_stop},
-      {"surface", "(Landroid/view/Surface;)V", j_surface}, {"pad", "(IZII)V", j_pad},
+      {"surface", "(Landroid/view/Surface;)V", j_surface}, {"resized", "(II)V", j_resized}, {"pad", "(IZII)V", j_pad},
       {"ask", "(I)V", j_ask}, {"pause", "(Z)V", j_pause}, {"fast", "(Z)V", j_fast},
       {"options", "(IZZZ)V", j_options}, {"disc", "(I)V", j_disc}, {"key", "(IZ)V", j_key}};
   jclass k = (*e)->FindClass(e, "org/dolphinblood/GameActivity");

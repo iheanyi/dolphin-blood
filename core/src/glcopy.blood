@@ -256,11 +256,20 @@ fn gl_shows(c: Cpu, e: u64, at: u32, high: u32, stride: u32) -> bool needs { std
 pub fn gl_shown(c: Cpu) needs { std.Unsafe, Pool } { vk_or_show_end(get64(c, GL_AT)) }
 /// Draws to `window`, an ANativeWindow, from now on; 0 for none.
 pub fn gl_to_window(c: Cpu, window: u64) needs { std.Unsafe, Pool } { vk_or_window(get64(c, GL_AT), window) }
-/// Draws `at`, an RGBA picture of `wide` by `high`, instead of the console's.
+/// The window has another size than before. OpenGL notices by itself.
+pub fn gl_window_moved(c: Cpu) needs { std.Unsafe, Pool } {
+    let g = get64(c, GL_AT)
+    if g != 0 && ld64(g + GL_VK) != 0 { Pool.store(ld64(g + GL_VK) + VKO_STALE, 1) }
+}
+/// Draws `at`, an RGBA picture of `wide` by `high`, instead of the console's. It is 4:3 whatever shape games have.
 pub fn gl_present_rgba(c: Cpu, at: u64, wide: u32, high: u32, w: i32, h: i32) -> bool needs { std.Unsafe, Pool } {
-    if vk_or_show_start(get64(c, GL_AT), w, h) == 0 { return false }
-    vk_or_show_memory(get64(c, GL_AT), at, wide, high, wide * 4, 1)
-    true
+    let g = get64(c, GL_AT)
+    let shape = ld32(g + GL_SHAPE)
+    st32(g + GL_SHAPE, 0)
+    let there = vk_or_show_start(g, w, h) != 0
+    st32(g + GL_SHAPE, shape)
+    if there { vk_or_show_memory(g, at, wide, high, wide * 4, 1) }
+    there
 }
 /// What was just drawn for the window, as a BMP file.
 @overflow(wrap)
