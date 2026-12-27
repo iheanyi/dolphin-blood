@@ -682,8 +682,10 @@ fn gl_vertex_body(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
         b.push_str("vec4 q=vec4(fma(X[0].x,v.x,X[0].y*v.z),fma(X[0].z,v.y,X[0].w*v.z),fma(X[1].x,v.z,X[1].y)*(1.0-0.0000001),-v.z);\n")
     } else { b.push_str("vec4 q=vec4(fma(X[0].x,v.x,X[0].y),fma(X[0].z,v.y,X[0].w),fma(X[1].x,v.z,X[1].y),1.0);\n") }
     b.push_str("near=q.z+q.w;far=-q.z;\n")
+    // OpenGL ES has no fused multiply-add; this way round depths are as exact while both numbers are the same.
+    let depth = if (gl_get(k, GLK_FLAGS) & GLF_ES) != 0 { "X[1].z*(q.z+q.w)+(X[1].w-X[1].z)*q.w" } else { "fma(q.z,X[1].z,q.w*X[1].w)" }
     // The console's grid is a sixteenth of a pixel off.
-    b.push_str("P=vec4(q.xy*X[2].xy+q.w*(X[2].zw+at.xy-0.0625*part),fma(q.z,X[1].z,q.w*X[1].w),q.w);\n")
+    b.push_str("P=vec4(q.xy*X[2].xy+q.w*(X[2].zw+at.xy-0.0625*part),$depth,q.w);\n")
     if (w & GLV_SNAP) != 0 { b.push_str("if(q.w>0.0)P.xy=(floor((P.xy/q.w+0.0625)*16.0+0.5)-1.0)*0.0625*q.w;\n") }
     if (w & GLV_SLIP) != 0 { b.push_str("S=vec3(P.xy-(q.xy*X[2].xy+q.w*(X[2].zw+at.xy)),max(abs(q.x),abs(q.y))>q.w||q.z>0.0||near<0.0?1.0:0.0);\n") }
     if (w & GLV_STILL) != 0 {
