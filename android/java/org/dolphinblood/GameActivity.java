@@ -34,6 +34,11 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
 
     /** Settings for `start`, which comes after. `language` is 0 to 5. */
     native void options(int language, boolean component, boolean interpretedSound);
+    /**
+     * Sound settings, at any time: volume 0 to 100, muted, milliseconds of sound to keep waiting (40 to 512), whether to
+     * repeat sound when the game is too slow, and whether to be silent at full speed.
+     */
+    native void sound(int volume, boolean muted, int buffer, boolean fill, boolean hush);
     native void start(String path, String saves, String name, boolean pal, int renderer, int scale);
     native void stop();
     native void surface(Surface s);
@@ -96,6 +101,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             if (uri != null && !game.isEmpty() && !discs.contains(n + uri)) discs.add(n + uri);
         }
         options(language(), option("component"), option("interpretedSound"));
+        applySound();
         start("fd:" + file, getFilesDir() + "/saves", name.replace('/', '_'), false,
               GRAPHICS[graphics()][0], GRAPHICS[graphics()][1]);
     }
@@ -188,6 +194,11 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     private static final String[] LANGUAGES = {"English", "German", "French", "Spanish", "Italian", "Dutch"};
     private int language() { return Math.max(0, Math.min(5, getPreferences(MODE_PRIVATE).getInt("language", 0))); }
     private boolean option(String name) { return getPreferences(MODE_PRIVATE).getBoolean(name, false); }
+    /** Passes on the sound settings: call it after changing one. */
+    void applySound() {
+        android.content.SharedPreferences p = getPreferences(MODE_PRIVATE);
+        sound(p.getInt("volume", 100), p.getBoolean("muted", false), p.getInt("buffer", 80), p.getBoolean("fill", true), p.getBoolean("hush", false));
+    }
     private void flip(String name) { getPreferences(MODE_PRIVATE).edit().putBoolean(name, !option(name)).apply(); }
 
     private void settings() {

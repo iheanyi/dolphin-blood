@@ -1,5 +1,4 @@
 // The Android side of the app: window, sound, input and the Java natives.
-#include <aaudio/AAudio.h>
 #include <android/log.h>
 #include <android/native_window_jni.h>
 #include <jni.h>
@@ -28,6 +27,7 @@ static uint32_t tapped[4];
 static uint32_t asked;
 static int paused, fast;
 static int options[3];  // language, component cable, interpreted sound
+static _Atomic int sounds[5] = {100, 0, 80, 1, 0};  // see sound_option in main.blood
 static int next_disc = -1;  // the file of the disc to change to
 static pthread_t runner;
 static int running;
@@ -41,7 +41,15 @@ static JNIEnv *env_here(void) {
 // ---- Called by the machine -------------------------------------------------------------------------
 
 uint32_t front_poll(uint64_t out) {
+  static int resting;
   pthread_mutex_lock(&lock);
+  // Says so before it waits, so that the sound can rest as well.
+  if (paused && !(asked & 1) && !resting) {
+    resting = 1;
+    pthread_mutex_unlock(&lock);
+    return 128;
+  }
+  resting = 0;
   while (paused && !(asked & 1)) pthread_cond_wait(&changed, &lock);
   memcpy((void *)out, pads, sizeof pads);
   for (int k = 0; k < 4; k++) ((uint32_t *)out)[k * 3 + 1] |= tapped[k], tapped[k] = 0;
@@ -72,6 +80,7 @@ void front_say(const uint8_t *s, size_t n) {
 }
 
 int32_t front_option(uint32_t k) { return options[k]; }
+int32_t front_sound_option(uint32_t k) { return sounds[k]; }
 int32_t front_disc(void) {
   pthread_mutex_lock(&lock);
   int fd = next_disc;
@@ -125,32 +134,6 @@ uint64_t front_window(void) {
   return (uint64_t)window;
 }
 void front_window_done(void) { pthread_mutex_unlock(&drawing); }
-
-struct source { AAudioStream *s; uint32_t rate; };
-static struct source sources[2];
-void front_sound(uint32_t k, uint64_t frames, uint32_t n, uint32_t rate) {
-  struct source *o = &sources[k & 1];
-  if (o->s && (o->rate != rate || AAudioStream_getState(o->s) == AAUDIO_STREAM_STATE_DISCONNECTED)) {
-    AAudioStream_close(o->s);
-    o->s = 0;
-  }
-  if (!o->s) {
-    AAudioStreamBuilder *b;
-    if (AAudio_createStreamBuilder(&b) != AAUDIO_OK) return;
-    AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
-    AAudioStreamBuilder_setChannelCount(b, 2);
-    AAudioStreamBuilder_setSampleRate(b, (int32_t)rate);
-    AAudioStreamBuilder_setBufferCapacityInFrames(b, 6000);
-    aaudio_result_t r = AAudioStreamBuilder_openStream(b, &o->s);
-    AAudioStreamBuilder_delete(b);
-    if (r != AAUDIO_OK) { o->s = 0; return; }
-    o->rate = rate;
-    AAudioStream_setBufferSizeInFrames(o->s, 4000);
-    AAudioStream_requestStart(o->s);
-  }
-  // What doesn't fit is dropped, so sound never falls behind the picture.
-  AAudioStream_write(o->s, (const void *)frames, (int32_t)n, 0);
-}
 
 static int64_t now_ns(void) {
   struct timespec t;
@@ -246,6 +229,9 @@ static void j_fast(JNIEnv *e, jobject self, jboolean on) { fast = on; }
 static void j_options(JNIEnv *e, jobject self, jint language, jboolean component, jboolean lle) {
   options[0] = language, options[1] = component, options[2] = lle;
 }
+static void j_sound(JNIEnv *e, jobject self, jint volume, jboolean muted, jint buffer, jboolean fill, jboolean hush) {
+  sounds[0] = volume, sounds[1] = muted, sounds[2] = buffer, sounds[3] = fill, sounds[4] = hush;
+}
 static void j_disc(JNIEnv *e, jobject self, jint fd) {
   pthread_mutex_lock(&lock);
   next_disc = fd;
@@ -275,7 +261,7 @@ int32_t front_on_load(uint64_t v) {
       {"start", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZII)V", j_start}, {"stop", "()V", j_stop},
       {"surface", "(Landroid/view/Surface;)V", j_surface}, {"pad", "(IZII)V", j_pad},
       {"ask", "(I)V", j_ask}, {"pause", "(Z)V", j_pause}, {"fast", "(Z)V", j_fast},
-      {"options", "(IZZ)V", j_options}, {"disc", "(I)V", j_disc}};
+      {"options", "(IZZ)V", j_options}, {"sound", "(IZIZZ)V", j_sound}, {"disc", "(I)V", j_disc}};
   jclass k = (*e)->FindClass(e, "org/dolphinblood/GameActivity");
   if (!k || (*e)->RegisterNatives(e, k, m, sizeof m / sizeof *m) != 0) return -1;
   static const JNINativeMethod call = {"call", "(ILjava/lang/String;[BI)[B", j_call};

@@ -234,6 +234,8 @@ fn splash(mut j: gekko.Jit, s: Screen, o: Options, event: u64, mut sound: Sound,
             gekko.run_jit(mut j, gekko.get(c, gekko.H_FRAMES) + 1)
             play(mut sound, c)
             ready = if ren != 0 { gekko.showing(c) } else { gekko.gl_showing(c) }
+            // The machine waits from then on.
+            if ready { gekko.au_set(sound.mixer, gekko.AU_RUNNING, 0) }
         }
         let n = ((std.perf.now_ns() - from) * 60 / 1_000_000_000).to_u32()
         if ready && n >= gekko.SPLASH_FRAMES - 20 || n > 600 { left -= 1 }
@@ -277,6 +279,7 @@ fn show(mut j: gekko.Jit, o: Options) -> u8 needs { std.Unsafe, gekko.Host, gekk
     let sound = open_sound(o.sounds, o.heard)
     let cheats = gekko.rt_cheats_read(read_cheats(c, o))
     if o.splash && o.shot_at == 0 && !splash(mut j, screen, o, event, mut sound, mut cheats) { return 0 }
+    gekko.au_set(sound.mixer, gekko.AU_RUNNING, 1)
     let over = open_menu(screen)
     let ask = gekko.AppAsk { fields: 0 }
     let due = std.perf.now_ns()

@@ -10,7 +10,8 @@ extern service Front {
     fn present(pixels: u64, w: u32, h: u32, stride: u32) = "front_present";
     fn window() -> u64 = "front_window";
     fn window_done() = "front_window_done";
-    fn sound(source: u32, frames: u64, n: u32, rate: u32) = "front_sound";
+    /// 0 volume, 1 muted, 2 milliseconds to keep waiting, 3 fill gaps, 4 silent at full speed.
+    fn sound_option(k: u32) -> i32 = "front_sound_option";
     fn pace(ns: u64) -> i32 = "front_pace";
     fn say(text: [u8]) = "front_say";
     /// 0 the console's language, 1 whether it has a component cable, 2 whether its sound is interpreted.
@@ -29,6 +30,7 @@ const ASK_RESET: u32 = 8
 const ASK_FAST: u32 = 16
 const ASK_CHEATS: u32 = 32 // read their file again
 const ASK_DISC: u32 = 64
+const ASK_HOLD: u32 = 128 // the next call waits until the game goes on
 
 @export("JNI_OnLoad") pub fn loaded(vm: u64, reserved: u64) -> i32 { provide { Front } { Front.on_load(vm) } }
 
@@ -38,7 +40,7 @@ const ASK_DISC: u32 = 64
 @export("gekko_run")
 pub fn run(path: [u8], saves: [u8], name: [u8], pal: i32, renderer: i32, scale: i32) -> i32 {
     provide { std.Unsafe } {
-        provide { gekko.Host, gekko.Code, gekko.Sym, gekko.Pool, gekko.PoolSym, Front } {
+        provide { gekko.Host, gekko.Code, gekko.Sym, gekko.Pool, gekko.PoolSym, Front, AAudio, SoundSym } {
             return play(std.text.from_utf8_lossy(path), std.text.from_utf8_lossy(saves), std.text.from_utf8_lossy(name), pal != 0, renderer, scale.to_u32())
         }
     }
@@ -75,21 +77,7 @@ fn app_row(mut out: Vec<u8>, l: str) {
 }
 fn read_cheats(path: str) -> gekko.RtCheats needs { std.Unsafe, gekko.Host } { gekko.rt_cheats_read(std.text.from_utf8_lossy(gekko.read_file(path))) }
 
-struct Heard { count: u32 }
-
-/// Hands over the frames a sound ring gained.
-@overflow(wrap)
-fn feed(mut h: Heard, source: u32, ring: u64, total: u32, rate: u32) needs { std.Unsafe, Front } {
-    let n = total - h.count
-    let from = h.count % gekko.A_CAP
-    h.count = total
-    if n == 0 || n > gekko.A_CAP { return }
-    let first = std.num.min(n, gekko.A_CAP - from)
-    Front.sound(source, ring + from.to_u64() * 4, first, rate)
-    if n > first { Front.sound(source, ring, n - first, rate) }
-}
-
-fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) -> i32 needs { std.Unsafe, gekko.Host, gekko.Code, gekko.Sym, gekko.Pool, gekko.PoolSym, Front } {
+fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) -> i32 needs { std.Unsafe, gekko.Host, gekko.Code, gekko.Sym, gekko.Pool, gekko.PoolSym, Front, AAudio, SoundSym } {
     let j = try {
         let c = gekko.power_on(pal)?
         gekko.load_file(c, path)?
@@ -121,8 +109,7 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
     }
     if !gekko.gl_alone(c) { gekko.gpu_threads(c, 0) }
     let pads = gekko.Host.zeroed(4096)
-    let speaker = Heard { count: 0 }
-    let disc = Heard { count: 0 }
+    let sound = open_sound()
     let skipped: u32 = 0
     // The loading screen, as on the desktop: the machine starts under it and waits once it has a picture.
     let cover = if gekko.gl_alone(c) { gekko.splash_open() } else { 0 }
@@ -131,7 +118,7 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
     let left: u32 = 20
     let early: u32 = 0 // what was asked for meanwhile
     while cover != 0 && left > 0 && !gekko.stopped(c) {
-        early = early | Front.poll(pads)
+        early = early | poll(sound, pads)
         if (early & ASK_QUIT) != 0 { break }
         gekko.gl_to_window(c, Front.window())
         if !ready {
@@ -147,7 +134,7 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
         let _ = Front.pace(16_666_667)
     }
     while !gekko.stopped(c) {
-        let ask = Front.poll(pads) | early
+        let ask = poll(sound, pads) | early
         early = 0
         if (ask & ASK_QUIT) != 0 { break }
         if (ask & ASK_SAVE) != 0 {
@@ -172,8 +159,7 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
         gekko.run_jit(mut j, gekko.get(c, gekko.H_FRAMES) + 1)
         gekko.log_field(c)
         if gekko.app_disc_due(c, mut wait) { Front.want_disc(gekko.app_disc_number(c)) }
-        feed(mut speaker, 0, c.st + gekko.A_RING, gekko.get(c, gekko.A_FRAMES), gekko.speaker_rate(c))
-        feed(mut disc, 1, c.st + gekko.D_RING, gekko.get(c, gekko.D_FRAMES), gekko.stream_rate(c))
+        play_sound(mut sound, c, (ask & ASK_FAST) != 0)
         // 486 MHz. Pacing says when the machine is behind; a few pictures are then not shown.
         let late = Front.pace(if (ask & ASK_FAST) != 0 { 0 } else { gekko.field_cycles(c) * 1000 / 486 }) != 0
         if late && skipped < 4 {
@@ -191,5 +177,6 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
         if w != 0 && h != 0 && at + stride * h <= gekko.RAM_SIZE { Front.present(gekko.host(c, at), w, h, stride) }
     }
     let _ = gekko.Host.file_write(std.bytes.of_str("$saves/sram.raw"), gekko.save_sram(c))
+    if sound.stream != 0 { let _ = AAudio.close(sound.stream) }
     0
 }
