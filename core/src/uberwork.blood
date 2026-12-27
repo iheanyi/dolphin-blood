@@ -67,9 +67,9 @@ fn ub_prepare(g: u64, u: u64) needs { std.Unsafe, Pool } {
     let metal = (caps & GLC_METAL) != 0
     let flags = caps & GLC_ES | (if metal { GLF_METAL | ld32(g + GL_SCALE) << 8 } else { 0 }) | (if ld32(g + GL_FAST) == 0 || (caps & GLC_CLAMP) == 0 { GLF_DEPTH } else { 0 })
     let two = (caps & (GLC_FETCH | GLC_DUAL)) == GLC_DUAL
-    // For each: coordinates, whether it changes depths, and the source factor `ub_fold` has to leave to OpenGL.
-    for q in [(1u32, 0u32, 1u32), (0, 0, 1), (2, 0, 1), (1, GLF_DEPTH, 1), (3, 0, 1), (4, 0, 1), (5, 0, 1), (6, 0, 1), (7, 0, 1), (8, 0, 1), (1, 0, 0x307), (1, 0, 0x306), (2, 0, 0x307), (2, 0, 0x306)] {
-        if q.2 != 1 && !two { break }
+    // For each: coordinates, whether it changes depths or, with Metal, marks pixels, and the source factor `ub_fold` has to leave to OpenGL.
+    for q in [(1u32, 0u32, 1u32), (0, 0, 1), (2, 0, 1), (1, GLF_DEPTH, 1), (3, 0, 1), (4, 0, 1), (5, 0, 1), (6, 0, 1), (7, 0, 1), (8, 0, 1), (1, GLF_BOX, 1), (0, GLF_BOX, 1), (1, GLF_BOX | GLF_DEPTH, 1), (1, 0, 0x307), (1, 0, 0x306), (2, 0, 0x307), (2, 0, 0x306)] {
+        if q.2 != 1 && !two || (q.1 & GLF_BOX) != 0 && !metal { continue }
         let n = u + UB_KEYED
         for i in 0..GLR_UNI / 2 { st64(n + i * 8, 0) }
         gl_put(n, GLR_MASK, if (caps & GLC_FETCH) != 0 { 3 } else { 1 })
@@ -140,7 +140,6 @@ fn ub_take(g: u64, u: u64, id: u32) needs { std.Unsafe, Pool } {
     st32(j + UBJ_PROG, p)
     // See `ub_program` for what happens to one that failed.
     Pool.store(j, if p == 0 { 0 } else { UBS_READY })
-    if p != 0 { ub_keep(u, id) }
 }
 /// What `mtl_pipeline` calls `how`, for a kept key.
 fn ub_how(k: u64) -> u32 needs { std.Unsafe } {
@@ -180,6 +179,8 @@ fn on_shaders(g: u64, mem: u64, index: u32, count: u32) {
             if !ok { } else if own != 0 { ub_make_gl(own, u, id, made, u + UB_RESULTS + index.to_u64() * UB_QUEUE * 8) } else if std.os.target() is .MacOs { ub_make_metal(ld64(g + GL_METAL), k, ub_how(k), j + UBJ_MADE) }
             Pool.store(u + UB_RESULTS + (index.to_u64() * UB_QUEUE + made) * 8, id.to_u64())
             made += 1
+            // Here, as a disk can take its time.
+            if ld64(j + UBJ_MADE) != 0 { ub_keep(u, id) }
             Pool.post(j + UBJ_STEP, 2)
         }
         if own != 0 { ub_context_leave(own) }
@@ -405,12 +406,10 @@ fn ub_sum(u: u64, k: u64) -> u64 needs { std.Unsafe } {
     for i in 0..UB_KEY / 8 - 1 { h = stir(h, ld64(k + i * 8)) }
     h
 }
-/// Adds key `id` to the list if it isn't on it.
+/// Adds key `id` to the list if it wasn't on it. One may get there twice, which does no harm.
 @overflow(wrap)
 fn ub_keep(u: u64, id: u32) needs { std.Unsafe, Pool } {
-    let j = ub_job(u, id)
-    if ld8(u + UB_FILE) == 0 || ld32(j + UBJ_KEPT) != 0 { return }
-    st32(j + UBJ_KEPT, 1)
+    if ld8(u + UB_FILE) == 0 || ld32(ub_job(u, id) + UBJ_KEPT) != 0 { return }
     let k = ub_at(u, id)
     st64(k + UB_KEY - 8, ub_sum(u, k))
     let file = Pool.ub_open(u + UB_FILE, c"ab")
