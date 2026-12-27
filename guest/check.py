@@ -9,6 +9,10 @@ here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, here)
 import check_pe, mkwia
 gekko = os.path.join(here, '..', 'out', 'gekko')
+# Sample programs of devkitPro and others, which aren't in the repository.
+samples = [n + '.dol' for n in ('snd_mp3player', 'snd_oggplayer', 'snd_modplay', 'acube', 'lesson06', 'texturetest', 'triangle', 'gxSprites')]
+absent = [n for n in samples if not os.path.exists(os.path.join(here, n))]
+if absent: sys.exit(f'Missing from guest/: {", ".join(absent)}. In a new worktree, copy them from the main one.')
 tmp = tempfile.mkdtemp()
 failed = False
 
