@@ -58,6 +58,8 @@ pub extern service Pool {
     @indirect fn glx_3(f: u64, a: u32, b: u32, c: u32);
     @indirect fn glx_4(f: u64, a: u32, b: u32, c: u32, d: u32);
     @indirect fn glx_5(f: u64, a: u32, b: u32, c: u32, d: u32, e: u32);
+    @indirect fn glx_6(f: u64, a: u32, b: u32, c: u32, d: u32, e: u32, g: u8);
+    @indirect fn glx_blit(f: u64, a: i32, b: i32, c: i32, d: i32, e: i32, g: i32, h: i32, i: i32, what: u32, how: u32);
     @indirect fn glx_0u(f: u64) -> u32;
     @indirect fn glx_1u(f: u64, a: u32) -> u32;
     @indirect fn glx_1b(f: u64, a: u32) -> u8;
@@ -121,6 +123,12 @@ pub extern service Pool {
     @target(os: "macos") @objc("objectAtIndexedSubscript:") fn mtl_nth(o: MtlId, n: u64) -> u64
     @target(os: "macos") @objc("depthAttachment") fn mtl_pass_depth(o: MtlId) -> u64
     @target(os: "macos") @objc("setTexture:") fn mtl_set_texture(o: MtlId, t: u64)
+    @target(os: "macos") @objc("setResolveTexture:") fn mtl_set_resolve(o: MtlId, t: u64)
+    @target(os: "macos") @objc("setDepthResolveFilter:") fn mtl_set_resolve_depth(o: MtlId, how: u64)
+    @target(os: "macos") @objc("supportsTextureSampleCount:") fn mtl_can_samples(o: MtlId, n: u64) -> bool
+    @target(os: "macos") @objc("setTextureType:") fn mtl_set_kind(o: MtlId, v: u64)
+    @target(os: "macos") @objc("setSampleCount:") fn mtl_set_samples(o: MtlId, n: u64)
+    @target(os: "macos") @objc("setRasterSampleCount:") fn mtl_set_raster(o: MtlId, n: u64)
     @target(os: "macos") @objc("setStoreAction:") fn mtl_set_store(o: MtlId, v: u64)
     @target(os: "macos") @objc("setLoadAction:") fn mtl_set_load(o: MtlId, v: u64)
     @target(os: "macos") @objc("setClearColor:") fn mtl_set_clear_color(o: MtlId, move v: MtlColor)

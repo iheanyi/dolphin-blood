@@ -9,6 +9,9 @@ pub const GLS_FILTER: u32 = 0 // 0 as the game says, 1 nearest, 2 linear
 pub const GLS_SHARP: u32 = 1 // anisotropic filtering: 1, 2, 3 or 4 for up to 2, 4, 8 or 16 samples
 pub const GLS_ASPECT: u32 = 2 // shape of the picture: 0 4:3, 1 what the game seems made for, 2 16:9, 3 the window's
 pub const GLS_WIDE: u32 = 3 // 1 to show more of the world where the picture is wider than the game's, not stretch it
+// These two are for `gl_first` and stay as they are until the renderer starts again.
+pub const GLS_MSAA: u32 = 4 // antialiasing: 1, 2 or 3 for 2, 4 or 8 samples of each pixel
+pub const GLS_SSAA: u32 = 5 // 1 to work out the colour of each of those as well, which costs as much as so many pixels
 
 @inline(always) @overflow(wrap) fn gl_setting(g: u64, which: u32) -> u32 needs { std.Unsafe } { ld32(g + GL_SETS + which.to_u64() * 4) }
 
@@ -20,6 +23,14 @@ pub fn gl_set(c: Cpu, which: u32, value: u32) needs { std.Unsafe } {
     if g == 0 || which >= 24 || gl_setting(g, which) == value { return }
     st32(g + GL_SETS + which.to_u64() * 4, value)
     gx_dirty(c)
+}
+
+/// What the settings `s` add to `mode` of `gl_start`.
+pub fn gl_first(s: [(u32, u32)]) -> u32 {
+    let many: u32 = 0
+    let each: u32 = 0
+    for q in s { if q.0 == GLS_MSAA { many = q.1 } else if q.0 == GLS_SSAA { each = q.1 } }
+    many << 8 | each << 10
 }
 
 /// The setting and value a command line option stands for, if it is one of these.
@@ -44,10 +55,17 @@ pub fn gl_option(name: str, value: str) -> Option<(u32, u32)> {
             _ => 0,
         })),
         "--widescreen-hack" => .Some((GLS_WIDE, if value == "on" { 1 } else { 0 })),
+        "--msaa" => .Some((GLS_MSAA, match value {
+            "2" => 1u32,
+            "4" => 2,
+            "8" => 3,
+            _ => 0,
+        })),
+        "--ssaa" => .Some((GLS_SSAA, if value == "on" { 1 } else { 0 })),
         _ => .None,
     }
 }
-pub const GL_OPTIONS: str = "[--filter game|nearest|linear] [--anisotropy 1|2|4|8|16] [--aspect 4:3|auto|16:9|stretch] [--widescreen-hack on|off]"
+pub const GL_OPTIONS: str = "[--filter game|nearest|linear] [--anisotropy 1|2|4|8|16] [--aspect 4:3|auto|16:9|stretch] [--widescreen-hack on|off] [--msaa 1|2|4|8] [--ssaa on|off]"
 
 /// How unit `u` filters, as in the key: as the game says, changed by the settings where the game bears it. `can`
 /// is whether the hardware does the filtering. From `GetSamplerState` in Dolphin's TextureCacheBase.cpp.
