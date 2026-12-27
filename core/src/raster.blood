@@ -384,7 +384,7 @@ fn slope3(dx: u64, dy: u64, base: u64, f0: f32, f1: f32, f2: f32, e: Edges) need
 @overflow(wrap)
 fn raster(c: Cpu, a: u64, b: u64, d: u64) needs { std.Unsafe, Pool } {
     if gl_on(c) {
-        gl_triangle(c, a, b, d)
+        if ld32(get64(c, GL_AT) + GL_NOW) == 0 { gl_triangle(c, a, b, d) }
         if gl_alone(c) { return }
     }
     for k in 0..get(c, R_SCN) {

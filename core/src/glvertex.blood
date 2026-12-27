@@ -1,0 +1,923 @@
+/// The hardware renderer's vertices, when the GPU transforms and lights them. Draws come here from `draw` in
+/// `vertex.blood` with their vertices still as the game wrote them. They are only decoded, and joined into
+/// batches with indices for as long as nothing the programs look at changes. `gl_vertex_body` writes the program
+/// that does what `sp_place` and `sp_finish` do otherwise, once for all graphics interfaces.
+///
+/// What the GPU can't do goes the old way, see `gl_why`.
+namespace gekko
+
+// In the hardware renderer's block.
+const GL_HARD: u64 = 0x80 // the GPU may do this at all
+const GL_NOW: u64 = 0x84 // how the batch's vertices are kept: 0 transformed, 1 as here
+const GL_FRESH: u64 = 0x88 // GL_NEXT changed since it was last looked at
+const GL_FORMED: u64 = 0x8C // 0 when GL_FORM is out of date
+pub const GL_MOVED: u64 = 0x90 // a matrix, light or colour changed since the numbers were collected
+const GL_INDICES: u64 = 0x94 // indices waiting
+const GL_ATTRS: u64 = 0x98 // attributes in GL_ATTR
+const GL_TAIL: u64 = 0x9C // the last batch may hold the triangle whose depth slope zfreeze repeats
+const GL_NUMBERS: u64 = 0xA0 // vectors in GL_VREC
+const GL_BATCHES: u64 = 0xA4 // handed over since the start, by either way
+const GL_SEND: u64 = 0xB4 // GL_VREC changed since the GPU got it
+// Of the last draw: indices up to its end, its key's GLK_VERT, and the scissor offset's register.
+const GL_LAST: u64 = 0xA8
+const GL_LASTW: u64 = 0xAC
+const GL_LASTO: u64 = 0xB0
+const GL_LASTX: u64 = 0xE8 // i32 x 2: the offset of its scissor rectangle, which may have wrapped around
+const GL_LASTC: u64 = 0xB8 // what it culls, as in the register
+const GL_FROZEN: u64 = 0xBC // zfreeze has been used, so every batch has to leave its slope
+const GL_WHY: u64 = 0xC0 // u32 x 9: draws by what `gl_why` says
+const GL_CROWDED: u64 = 0xE4 // the vertex has more parts than programs are sure to have inputs for
+const GL_FORM: u64 = 0x4000 // the key's words from GLK_VERT on, for the current registers
+const GL_VREC: u64 = 0x5000 // the program's numbers, for the batch
+const GL_VNEXT: u64 = 0x6000 // and for the current registers
+const GL_ATTR: u64 = 0x7000 // SpAttr x 16, with places in the decoded vertex
+const GL_KEPT: u64 = 0x50_0000 // vertices without those marked as skipped
+const GL_KEPT_ROOM: u32 = 0x8_0000
+const GL_INDEX: u64 = 0x58_0000 // u16
+const GL_INDEX_ROOM: u32 = 0x4_0000
+
+// The key's words about vertices.
+const GLK_VERT: u64 = 96 // layout, then GLV_...
+const GLK_CHAN: u64 = 97 // of each colour: control | alpha control << 15 | worked out << 31
+const GLK_GENS: u64 = 99 // of each coordinate: its register | normalise << 18 | the vertex has its source << 19
+// The layout: what each decoded vertex holds, in this order.
+const GLV_IDX: u32 = 1 // indices of 9 matrices, a byte each, and 3 of nothing
+const GLV_NORMAL: u32 = 2 // f32 x 3
+const GLV_TANGENTS: u32 = 4 // f32 x 6
+const GLV_COLOR: u32 = 8 // two bits: r, g, b, a bytes
+const GLV_COORD: u32 = 32 // eight bits: f32 x 2
+const GLV_LAYOUT: u32 = 0x1FFF
+const GLV_PERSP: u32 = 1 << 13
+const GLV_DUAL: u32 = 1 << 14 // coordinates go through a second matrix
+const GLV_OWN: u32 = 1 << 16 // nine bits: the vertex chooses the matrix for its position, and for each coordinate
+const GLV_SNAP: u32 = 1 << 25 // corners go to sixteenths of a pixel
+const GLV_LIT: u32 = 1 << 26 // needs the normal
+const GLV_BENT: u32 = 1 << 27 // needs tangent and binormal
+const GLV_STILL: u32 = 1 << 28 // looks at normals the vertex doesn't have
+const GLV_SLIP: u32 = 1 << 29 // pixels make up for that
+const GLV_ON: u32 = 1 << 31
+
+// Words of a record for such a batch, after those in `gl.blood`.
+pub const GLR_HARD: u64 = 89
+pub const GLR_CULL: u64 = 90 // 0 nothing, 1 triangles that turn from right to down on the screen, 2 the others
+
+/// Why a draw is left to the processor, or 0: 1 lines and points, 2 zfreeze, 3 scissor rectangles, 4 culls
+/// everything, which still sets depth slopes, 5 no position, 6 too much, or too many parts (GL_CROWDED), 7 this OpenGL can't, 8 doesn't clip, but
+/// what is wholly outside still goes.
+@inline(always) @overflow(wrap)
+fn gl_why(c: Cpu, g: u64, prim: u32, n: u32, size: u32) -> u32 needs { std.Unsafe } {
+    let gen = bp(c, 0)
+    if ld32(g + GL_HARD) == 0 { return 7 }
+    if prim > 4 { return 1 }
+    if (gen >> 19 & 1) != 0 { return 2 }
+    if get(c, R_SCN) != 1 { return 3 }
+    if (gen >> 14 & 3) == 3 { return 4 }
+    if (cp(c, 0x50) & 0x600) == 0 { return 5 }
+    if (xf(c, 0x1005) & 1) != 0 { return 8 }
+    if n * size > GL_KEPT_ROOM || n > 0xFFFF || n * 100 > GL_ROOM { return 6 }
+    0
+}
+
+/// How often draws went which way since the start.
+pub fn gl_report(c: Cpu) -> str needs { std.Unsafe } {
+    let g = get64(c, GL_AT)
+    let n = [0u32; 9]
+    for k in 0..9u64 { n[k] = ld32(g + GL_WHY + k * 4) }
+    "renderer: ${ld32(g + GL_BATCHES)} batches, ${ld32(g + GL_PROGS)} programs; draws with vertices on the GPU ${n[0]}, left to the processor: lines and points ${n[1]}, zfreeze ${n[2]}, scissors ${n[3]}, nothing to see ${n[4]}, no position ${n[5]}, too large ${n[6]}, not possible ${n[7]}, not clipped ${n[8]}"
+}
+
+@inline(always) pub fn gl_moved(c: Cpu) needs { std.Unsafe } {
+    let g = get64(c, GL_AT)
+    if g != 0 { st32(g + GL_MOVED, 1) }
+}
+@inline(always) fn gl_unform(c: Cpu) needs { std.Unsafe } {
+    let g = get64(c, GL_AT)
+    if g != 0 { st32(g + GL_FORMED, 0) }
+}
+
+@inline(always) @overflow(wrap)
+fn gl_stride(l: u32) -> u32 {
+    12 + (l & GLV_IDX) * 12 + (l >> 1 & 1) * 12 + (l >> 2 & 1) * 24 + (l >> 3 & 3).popcount() * 4 + (l >> 5 & 255).popcount() * 8
+}
+
+// ---- Form -----------------------------------------------------------------------------------------
+
+/// Works out the key's words about vertices and where in a decoded vertex each attribute goes. `sp_setup` has
+/// worked out what is needed.
+@overflow(wrap)
+fn gl_form(c: Cpu, g: u64, vat: u32) needs { std.Unsafe } {
+    st32(g + GL_FORMED, 1)
+    st32(g + GL_MOVED, 1)
+    st32(g + GL_FRESH, 1)
+    let f = g + GL_FORM
+    for k in 0..16u64 { gl_put(f, k, 0) }
+    let need = get(c, SP_NEED)
+    let plan = sp_plan(c, vat)
+    let has: u32 = 0 // bits 0-7 coordinates, 8 normal, 9 tangents, 10 and 11 colours
+    for k in 0..ld32(plan + SP_COUNT) {
+        let a = sp_attr(plan + SP_ATTRS + k.to_u64() * 32)
+        if a.array == 1 { has |= if a.n == 9 { 0x300 } else if a.to == I_NRM.to_u32() { 0x100 } else { 0x200 } }
+        if a.array == 2 || a.array == 3 { has |= if a.to == I_COL.to_u32() { 0x400 } else { 0x800 } }
+        if a.array >= 4 { has |= 1 << (a.array - 4) }
+    }
+    let w = GLV_ON
+    if (need & SP_NORMAL) != 0 { w |= GLV_LIT }
+    if (need & SP_TANGENTS) != 0 { w |= GLV_BENT }
+    let normals = (need & SP_NORMAL) != 0
+    let tangents = (need & SP_TANGENTS) != 0
+    let own = cp(c, 0x50) & 1
+    let n = get(c, SP_NTEX)
+    for k in 0..n {
+        let info = xf(c, 0x1040 + k)
+        let kind = info >> 4 & 7
+        let v = info & 0x70
+        if kind == 0 {
+            let from = info >> 7 & 31
+            v = info & 0xFF6
+            if (xf(c, 0x1012) & 1) != 0 { v |= (xf(c, 0x1050 + k) >> 8 & 1) << 18 }
+            match from {
+                0 => (),
+                1 => { normals = true }
+                3 | 4 => { tangents = true }
+                _ => {
+                    let bit = 1u32 << (from - 5 & 7)
+                    if (has & bit) != 0 {
+                        w |= GLV_COORD * bit
+                        v |= 1 << 19
+                    }
+                }
+            }
+            own |= cp(c, 0x50) & 2 << k
+        } else if kind == 1 { v |= info & 0x3F000 }
+        gl_put(f, GLK_GENS - GLK_VERT + k.to_u64(), v)
+    }
+    for k in n..8 { gl_put(f, GLK_GENS - GLK_VERT + k.to_u64(), 0x70) }
+    if normals && (has & 0x100) != 0 { w |= GLV_NORMAL }
+    if tangents && (has & 0x200) != 0 { w |= GLV_TANGENTS }
+    if normals && (has & 0x100) == 0 || tangents && (has & 0x200) == 0 { w |= GLV_STILL }
+    for ch in 0..2u32 {
+        if (need & SP_COLOR0 << ch) == 0 { continue }
+        let cc = xf(c, 0x100E + ch) & 0x7FFF
+        let ac = xf(c, 0x1010 + ch) & 0x7FFF
+        if (cc & 2) == 0 { cc = cc & 1 }
+        if (ac & 2) == 0 { ac = ac & 1 }
+        gl_put(f, GLK_CHAN - GLK_VERT + ch.to_u64(), cc | ac << 15 | 1 << 31)
+        // The material or the ambient colour may be the vertex's.
+        let looks = ((cc | ac) & 1) != 0 || ((cc & 2) != 0 && (cc >> 6 & 1) != 0) || ((ac & 2) != 0 && (ac >> 6 & 1) != 0)
+        if looks && (has >> (10 + ch) & 1) != 0 { w |= GLV_COLOR << ch }
+    }
+    if own != 0 { w |= GLV_IDX | GLV_OWN * own }
+    if xf(c, 0x1026) == 0 { w |= GLV_PERSP }
+    if (xf(c, 0x1012) & 1) != 0 { w |= GLV_DUAL }
+    if ld32(g + GL_SCALE) == 1 { w |= if ld32(g + GL_FAST) != 0 { GLV_SNAP } else { GLV_SNAP | GLV_SLIP } }
+    gl_put(f, 0, w)
+    let parts = 1 + (w & GLV_IDX) * 3 + (w >> 1 & 1) + (w >> 2 & 1) * 2 + (w >> 3 & 3).popcount() + (w >> 5 & 255).popcount()
+    st32(g + GL_CROWDED, if parts > 16 && !mtl_on(g) { 1 } else { 0 })
+
+    // The attributes that are looked at, with places in the decoded vertex.
+    let count: u32 = 0
+    let at = 12 + (w & GLV_IDX) * 12
+    let normal_at = at
+    if (w & GLV_NORMAL) != 0 { at += 12 }
+    let bent_at = at
+    if (w & GLV_TANGENTS) != 0 { at += 24 }
+    for k in 0..ld32(plan + SP_COUNT) {
+        let a = sp_attr(plan + SP_ATTRS + k.to_u64() * 32)
+        let to = NONE
+        if a.array == 0 { to = 0 }
+        if a.array == 1 {
+            let part = (a.to - I_NRM.to_u32()) / 12
+            if part == 0 && (w & GLV_NORMAL) != 0 {
+                to = normal_at
+                // All nine lie next to each other, as they do in the decoded vertex.
+                if a.n == 9 && (w & GLV_TANGENTS) == 0 { a.n = 3 }
+            } else if a.n == 9 && (w & GLV_TANGENTS) != 0 {
+                a.n = 6
+                if a.kind == 1 { a.at = a.at + 3 * comp_size(a.format) } else { a.skip = 3 * comp_size(a.format) }
+                to = bent_at
+            } else if part != 0 && (w & GLV_TANGENTS) != 0 { to = bent_at + (part - 1) * 12 }
+        }
+        if a.array == 2 || a.array == 3 {
+            let ch = (a.to - I_COL.to_u32()) / 4
+            if (w & GLV_COLOR << ch) != 0 { to = at + (if ch == 1 { (w / GLV_COLOR & 1) * 4 } else { 0 }) }
+        }
+        if a.array >= 4 {
+            let bit = GLV_COORD << (a.array - 4)
+            if (w & bit) != 0 { to = at + (w / GLV_COLOR & 3).popcount() * 4 + ((w & (bit - 1)) / GLV_COORD).popcount() * 8 }
+        }
+        if to == NONE { continue }
+        a.to = to
+        std.ffi.MutPtr.from_raw<SpAttr>(g + GL_ATTR + count.to_u64() * 32).write(a)
+        count += 1
+    }
+    st32(g + GL_ATTRS, count)
+}
+
+/// Where the program's numbers are, as vectors of four; NONE for what it doesn't look at.
+@derive(Copy) struct GlSlots { place: u32, every: u32, turns: u32, turn: u32, still: u32, chan: [u32; 2], lights: u32, mask: u32, tex: [u32; 8], post: [u32; 8], size: u32, n: u32 }
+/// `k` is a whole key.
+@overflow(wrap)
+fn gl_slots(k: u64) -> GlSlots needs { std.Unsafe } {
+    let w = gl_get(k, GLK_VERT)
+    let own = w >> 16 & 511
+    let s = GlSlots { place: NONE, every: NONE, turns: NONE, turn: NONE, still: NONE, chan: [NONE; 2], lights: 0, mask: 0, tex: [NONE; 8], post: [NONE; 8], size: 0, n: 3 }
+    let turned = (w & (GLV_LIT | GLV_BENT)) != 0
+    if (own & 1) == 0 {
+        s.place = s.n
+        s.n = s.n + 3
+        if turned {
+            s.turn = s.n
+            s.n = s.n + 3
+        }
+    } else if turned {
+        s.turns = s.n
+        s.n = s.n + 34
+    }
+    if own != 0 {
+        s.every = s.n
+        s.n = s.n + 66
+    }
+    if (w & GLV_STILL) != 0 {
+        s.still = s.n
+        s.n = s.n + 3
+    }
+    for ch in 0..2u64 {
+        let v = gl_get(k, GLK_CHAN + ch)
+        if (v >> 31) == 0 { continue }
+        s.chan[ch] = s.n
+        s.n = s.n + 2
+        for q in [v & 0x7FFF, v >> 15 & 0x7FFF] { if (q & 2) != 0 { s.mask = s.mask | (q >> 2 & 15) | (q >> 11 & 15) << 4 } }
+    }
+    for i in 0..8u64 {
+        let v = gl_get(k, GLK_GENS + i)
+        let kind = v >> 4 & 7
+        if kind == 1 { s.mask = s.mask | 1 << (v >> 15 & 7) }
+        if kind != 0 { continue }
+        if (own >> (i.to_u32() + 1) & 1) == 0 {
+            s.tex[i] = s.n
+            s.n = s.n + 3
+        }
+        if (w & GLV_DUAL) != 0 {
+            s.post[i] = s.n
+            s.n = s.n + 3
+        }
+    }
+    s.lights = s.n
+    s.n = s.n + s.mask.popcount() * 5
+    s.size = s.n
+    s.n = s.n + ((gl_get(k, GLK_GEN) & 15) + 1) / 2
+    s
+}
+/// The first of light `i`'s five vectors: colour, both attenuations, position, direction.
+@inline(always) @overflow(wrap) fn gl_light_at(s: GlSlots, i: u32) -> u32 { s.lights + (s.mask & ((1 << i) - 1)).popcount() * 5 }
+
+/// Copies `n` rows of `wide` numbers each from address `a` of the XF registers to vector `at`.
+@inline(always) @overflow(wrap)
+fn gl_rows(c: Cpu, to: u64, at: u32, a: u32, n: u32, wide: u64) needs { std.Unsafe } {
+    let o = to + at.to_u64() * 16
+    let p = c.st + G_XF + a.to_u64() * 4
+    if wide == 4 {
+        for k in 0..n.to_u64() { svf(o + k * 16, vf(p + k * 16)) }
+        return
+    }
+    for k in 0..n.to_u64() {
+        st64(o + k * 16, ld64(p + k * 12))
+        st64(o + k * 16 + 8, ld32(p + k * 12 + 8).to_u64())
+    }
+}
+@inline(always) @overflow(wrap)
+fn gl_shade4(o: u64, v: u32) needs { std.Unsafe } { for k in 0..4u32 { stf(o + (k * 4).to_u64(), (v >> (24 - k * 8) & 255).to_f32()) } }
+
+/// Collects the numbers for the program of key `k` and returns how many vectors they are.
+@overflow(wrap)
+fn gl_collect(c: Cpu, k: u64, to: u64) -> u32 needs { std.Unsafe } {
+    let w = gl_get(k, GLK_VERT)
+    let s = gl_slots(k)
+    // Projection, then the depth range and the viewport.
+    for i in 0..6u32 { st32(to + (i * 4).to_u64(), xf(c, 0x1020 + i)) }
+    st32(to + 24, xf(c, 0x101C))
+    st32(to + 28, xf(c, 0x101F))
+    st64(to + 32, ld64(c.st + G_XF + 0x101A * 4))
+    st64(to + 40, ld64(c.st + G_XF + 0x101D * 4))
+    let pm = xf(c, 0x1018) & 63
+    if s.place != NONE { gl_rows(c, to, s.place, pm * 4, 3, 4) }
+    if s.turn != NONE { gl_rows(c, to, s.turn, 0x400 + (pm & 31) * 3, 3, 3) }
+    if s.turns != NONE { gl_rows(c, to, s.turns, 0x400, 34, 3) }
+    if s.every != NONE { gl_rows(c, to, s.every, 0, 66, 4) }
+    // Normals repeat the last vertex that had them.
+    if s.still != NONE {
+        for i in 0..3u64 {
+            let o = to + (s.still.to_u64() + i) * 16
+            let p = c.st + G_NCACHE + i * 12
+            let used = (w & (if i == 0 { GLV_NORMAL } else { GLV_TANGENTS })) == 0
+            st64(o, if used { ld64(p) } else { 0 })
+            st64(o + 8, if used { ld32(p + 8).to_u64() } else { 0 })
+        }
+    }
+    for ch in 0..2u32 {
+        let at = s.chan[ch.to_u64()]
+        if at == NONE { continue }
+        gl_shade4(to + at.to_u64() * 16, xf(c, 0x100A + ch))
+        gl_shade4(to + at.to_u64() * 16 + 16, xf(c, 0x100C + ch))
+    }
+    for i in 0..8u32 {
+        if s.tex[i.to_u64()] != NONE {
+            let m = xf(c, if i < 4 { 0x1018 } else { 0x1019 }) >> (if i < 4 { 6 + i * 6 } else { (i - 4) * 6 }) & 63
+            gl_rows(c, to, s.tex[i.to_u64()], m * 4, 3, 4)
+        }
+        if s.post[i.to_u64()] != NONE { gl_rows(c, to, s.post[i.to_u64()], 0x500 + (xf(c, 0x1050 + i) & 63) * 4, 3, 4) }
+        if (s.mask >> i & 1) != 0 {
+            let o = to + gl_light_at(s, i).to_u64() * 16
+            let l = c.st + G_XF + (0x600 + i * 16).to_u64() * 4
+            gl_shade4(o, ld32(l + 12))
+            for q in [(16u64, 16u64), (32, 28), (48, 40), (64, 52)] {
+                st64(o + q.0, ld64(l + q.1))
+                st64(o + q.0 + 8, ld32(l + q.1 + 8).to_u64())
+            }
+        }
+    }
+    let coords = gl_get(k, GLK_GEN) & 15
+    if (coords & 1) != 0 { st64(to + (s.n.to_u64() * 16) - 8, 0) }
+    for i in 0..coords * 2 { stf(to + s.size.to_u64() * 16 + (i * 4).to_u64(), ((bp(c, 0x30 + i) & 0xFFFF) + 1).to_f32()) }
+    s.n
+}
+
+// ---- Batches --------------------------------------------------------------------------------------
+
+/// Starts another batch if the registers no longer ask for what the current one does. `how` is GL_NOW's.
+@overflow(wrap)
+fn gl_join(c: Cpu, g: u64, how: u32) needs { std.Unsafe, Pool } {
+    let k = g + GL_KEY
+    let n = g + GL_NEXT
+    if ld32(g + GL_FRESH) != 0 || ld32(g + GL_NOW) != how {
+        st32(g + GL_FRESH, 0)
+        for i in 0..8u64 { st64(k + GLK_VERT * 4 + i * 8, if how != 0 { ld64(g + GL_FORM + i * 8) } else { 0 }) }
+        gl_put(n, GLR_HARD, how)
+        gl_put(n, GLR_CULL, 0)
+        for i in 0..std.num.min(gl_get(n, GLR_RECTS), 9).to_u64() * 6 { gl_put(n, GLR_RECT + i, get(c, R_SC + i * 4)) }
+        let gen = gl_get(k, GLK_GEN)
+        gl_put(n, GLR_LAYOUT, (gen >> 4 & 15) | (gen & 15) << 4)
+        if how != 0 {
+            gl_put(n, GLR_LAYOUT, gl_get(k, GLK_VERT) & GLV_LAYOUT)
+            let cull = bp(c, 0) >> 14 & 3
+            // The console's back faces turn from right to down, unless the viewport mirrors them.
+            gl_put(n, GLR_CULL, if cull != 0 && xff(c, 0x101A) >= 0.0 { 3 - cull } else { cull })
+            gl_window(c, n)
+        }
+        gl_put(n, GLR_PROG, gl_program(g, k))
+        gl_put(n, GLR_BOX, 0)
+        if ld32(g + GL_BOXING) != 0 && !mtl_on(g) {
+            let flags = gl_get(k, GLK_FLAGS)
+            let blend = gl_get(k, GLK_BLEND)
+            gl_put(k, GLK_FLAGS, flags & ~GLF_EARLY | GLF_MARK)
+            gl_put(k, GLK_BLEND, 0)
+            gl_put(n, GLR_BOX, gl_program(g, k))
+            gl_put(k, GLK_FLAGS, flags)
+            gl_put(k, GLK_BLEND, blend)
+        }
+        if ld32(g + GL_NOW) != how || !gl_same(n, g + GL_REC, GLR_BYTES) {
+            gl_flush(c)
+            blit(g + GL_REC, n, GLR_BYTES.to_u32())
+            let l = gl_get(n, GLR_LAYOUT)
+            st32(g + GL_NOW, how)
+            st32(g + GL_STRIDE, if how != 0 { gl_stride(l) } else { 12 + (l & 15) * 16 + (l >> 4) * 12 })
+        }
+    }
+    if how == 0 || ld32(g + GL_MOVED) == 0 { return }
+    st32(g + GL_MOVED, 0)
+    let count = gl_collect(c, k, g + GL_VNEXT)
+    if count == ld32(g + GL_NUMBERS) && gl_same(g + GL_VNEXT, g + GL_VREC, count.to_u64() * 16) { return }
+    gl_flush(c)
+    st32(g + GL_NUMBERS, count)
+    st32(g + GL_SEND, 1)
+    st32(g + GL_TAIL, 0)
+    blit(g + GL_VREC, g + GL_VNEXT, count * 16)
+}
+@inline(always) @overflow(wrap)
+fn gl_same(a: u64, b: u64, n: u64) -> bool needs { std.Unsafe } {
+    let k: u64 = 0
+    while k < n {
+        if ld64(a + k) != ld64(b + k) { return false }
+        k += 8
+    }
+    true
+}
+/// Triangles are clipped at the sides of the viewport, so nothing outside of it is drawn.
+@overflow(wrap)
+fn gl_window(c: Cpu, n: u64) needs { std.Unsafe } {
+    for k in 0..2u32 {
+        let half = std.f32.abs(xff(c, 0x101A + k))
+        let mid = xff(c, 0x101D + k) - gl_get(n, GLR_RECT + k.to_u64()).to_i32().to_f32()
+        let o = GLR_RECT + 2 + k.to_u64()
+        // Where the first pixel is whose middle, for the console 9 sixteenths in, is inside.
+        let from = std.f32.ceil(mid - half - 0.5625f32)
+        let to = std.f32.ceil(mid + half - 0.5625f32)
+        if from > gl_get(n, o).to_i32().to_f32() { gl_put(n, o, std.f32.min(from, 1024.0).to_i32().to_u32()) }
+        if to < gl_get(n, o + 2).to_i32().to_f32() { gl_put(n, o + 2, std.f32.max(to, 0.0).to_i32().to_u32()) }
+    }
+}
+
+/// Takes over a draw of `n` vertices of `size` bytes at `p`, or returns false.
+@overflow(wrap)
+fn gl_vertices(c: Cpu, prim: u32, vat: u32, p: u64, n: u32, size: u32) -> bool needs { std.Unsafe, Pool } {
+    let g = get64(c, GL_AT)
+    let why = gl_why(c, g, prim, n, size)
+    if why == 0 {
+        if ld32(g + GL_FORMED) == 0 { gl_form(c, g, vat) }
+        if ld32(g + GL_CROWDED) != 0 { why = 6 }
+    }
+    let tally = g + GL_WHY + why.to_u64() * 4
+    st32(tally, ld32(tally) + 1)
+    if why != 0 {
+        if why == 2 { st32(g + GL_FROZEN, 1) }
+        gl_settle(c)
+        gl_join(c, g, 0)
+        return false
+    }
+    gl_join(c, g, 1)
+    // Before `raster_in` draws into the arrays too, if it does.
+    if ld32(g + GL_OWNER) == 0 { gl_ready(c, gl_get(g + GL_REC, GLR_SIX)) }
+    let from = p
+    let count = n
+    let position = sp_attr(g + GL_ATTR)
+    if position.kind != 1 {
+        let gone = false
+        for i in 0..n { gone = gone || gl_skipped(p + (i * size).to_u64(), position) }
+        if gone {
+            count = 0
+            for i in 0..n {
+                let s = p + (i * size).to_u64()
+                if gl_skipped(s, position) { continue }
+                blit(g + GL_KEPT + (count * size).to_u64(), s, size)
+                count += 1
+            }
+            from = g + GL_KEPT
+        }
+    }
+    if count < 3 { return true }
+    let stride = ld32(g + GL_STRIDE)
+    if (ld32(g + GL_COUNT) + count) * stride > GL_ROOM || ld32(g + GL_COUNT) + count > 0xFFFF || ld32(g + GL_INDICES) + count * 3 > GL_INDEX_ROOM { gl_flush(c) }
+    let first = ld32(g + GL_COUNT)
+    let to = g + GL_VERTS + (first * stride).to_u64()
+    if (gl_get(g + GL_REC, GLR_LAYOUT) & GLV_IDX) != 0 { gl_indices(c, from, count, size, to + 12, stride) }
+    for k in 0..ld32(g + GL_ATTRS).to_u64() {
+        let a = sp_attr(g + GL_ATTR + k * 32)
+        gl_decode(c, a, from + a.at.to_u64(), count, size.to_u64(), to + a.to.to_u64(), stride.to_u64())
+    }
+    st32(g + GL_COUNT, first + count)
+    st32(g + GL_INDICES, gl_assemble(g + GL_INDEX, ld32(g + GL_INDICES), prim, first, count))
+    st32(g + GL_TAIL, 1)
+    st32(g + GL_LAST, ld32(g + GL_INDICES))
+    st32(g + GL_LASTW, gl_get(g + GL_KEY, GLK_VERT))
+    st32(g + GL_LASTO, bp(c, 0x59))
+    st32(g + GL_LASTC, bp(c, 0) >> 14 & 3)
+    st64(g + GL_LASTX, ld64(c.st + R_SC))
+    true
+}
+@inline(always) @overflow(wrap)
+fn gl_skipped(p: u64, a: SpAttr) -> bool needs { std.Unsafe } {
+    let s = p + a.at.to_u64()
+    if a.kind == 2 { ld8(s) == 0xFF } else { ld16(s) == 0xFFFF }
+}
+
+/// Turns a primitive into triangles, in the order `draw` makes them. Returns how many indices there are then.
+@overflow(wrap)
+fn gl_assemble(at: u64, had: u32, prim: u32, first: u32, n: u32) -> u32 needs { std.Unsafe } {
+    let o = at + had.to_u64() * 2
+    let v = first
+    let end = first + n
+    match prim {
+        2 => {
+            while v + 3 <= end {
+                gl_corners(mut o, v, v + 1, v + 2)
+                v += 3
+            }
+        }
+        3 => {
+            while v + 3 <= end {
+                if ((v - first) & 1) == 0 { gl_corners(mut o, v, v + 1, v + 2) } else { gl_corners(mut o, v, v + 2, v + 1) }
+                v += 1
+            }
+        }
+        4 => {
+            while v + 3 <= end {
+                gl_corners(mut o, first, v + 1, v + 2)
+                v += 1
+            }
+        }
+        _ => {
+            while v + 4 <= end {
+                gl_corners(mut o, v, v + 1, v + 2)
+                gl_corners(mut o, v, v + 2, v + 3)
+                v += 4
+            }
+            // Three left-over vertices still make a triangle.
+            if v + 3 == end { gl_corners(mut o, v, v + 1, v + 2) }
+        }
+    }
+    ((o - at) / 2).to_u32()
+}
+@inline(always) @overflow(wrap)
+fn gl_corners(mut o: u64, a: u32, b: u32, d: u32) needs { std.Unsafe } {
+    st16(o, a.to_u16())
+    st16(o + 2, b.to_u16())
+    st16(o + 4, d.to_u16())
+    o += 6
+}
+
+// ---- Decoding -------------------------------------------------------------------------------------
+
+/// The matrices each vertex chooses: for its position and for eight coordinates.
+@overflow(wrap)
+fn gl_indices(c: Cpu, p: u64, n: u32, size: u32, to: u64, stride: u32) needs { std.Unsafe } {
+    let lo = cp(c, 0x50)
+    for i in 0..n {
+        let q = p + (i * size).to_u64()
+        let o = to + (i * stride).to_u64()
+        st64(o, 0)
+        st32(o + 8, 0)
+        for k in 0..9u32 {
+            if (lo >> k & 1) != 0 {
+                st8(o + k.to_u64(), ld8(q) & 63)
+                q += 1
+            }
+        }
+    }
+}
+
+/// Reads attribute `a` of `n` vertices, `size` bytes apart from `p` on, to places `stride` apart from `o` on.
+@overflow(wrap)
+fn gl_decode(c: Cpu, a: SpAttr, p: u64, n: u32, size: u64, o: u64, stride: u64) needs { std.Unsafe } {
+    match a.kind {
+        1 => gl_decode_as(c, a, p, n, size, o, stride, 1),
+        2 => gl_decode_as(c, a, p, n, size, o, stride, 2),
+        _ => gl_decode_as(c, a, p, n, size, o, stride, 3),
+    }
+}
+@inline(always)
+fn gl_decode_as(c: Cpu, a: SpAttr, p: u64, n: u32, size: u64, o: u64, stride: u64, kind: u32) needs { std.Unsafe } {
+    match a.format {
+        0 => gl_numbers_as(c, a, p, n, size, o, stride, kind, 0),
+        1 => gl_numbers_as(c, a, p, n, size, o, stride, kind, 1),
+        2 => gl_numbers_as(c, a, p, n, size, o, stride, kind, 2),
+        3 => gl_numbers_as(c, a, p, n, size, o, stride, kind, 3),
+        4 | 5 | 6 | 7 => gl_numbers_as(c, a, p, n, size, o, stride, kind, 4),
+        f => gl_loop(c, a, p, n, size, o, stride, kind, f, 0),
+    }
+}
+@inline(always)
+fn gl_numbers_as(c: Cpu, a: SpAttr, p: u64, n: u32, size: u64, o: u64, stride: u64, kind: u32, f: u32) needs { std.Unsafe } {
+    match a.n {
+        3 => gl_loop(c, a, p, n, size, o, stride, kind, f, 3),
+        2 => gl_loop(c, a, p, n, size, o, stride, kind, f, 2),
+        _ => gl_loop(c, a, p, n, size, o, stride, kind, f, 0),
+    }
+}
+/// `kind`, `f` and `wide` are constants once this is in place; `wide` is 0 if it is only known from `a.n`.
+@inline(always) @overflow(wrap)
+fn gl_loop(c: Cpu, a: SpAttr, p: u64, n: u32, size: u64, o: u64, stride: u64, kind: u32, f: u32, wide: u32) needs { std.Unsafe } {
+    let q = p
+    let to = o
+    let base = cp(c, 0xA0 + a.array)
+    let step = cp(c, 0xB0 + a.array) & 0xFF
+    let bytes = comp_size(f).to_u64()
+    for _ in 0..n {
+        let s = if kind == 1 { q } else { phys(c, base + (if kind == 2 { ld8(q).to_u32() } else { be16(q) }) * step) + a.skip.to_u64() }
+        if f >= SP_COLOR {
+            st32(to, color(s, f - SP_COLOR).swap_bytes())
+        } else {
+            stf(to, comp(s, f) * a.scale)
+            if wide != 0 {
+                stf(to + 4, comp(s + bytes, f) * a.scale)
+                if wide == 3 { stf(to + 8, comp(s + 2 * bytes, f) * a.scale) }
+            } else {
+                for k in 1..a.n.to_u64() { stf(to + k * 4, comp(s + k * bytes, f) * a.scale) }
+                if a.n == 1 { stf(to + 4, 0.0) }
+            }
+            // Positions of two numbers lie in a plane.
+            if a.array == 0 && a.n == 2 { stf(to + 8, 0.0) }
+        }
+        q += size
+        to += stride
+    }
+}
+
+// ---- Depth slopes ---------------------------------------------------------------------------------
+
+/// With zfreeze a triangle takes the depth slope of the last one before it that wasn't out of sight, which may be
+/// in the last batch. Finds that and hands it to `sp_settle`. The batch is still in memory, waiting or not.
+@overflow(wrap)
+fn gl_settle(c: Cpu) needs { std.Unsafe } {
+    let g = get64(c, GL_AT)
+    if ld32(g + GL_TAIL) == 0 { return }
+    st32(g + GL_TAIL, 0)
+    // `raster.blood` has kept up when it draws everything as well.
+    if ld32(g + GL_CHECK) != 0 { return }
+    let w = ld32(g + GL_LASTW)
+    let x = g + GL_VREC
+    let stride = gl_stride(w).to_u64()
+    // As in `gl_slots`.
+    let own = (w & GLV_OWN) != 0
+    let place: u32 = if own && (w & (GLV_LIT | GLV_BENT)) != 0 { 37 } else { 3 }
+    let k = ld32(g + GL_LAST)
+    while k >= 3 {
+        k -= 3
+        let both = 63u32
+        let some = 0u32
+        for i in 0..3u32 {
+            // Slots 5 to 7 are free, see `sp_settle`.
+            let o = vtx(c, 5 + i)
+            let v = g + GL_VERTS + ld16(g + GL_INDEX + (k + i).to_u64() * 2).to_u64() * stride
+            let m = x + (if own { place + ld8(v + 12).to_u32() } else { place }).to_u64() * 16
+            let pos = ld3(v)
+            let mv = V3 { x: row(m, pos), y: row(m + 16, pos), z: row(m + 32, pos) }
+            if (w & GLV_PERSP) != 0 {
+                stf(o + V_PJ, fma(ldf(x), mv.x, ldf(x + 4) * mv.z))
+                stf(o + V_PJ + 4, fma(ldf(x + 8), mv.y, ldf(x + 12) * mv.z))
+                stf(o + V_PJ + 8, fma(ldf(x + 16), mv.z, ldf(x + 20)) * (1.0f32 - 0.0000001f32))
+                stf(o + V_PJ + 12, 0.0f32 - mv.z)
+            } else {
+                stf(o + V_PJ, fma(ldf(x), mv.x, ldf(x + 4)))
+                stf(o + V_PJ + 4, fma(ldf(x + 8), mv.y, ldf(x + 12)))
+                stf(o + V_PJ + 8, fma(ldf(x + 16), mv.z, ldf(x + 20)))
+                stf(o + V_PJ + 12, 1.0)
+            }
+            let m = clip_mask(o)
+            both = both & m
+            some = some | m
+        }
+        if both != 0 { continue }
+        // Culled ones count, but not those that clipping leaves nothing of.
+        let culled = gl_culled(vtx(c, 5), vtx(c, 6), vtx(c, 7), ld32(g + GL_LASTC), ldf(x + 36) > 0.0)
+        if some != 0 && !culled {
+            let (_, left) = sp_clip(c, vtx(c, 5), vtx(c, 6), vtx(c, 7), some)
+            if left < 3 { continue }
+        }
+        let o = c.st + SP_CULLED
+        for i in 0..3u32 { svf(o + (i * 16).to_u64(), vf(vtx(c, 5 + i) + V_PJ)) }
+        // The viewport's six numbers, and the offset as the register has it.
+        st64(o + 48, ld64(x + 32))
+        st32(o + 56, ld32(x + 24))
+        st64(o + 60, ld64(x + 40))
+        st32(o + 68, ld32(x + 28))
+        let off = ld32(g + GL_LASTO)
+        st32(o + 72, off)
+        if !culled {
+            stf(o + 60, ldf(o + 60) - (ld32(g + GL_LASTX).to_i32() - (off & 0x1FF).to_i32() * 2).to_f32())
+            stf(o + 64, ldf(o + 64) - (ld32(g + GL_LASTX + 4).to_i32() - (off >> 10 & 0x1FF).to_i32() * 2).to_f32())
+        }
+        put(c, SP_PENDING, 1)
+        return
+    }
+}
+
+/// As in `triangle`.
+fn gl_culled(a: u64, b: u64, d: u64, cull: u32, flipped: bool) -> bool needs { std.Unsafe } {
+    let p = [ldf(a + V_PJ), ldf(a + V_PJ + 4), ldf(a + V_PJ + 12)]
+    let q = [ldf(b + V_PJ), ldf(b + V_PJ + 4), ldf(b + V_PJ + 12)]
+    let r = [ldf(d + V_PJ), ldf(d + V_PJ + 4), ldf(d + V_PJ + 12)]
+    let e0 = fma(p[0], r[2], 0.0f32 - r[0] * p[2])
+    let e1 = fma(r[0], p[1], 0.0f32 - p[0] * r[1])
+    let e2 = fma(r[1], p[2], 0.0f32 - p[1] * r[2])
+    let back = (fma(e2, q[0], fma(e0, q[1], e1 * q[2])) <= 0.0) != flipped
+    (cull & (if back { 2 } else { 1 })) != 0
+}
+
+// ---- Program --------------------------------------------------------------------------------------
+
+/// Whether the program's vertices come decoded, and so are transformed by it.
+@inline(always) fn gl_hard_key(k: u64) -> bool needs { std.Unsafe } { gl_get(k, GLK_VERT) != 0 }
+
+// Rows of a matrix times (v, 1), (x, y, 1, 1) and v, with the additions in the order `vertex.blood` has.
+fn gl_row(m: str, v: str) -> str { "(fma($m.z,$v.z,fma($m.x,$v.x,$m.y*$v.y))+$m.w)" }
+fn gl_row2(m: str, v: str) -> str { "(fma($m.x,$v.x,$m.y*$v.y)+$m.z+$m.w)" }
+fn gl_row3(m: str, v: str) -> str { "fma($m.z,$v.z,fma($m.x,$v.x,$m.y*$v.y))" }
+fn gl_dot(a: str, b: str) -> str { gl_row3(a, b) }
+@overflow(wrap)
+fn gl_turned(s: GlSlots, v: str) -> str {
+    if s.turns != NONE { return "vec3(${gl_row3("X[${s.turns}+nm]", v)},${gl_row3("X[${s.turns + 1}+nm]", v)},${gl_row3("X[${s.turns + 2}+nm]", v)})" }
+    "vec3(${gl_row3("X[${s.turn}]", v)},${gl_row3("X[${s.turn + 1}]", v)},${gl_row3("X[${s.turn + 2}]", v)})"
+}
+
+/// The program's work, for any language `gl_vertex` and `mtl_vertex` give these names a meaning in: the numbers
+/// `X`; the vertex, that is `p`, `n0` to `n2`, `c0` and `c1`, `t0` to `t7`, and `m`, its nine matrices; `at`,
+/// minus the scissor offset; and `part`, the size of a pixel in the console's. It sets `P`, the position in
+/// pixels and depth steps times w; `near` and `far`, below 0 outside the clip planes; and
+/// what `gl_varyings` lists. The position is worked out by the same text in every program,
+/// so that surfaces drawn twice match.
+@overflow(wrap)
+fn gl_vertex_body(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
+    let b = gl_text()
+    let w = gl_get(k, GLK_VERT)
+    let own = w >> 16 & 511
+    let s = gl_slots(k)
+    if (own & 1) != 0 {
+        b.push_str("int pm=int(m[0]);vec4 a0=X[${s.every}+pm],a1=X[${s.every + 1}+pm],a2=X[${s.every + 2}+pm];\n")
+        if s.turns != NONE { b.push_str("int nm=pm&31;\n") }
+    } else { b.push_str("vec4 a0=X[${s.place}],a1=X[${s.place + 1}],a2=X[${s.place + 2}];\n") }
+    b.push_str("vec3 v=vec3(${gl_row("a0", "p")},${gl_row("a1", "p")},${gl_row("a2", "p")});\n")
+    if (w & GLV_PERSP) != 0 {
+        b.push_str("vec4 q=vec4(fma(X[0].x,v.x,X[0].y*v.z),fma(X[0].z,v.y,X[0].w*v.z),fma(X[1].x,v.z,X[1].y)*(1.0-0.0000001),-v.z);\n")
+    } else { b.push_str("vec4 q=vec4(fma(X[0].x,v.x,X[0].y),fma(X[0].z,v.y,X[0].w),fma(X[1].x,v.z,X[1].y),1.0);\n") }
+    b.push_str("near=q.z+q.w;far=-q.z;\n")
+    // OpenGL ES has no fused multiply-add; this way round depths are as exact while both numbers are the same.
+    let depth = if (gl_get(k, GLK_FLAGS) & GLF_ES) != 0 { "X[1].z*(q.z+q.w)+(X[1].w-X[1].z)*q.w" } else { "fma(q.z,X[1].z,q.w*X[1].w)" }
+    // The console's grid is a sixteenth of a pixel off.
+    b.push_str("P=vec4(q.xy*X[2].xy+q.w*(X[2].zw+at.xy-0.0625*part),$depth,q.w);\n")
+    if (w & GLV_SNAP) != 0 { b.push_str("if(q.w>0.0)P.xy=(floor((P.xy/q.w+0.0625)*16.0+0.5)-1.0)*0.0625*q.w;\n") }
+    if (w & GLV_SLIP) != 0 { b.push_str("S=vec3(P.xy-(q.xy*X[2].xy+q.w*(X[2].zw+at.xy)),max(abs(q.x),abs(q.y))>q.w||q.z>0.0||near<0.0?1.0:0.0);\n") }
+    if (w & GLV_STILL) != 0 {
+        if (w & GLV_NORMAL) == 0 { b.push_str("n0=X[${s.still}].xyz;") }
+        if (w & GLV_TANGENTS) == 0 { b.push_str("n1=X[${s.still + 1}].xyz;n2=X[${s.still + 2}].xyz;") }
+    }
+    if (w & GLV_LIT) != 0 { b.push_str("vec3 n=${gl_turned(s, "n0")};n/=sqrt(${gl_dot("n", "n")});\n") }
+    if (w & GLV_BENT) != 0 { b.push_str("vec3 e1=${gl_turned(s, "n1")},e2=${gl_turned(s, "n2")};\n") }
+    b.push_str("vec3 d,a,g;vec4 h,l;float r,f,i;\n")
+    for ch in 0..2u32 { gl_channel(mut b, k, s, ch) }
+    let coords = gl_get(k, GLK_GEN) & 15
+    for i in 0..8u32 { gl_generate(mut b, k, s, i) }
+    for i in 0..coords {
+        let info = gl_get(k, GLK_GENS + i.to_u64())
+        let z = if (info >> 4 & 7) == 0 && ((info & 2) != 0 || (w & GLV_DUAL) != 0) { "(g$i.z==0.0?1.0:g$i.z)" } else { "g$i.z" }
+        // A third part that is 0 at every corner isn't divided by; the program can only look at its own.
+        b.push_str("V$i=vec3(g$i.xy*X[${s.size + i / 2}].${if (i & 1) == 0 { "xy" } else { "zw" }},$z);\n")
+    }
+    let colors = gl_get(k, GLK_GEN) >> 4 & 15
+    for i in 0..colors {
+        b.push_str("C$i=k$i;")
+        if (w & GLV_SLIP) != 0 { b.push_str("E$i=k$i*P.w;") }
+    }
+    if gl_sends_depth(k) { b.push_str("Z=P.z;") }
+    b.push_str("\n")
+    b
+}
+
+/// What both languages have before the program.
+const GL_WHOLE: str = "float whole(float v){return (floatBitsToInt(v)&0x7FFFFFFF)>0x7F800000?1.0:v;}\n"
+/// Names for what `gl_vertex_body` sets.
+fn gl_vertex_names(mut b: std.bytes.Bytes, k: u64) needs { std.Unsafe } {
+    b.push_str("float near,far;vec4 P;vec3 n0,n1,n2;")
+    for v in gl_varyings(k) { b.push_str("${v.kind} ${v.name};") }
+    b.push_str("\n")
+}
+
+/// What goes from the vertex to the pixel program besides the position, when the vertex program transforms:
+/// - `C0`, `C1`: colours, 0 to 255. They get perspective, as in Dolphin's hardware renderers.
+/// - `V0` to `V7`: s and t in texels, and q, all times w.
+/// With GLV_SLIP, when the picture is to be as near to `raster.blood`'s as can be, also
+/// - `S`: how far the corner moved to the console's grid, in pixels times w, and 1 if it is outside a clip plane;
+/// - `E0`, `E1`: colours times w. The console varies colours evenly over the screen, or over each piece that
+///   clipping leaves of a triangle. That is what these are for; for cut triangles C0 and C1 are nearer.
+/// Depth is the hardware's, unless `gl_sends_depth`: then `Z` has it, times w.
+/// `gl_pixel_start` turns them into `vz`, `C0`, `C1` and `V0` to `V7` as the rest of the pixel program knows them,
+/// which is also what the program for vertices from the processor gets directly: evenly varying over the screen.
+struct GlVarying { kind: str, name: str }
+/// If the hardware can't clamp depth, or when a program writes it with OpenGL, whose depth from -1 to 1 is half a step
+/// too coarse.
+fn gl_sends_depth(k: u64) -> bool needs { std.Unsafe } {
+    let f = gl_get(k, GLK_FLAGS)
+    (f & GLF_LEVEL) != 0 || (f & (GLF_DEPTH | GLF_METAL)) == GLF_DEPTH
+}
+fn gl_varyings(k: u64) -> Vec<GlVarying> needs { std.Unsafe } {
+    let gen = gl_get(k, GLK_GEN)
+    let slip = (gl_get(k, GLK_VERT) & GLV_SLIP) != 0
+    let v: Vec<GlVarying> = []
+    for i in 0..gen >> 4 & 15 {
+        v.push(GlVarying { kind: "vec4", name: "C$i" })
+        if slip { v.push(GlVarying { kind: "vec4", name: "E$i" }) }
+    }
+    for i in 0..gen & 15 { v.push(GlVarying { kind: "vec3", name: "V$i" }) }
+    if slip { v.push(GlVarying { kind: "vec3", name: "S" }) }
+    if gl_sends_depth(k) { v.push(GlVarying { kind: "float", name: "Z" }) }
+    v
+}
+fn gl_level(v: str, dx: str, dy: str) -> str { "$v+=$dx($v)*e.x+$dy($v)*e.y;" }
+/// The start of a pixel's program: from the varyings, whose names have `i` before them, to what follows, with `p`
+/// before the names. `at` is the pixel's position as the hardware gives it, with 1/w. Everything is worked out at
+/// the middle of the console's pixel, 0.005 left of the GPU's, and on the surface through the corners where they
+/// were before they moved: a sixteenth to the left, and with GLV_SLIP to the grid.
+@overflow(wrap)
+fn gl_pixel_start(k: u64, i: str, p: str, at: str, dx: str, dy: str) -> std.bytes.Bytes needs { std.Unsafe } {
+    let gen = gl_get(k, GLK_GEN)
+    let b = gl_text()
+    let slip = (gl_get(k, GLK_VERT) & GLV_SLIP) != 0
+    // The rest of the program has names like these, too.
+    b.push_str("{")
+    if slip {
+        // Where the corners were differs from where they are by q, which varies evenly.
+        b.push_str("vec2 q=${i}S.xy*$at.w,qx=$dx(q),qy=$dy(q);q-=0.005;vec2 e=vec2((1.0-qy.y)*q.x+qy.x*q.y,qx.y*q.x+(1.0-qx.x)*q.y)/((1.0-qx.x)*(1.0-qy.y)-qx.y*qy.x);\n")
+    } else { b.push_str("const vec2 e=vec2(-0.0675);\n") }
+    b.push_str("${p}vz=${if gl_sends_depth(k) { "${i}Z*$at.w" } else { "$at.z*16777216.0" }};${gl_level("${p}vz", dx, dy)}\n")
+    // Never true. Apple's OpenGL otherwise puts this off until the pixels around a triangle, which it needs, are gone.
+    if (gl_get(k, GLK_FLAGS) & (GLF_DEPTH | GLF_METAL)) == GLF_DEPTH { b.push_str("if(${p}vz<-1e30)discard;\n") }
+    for n in 0..gen >> 4 & 15 { b.push_str("${p}C$n=${if slip { "${i}S.z==0.0?${i}E$n*$at.w:" } else { "" }}${i}C$n;${gl_level("${p}C$n", dx, dy)}") }
+    for n in 0..gen & 15 { b.push_str("${p}V$n=${i}V$n*$at.w;${gl_level("${p}V$n", dx, dy)}") }
+    b.push_str("}\n")
+    b
+}
+
+/// Works out colour channel `ch` as `light_channel` does, into `k$ch`.
+@overflow(wrap)
+fn gl_channel(mut b: std.bytes.Bytes, k: u64, s: GlSlots, ch: u32) needs { std.Unsafe } {
+    let v = gl_get(k, GLK_CHAN + ch.to_u64())
+    if (v >> 31) == 0 {
+        b.push_str("vec4 k$ch=vec4(0.0);\n")
+        return
+    }
+    let cc = v & 0x7FFF
+    let ac = v >> 15 & 0x7FFF
+    let own = if (gl_get(k, GLK_VERT) & GLV_COLOR << ch) != 0 { "c$ch" } else { "vec4(255.0)" }
+    let amb = "X[${s.chan[ch.to_u64()]}]"
+    let mat = "X[${s.chan[ch.to_u64()] + 1}]"
+    b.push_str("vec4 k$ch=vec4(${if (cc & 1) != 0 { own.clone() } else { mat.clone() }}.xyz,${if (ac & 1) != 0 { own.clone() } else { mat }}.w);\n")
+    if ((cc | ac) & 2) == 0 { return }
+    b.push_str("h=vec4(${if (cc >> 6 & 1) != 0 { own.clone() } else { amb.clone() }}.xyz,${if (ac >> 6 & 1) != 0 { own } else { amb }}.w);\n")
+    let colors = if (cc & 2) != 0 { cc >> 2 & 15 | (cc >> 11 & 15) << 4 } else { 0 }
+    let alphas = if (ac & 2) != 0 { ac >> 2 & 15 | (ac >> 11 & 15) << 4 } else { 0 }
+    // Mostly both are lit alike.
+    let alike = ((cc ^ ac) & 0x780) == 0
+    for i in 0..8u32 {
+        let on = colors >> i & 1 | (alphas >> i & 1) << 1
+        if on == 0 { continue }
+        if alike { gl_light(mut b, s, i, cc | ac, ["", "xyz", "w", "xyzw"][on.to_u64()]) } else {
+            if (on & 1) != 0 { gl_light(mut b, s, i, cc, "xyz") }
+            if (on & 2) != 0 { gl_light(mut b, s, i, ac, "w") }
+        }
+    }
+    // Lit ones are multiplied as whole numbers.
+    b.push_str("h=floor(min(max(h,0.0),255.0));l=floor(k$ch*(h+step(128.0,h))/256.0);\n")
+    b.push_str(if (cc & ac & 2) != 0 { "k$ch=l;\n" } else if (cc & 2) != 0 { "k$ch.xyz=l.xyz;\n" } else { "k$ch.w=l.w;\n" })
+}
+/// Adds light `i` to the parts `to` of `h`, as `attenuation` and what follows it.
+@overflow(wrap)
+fn gl_light(mut b: std.bytes.Bytes, s: GlSlots, i: u32, how: u32, to: str) {
+    let at = gl_light_at(s, i)
+    let spread = how >> 7 & 3
+    b.push_str("d=X[${at + 3}].xyz-v;")
+    match how >> 9 & 3 {
+        1 => {
+            b.push_str("d/=sqrt(${gl_dot("d", "d")});r=${gl_dot("d", "n")}>=0.0?max(${gl_dot("X[${at + 4}]", "n")},0.0):0.0;a=vec3(1.0,r,r*r);g=X[${at + 2}].xyz;")
+            if spread != 0 { b.push_str("g/=sqrt(${gl_dot("g", "g")});") }
+            b.push_str("i=max(${gl_dot("a", "X[${at + 1}]")},0.0);f=${gl_dot("a", "g")};f=f==0.0?(i>0.0?1.0:0.0):i/f;")
+        }
+        3 => {
+            b.push_str("f=${gl_dot("d", "d")};r=sqrt(f);d/=r;i=max(${gl_dot("d", "X[${at + 4}]")},0.0);a=X[${at + 1}].xyz;g=X[${at + 2}].xyz;")
+            b.push_str("i=max(fma(a.z*i,i,fma(a.y,i,a.x)),0.0);f=fma(g.z,f,fma(g.y,r,g.x));f=f==0.0?(i>0.0?1.0:0.0):i/f;")
+        }
+        _ => b.push_str("d/=sqrt(${gl_dot("d", "d")});f=1.0;"),
+    }
+    match spread {
+        1 => b.push_str("f*=${gl_dot("d", "n")};"),
+        2 => b.push_str("f*=max(${gl_dot("d", "n")},0.0);"),
+        _ => (),
+    }
+    b.push_str("h.$to+=X[$at].$to*f;\n")
+}
+
+/// Works out coordinate `i` as `texgen` does, into `g$i`, before it is scaled to texels.
+@overflow(wrap)
+fn gl_generate(mut b: std.bytes.Bytes, k: u64, s: GlSlots, i: u32) needs { std.Unsafe } {
+    let w = gl_get(k, GLK_VERT)
+    let info = gl_get(k, GLK_GENS + i.to_u64())
+    match info >> 4 & 7 {
+        0 => (),
+        1 => {
+            let l = gl_light_at(s, info >> 15 & 7)
+            let from = info >> 12 & 7
+            b.push_str("d=X[${l + 3}].xyz-v;d/=sqrt(${gl_dot("d", "d")});vec3 g$i=${if from < i { "g$from" } else { "vec3(0.0)" }}+vec3(${gl_dot("d", "e1")},${gl_dot("d", "e2")},0.0);\n")
+            return
+        }
+        2 | 3 => {
+            b.push_str("vec3 g$i=vec3(k${(info >> 4 & 7) - 2}.xy/255.0,1.0);\n")
+            return
+        }
+        _ => {
+            b.push_str("vec3 g$i=vec3(0.0,0.0,1.0);\n")
+            return
+        }
+    }
+    let from = info >> 7 & 31
+    b.push_str(match from {
+        0 => "a=p;",
+        1 => "a=n0;",
+        3 => "a=n1;",
+        4 => "a=n2;",
+        _ => if (info >> 19 & 1) != 0 { "a=vec3(t${from - 5 & 7},1.0);" } else { "a=vec3(0.0,0.0,1.0);" },
+    })
+    // NaN counts as 1.
+    b.push_str("a=vec3(whole(a.x),whole(a.y),whole(a.z));\n")
+    let m = ["", "", ""]
+    for r in 0..3u32 { m[r.to_u64()] = if s.tex[i.to_u64()] != NONE { "X[${s.tex[i.to_u64()] + r}]" } else { "X[${s.every + r}+int(m[${i + 1}])]" } }
+    let q = (info & 2) != 0
+    if (info & 4) == 0 {
+        b.push_str("vec3 g$i=vec3(${gl_row2(m[0], "a")},${gl_row2(m[1], "a")},${if q { gl_row2(m[2], "a") } else { "1.0" }});\n")
+    } else {
+        b.push_str("vec3 g$i=vec3(${gl_row(m[0], "a")},${gl_row(m[1], "a")},${if q { gl_row(m[2], "a") } else { "1.0" }});\n")
+    }
+    if (w & GLV_DUAL) != 0 {
+        let o = s.post[i.to_u64()]
+        if (info >> 18 & 1) != 0 { b.push_str("g$i/=sqrt(${gl_dot("g$i", "g$i")});") }
+        b.push_str("a=g$i;g$i=vec3(${gl_row("X[$o]", "a")},${gl_row("X[${o + 1}]", "a")},${gl_row("X[${o + 2}]", "a")});\n")
+    }
+    b.push_str("if(g$i.z==0.0)g$i.xy=clamp(g$i.xy/2.0,-1.0,1.0);\n")
+}

@@ -5,7 +5,7 @@
 namespace gekko
 
 pub const GL_AT: u64 = O_HW + 0x1D000 // host address of the block below, or 0 to draw with `raster.blood`
-const GL_SIZE: u64 = 0x50_0000
+const GL_SIZE: u64 = 0x60_0000
 
 const GL_OWNER: u64 = 0 // who has the framebuffer: 0 the arrays in the state block, 1 the GPU, 2 both
 const GL_CAPS: u64 = 4 // GLC_...
@@ -38,6 +38,7 @@ const GLC_DUAL: u32 = 4
 const GLC_LOGIC: u32 = 8
 const GLC_CLAMP: u32 = 16
 const GLC_METAL: u32 = 0x1000
+const GLC_HARD: u32 = 0x2000 // can clip at planes a program sets, and what else `glvertex.blood` needs
 
 // Words of a record.
 const GLR_PROG: u64 = 0
@@ -72,7 +73,7 @@ const GLU_TEX: u64 = 21 // width and height less one, bias, limits and last leve
 const GLU_WORDS: u64 = 116
 const GLR_BYTES: u64 = (96 + 116) * 4
 
-const GLK_WORDS: u64 = 96
+const GLK_WORDS: u64 = 112 // 92 to 95 only when comparing, the rest is in `glvertex.blood`
 const GLK_GEN: u64 = 0 // coordinates, colours << 4, indirect stages << 8, last stage << 12
 const GLK_FLAGS: u64 = 1
 const GLK_STAGE: u64 = 4 // colour word, alpha word, order | constants << 10, indirect word
@@ -90,6 +91,8 @@ const GLF_EARLY: u32 = 8 // depth was tested and written before alpha
 const GLF_MARK: u32 = 16 // only marks pixels
 const GLF_METAL: u32 = 32 // in Metal's language, with the scale << 8
 const GLF_BOX: u32 = 64 // marks pixels as well as drawing them
+const GLF_LEVEL: u32 = 128 // depth is clipped, not clamped, so programs can't have the hardware's
+const GLF_ZERO: u32 = 1 << 12 // the hardware's depth starts at 0, not -1
 // How colours leave the program: factors, then
 const GLB_ON: u32 = 1 << 6
 const GLB_SUB: u32 = 1 << 7
@@ -101,6 +104,7 @@ const GLB_DUAL: u32 = 1 << 12
 const GLB_KEEP: u32 = 1 << 13 // a pixel failing the alpha test still writes its depth
 const GLB_LOGIC: u32 = 1 << 14 // operation << 15
 const GLB_RAW: u32 = 1 << 19 // the source factor is OpenGL's
+const GLB_CLIP: u32 = 1 << 20 // only for `gl_head`
 
 @inline(always) pub fn gl_on(c: Cpu) -> bool needs { std.Unsafe } { get64(c, GL_AT) != 0 }
 /// Whether only the GPU draws.
@@ -126,6 +130,13 @@ pub fn gl_start(c: Cpu, how: u32, scale: u32, mode: u32, dir: [u8]) -> bool need
     st32(g + GL_CHECK, mode & 1)
     st32(g + GL_FAST, mode >> 1 & 1)
     st32(g + GL_KEEP, mode >> 2 & 1)
+    // The exact renderers leave transforming and lighting to `vertex.blood`, which the software one uses too.
+    // GEKKO_VERTICES=cpu or gpu decides for all.
+    let ours = match glx_env(c"GEKKO_VERTICES") {
+        .Some(w) => w == "gpu",
+        .None => (mode & 2) != 0,
+    }
+    st32(g + GL_HARD, if (caps & GLC_HARD) != 0 && ours { 1 } else { 0 })
     put64(c, GL_AT, g)
     gx_dirty(c)
     true
@@ -133,7 +144,7 @@ pub fn gl_start(c: Cpu, how: u32, scale: u32, mode: u32, dir: [u8]) -> bool need
 
 // ---- Records --------------------------------------------------------------------------------------
 
-/// Starts another batch if the registers no longer ask for what the current one does.
+/// Works out what the registers ask for. `gl_join` compares it with the current batch once it knows the vertices.
 @overflow(wrap)
 fn gl_begin(c: Cpu) needs { std.Unsafe, Pool } {
     let g = get64(c, GL_AT)
@@ -144,26 +155,9 @@ fn gl_begin(c: Cpu) needs { std.Unsafe, Pool } {
     gl_key(c, k)
     gl_fixed(c, g, k, n)
     gl_numbers(c, k, n + GLR_UNI * 4)
-    gl_put(n, GLR_PROG, gl_program(g, k))
-    if ld32(g + GL_BOXING) != 0 && !mtl_on(g) {
-        gl_put(k, GLK_FLAGS, gl_get(k, GLK_FLAGS) & ~GLF_EARLY | GLF_MARK)
-        gl_put(k, GLK_BLEND, 0)
-        gl_put(n, GLR_BOX, gl_program(g, k))
-    }
     if get(c, R_ORDER) != 0 { st32(g + GL_ODD, ld32(g + GL_ODD) | 1) }
-    if ld32(g + GL_CHECK) != 0 { for i in 0..4u32 { gl_put(k, GLK_WORDS - 4 + i.to_u64(), bp(c, 0x40 + i)) } }
-    let same = true
-    for i in 0..GLR_BYTES / 8 {
-        if ld64(n + i * 8) != ld64(g + GL_REC + i * 8) {
-            same = false
-            break
-        }
-    }
-    if same { return }
-    gl_flush(c)
-    blit(g + GL_REC, n, GLR_BYTES.to_u32())
-    let l = gl_get(n, GLR_LAYOUT)
-    st32(g + GL_STRIDE, 12 + (l & 15) * 16 + (l >> 4) * 12)
+    if ld32(g + GL_CHECK) != 0 { for i in 0..4u32 { gl_put(k, 92 + i.to_u64(), bp(c, 0x40 + i)) } }
+    st32(g + GL_FRESH, 1)
 }
 
 /// Number of the program for key `k`, made if there is none yet.
@@ -249,9 +243,11 @@ fn gl_key(c: Cpu, k: u64) needs { std.Unsafe } {
     if (zt >> 2 & 3) != 0 { gl_put(k, GLK_ZTEX, zt & 15) }
     let f: u32 = if ld32(g + GL_SCALE) > 1 { GLF_SCALED } else { 0 }
     f |= caps & GLC_ES
+    if ld64(g + GL_VK) != 0 { f |= GLF_ZERO }
     if (caps & GLC_METAL) != 0 { f |= GLF_METAL | ld32(g + GL_SCALE) << 8 | (if ld32(g + GL_BOXING) != 0 { GLF_BOX } else { 0 }) }
     if early { f |= GLF_EARLY }
     if (zm & 1) != 0 && ((zt >> 2 & 3) != 0 && !early || (caps & GLC_CLAMP) == 0 || ld32(g + GL_FAST) == 0) { f |= GLF_DEPTH }
+    if (caps & GLC_CLAMP) == 0 { f |= GLF_LEVEL }
     gl_put(k, GLK_FLAGS, f)
     for i in 0..8u32 {
         if (units >> i & 1) == 0 { continue }
@@ -278,12 +274,10 @@ fn gl_key(c: Cpu, k: u64) needs { std.Unsafe } {
 fn gl_fixed(c: Cpu, g: u64, k: u64, n: u64) needs { std.Unsafe } {
     let gen = gl_get(k, GLK_GEN)
     let caps = ld32(g + GL_CAPS)
-    gl_put(n, GLR_LAYOUT, (gen >> 4 & 15) | (gen & 15) << 4)
     let zm = bp(c, 0x40)
     if (zm & 1) != 0 { gl_put(n, GLR_DEPTH, 1 | (zm >> 1 & 7) << 4 | (zm >> 4 & 1) << 8) }
     let count = get(c, R_SCN)
     gl_put(n, GLR_RECTS, count)
-    for i in 0..(count * 6).to_u64() { gl_put(n, GLR_RECT + i, get(c, R_SC + i * 4)) }
     if ld32(g + GL_COUNTING) != 0 && ld32(g + GL_CHECK) == 0 { gl_put(n, GLR_GROUP, if (gl_get(k, GLK_FLAGS) & GLF_EARLY) != 0 { 1 } else { 2 }) }
     for i in 0..8u32 {
         let v = gl_get(k, GLK_UNIT + i.to_u64())
@@ -496,10 +490,13 @@ pub fn gl_flush(c: Cpu) needs { std.Unsafe, Pool } {
     let g = get64(c, GL_AT)
     let n = ld32(g + GL_COUNT)
     if n == 0 { return }
+    if ld32(g + GL_FROZEN) != 0 { gl_settle(c) }
     st32(g + GL_COUNT, 0)
     let r = g + GL_REC
     gl_ready(c, gl_get(r, GLR_SIX))
     vk_or_draw(g, r, g + GL_VERTS, n, GLU_WORDS.to_u32() * 4)
+    st32(g + GL_INDICES, 0)
+    st32(g + GL_BATCHES, ld32(g + GL_BATCHES) + 1)
     st32(g + GL_OWNER, 1)
     st32(g + GL_BOXED, 1)
 }
@@ -634,6 +631,7 @@ pub fn gl_finish(c: Cpu) needs { std.Unsafe, Pool } {
 }
 /// As `gl_finish`, after which the state block may be replaced: the GPU takes the framebuffer from it again.
 pub fn gl_leave(c: Cpu) needs { std.Unsafe, Pool } {
+    gl_settle(c)
     gl_finish(c)
     gl_write_all(c)
     st32(get64(c, GL_AT) + GL_OWNER, 0)

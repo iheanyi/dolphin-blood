@@ -26,9 +26,9 @@ It is not a complete port of Dolphin: Dolphin is about 500,000 lines and this is
 | Controller ports | bongos, steering wheel, keyboard, dance mat, or a Game Boy Advance emulator over TCP | 260 results for each and 811 for the link, no differences; the link only with a scripted Game Boy |
 | Card slots and serial ports | microphone, SDHC cards, Game Boy Advance cartridges, broadband adapter (stays on this computer unless given an address) | cartridge and adapter: 2,295 results equal, network on this computer only; microphone and SD cards have no Dolphin build to compare with |
 | Save states | yes, own format | - |
-| GPU renderer, Metal (the Mac app's default) | macOS on Apple GPUs, 1 to 4 times the resolution. `--renderer metal` is the exact one; `metal-fast` keeps framebuffer copies on the GPU and leaves texture filtering to it. Without Metal the app falls back to `software` | 2,312 of 2,501 random scenes close to the software renderer, 14 differ for no known excuse; Metroid Prime's first 5,700 fields |
-| GPU renderer, Vulkan (the Android app's default) | Vulkan 1.1, written in Blood, including its SPIR-V compiler. `--renderer vulkan` and `vulkan-fast` in `gekko`; on a Mac that needs `brew install molten-vk vulkan-loader` | 14 of 2,501 random scenes differ for no known excuse when it can read the framebuffer, 59 on this Mac's driver, which lacks logic operations; Metroid Prime's title on the Android emulator |
-| GPU renderer, OpenGL | OpenGL and OpenGL ES, at 1 to 4 times the resolution. `--renderer gl` is the exact one, `gl-fast` keeps framebuffer copies on the GPU | 2,289 of 2,501 random scenes close to the software renderer, 27 differ for no known excuse; Metroid Prime to its first gameplay, at most 1.4% of pixels visibly off |
+| GPU renderer, Metal (the Mac app's default) | macOS on Apple GPUs, 1 to 4 times the resolution. `--renderer metal` is the exact one; `metal-fast` keeps framebuffer copies on the GPU and leaves texture filtering, moving and lighting vertices to it, in large batches. Without Metal the app falls back to `software` | 2,312 of 2,501 random scenes close to the software renderer, 14 differ for no known excuse; with vertices on the GPU 2,206 and 78, most of those where Dolphin's own GPU renderers differ from its software one too; Metroid Prime's first 7,500 fields |
+| GPU renderer, Vulkan (the Android app's default) | Vulkan 1.1, written in Blood, including its SPIR-V compiler. `--renderer vulkan` and `vulkan-fast` in `gekko`; on a Mac that needs `brew install molten-vk vulkan-loader` | 14 of 2,501 random scenes differ for no known excuse when it can read the framebuffer, 59 on this Mac's driver, which lacks logic operations; with vertices on the GPU, as in `vulkan-fast`, 77 and 115; both games' openings on the Android emulator |
+| GPU renderer, OpenGL | OpenGL and OpenGL ES, at 1 to 4 times the resolution. `--renderer gl` is the exact one, `gl-fast` keeps framebuffer copies and vertices on the GPU | 2,289 of 2,501 random scenes close to the software renderer, 27 differ for no known excuse; with vertices on the GPU 2,184 and 90; Metroid Prime to its first gameplay, at most 1.4% of pixels visibly off |
 | Mac app | window, sound, four gamepads, keyboard, loading screen (`--no-splash` skips it) | - |
 | Android app | touch controls, gamepads, sound, save states, GPU drawing, loading screen | on the emulator: Metroid Prime's opening; changing discs, cheats, settings, and moving saves with test discs |
 
@@ -38,20 +38,22 @@ It is not a complete port of Dolphin: Dolphin is about 500,000 lines and this is
 - **Cheats**: switching one off doesn't undo what it already wrote to memory
 - **Two-disc games**: only tried with test discs, not with a real game
 - **Wii**: nothing at all; GameCube comes first
-- **Devices on Android**: built, but not run yet. The app has no screen for them: they are set in `devices.txt`
+- **Devices on Android**: only a folder as a memory card has been tried there. The app has no screen for them: they are set in `devices.txt`
 - Per-game fixes, Dolphin's built-in Game Boy Advance, netplay, debugger, x86-64
 
 ## Speed
 
-CPU time against Dolphin's C++ on an M1 Max: Metroid Prime, as fast as each can go, both drawing with Metal
-(`metal-fast` at 1x here, one core for Dolphin). The Mac was busy, so take these as approximate.
+CPU time of all threads against Dolphin's C++ on an M1 Max, as fast as each can go, both drawing with Metal
+(`metal-fast` at 1x here, one core for Dolphin), run by turns. The first row is from an older version of this port
+on a busier Mac. Vulkan on a phone hasn't been measured.
 
 | Part of the game | Dolphin | This port |
 |---|---|---|
-| Logos and title, first 20 s (median of 5) | 3.3 s | 2.5 s |
-| Space cutscene, 50 s of 3D (median of 3) | 24.5 s | 42.8 s |
+| Metroid Prime, logos and title, first 20 s (median of 5) | 3.3 s | 2.5 s |
+| Metroid Prime, space cutscene, 50 s of 3D (median of 4) | 21.8 s | 20.7 s |
+| Twilight Princess, opening ride, 50 s of 3D (median of 4) | 6.6 s | 9.2 s |
 
-Idle loops are skipped when one lap provably changes nothing. In 3D most of the time goes to vertices.
+Idle loops are skipped when one lap provably changes nothing. In 3D most of the time goes to the game's own translated code.
 
 ## Build
 

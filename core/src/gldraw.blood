@@ -7,6 +7,8 @@ const GLE_TEXTURE0: u32 = 0x84C0
 const GLE_FRAMEBUFFER: u32 = 0x8D40
 const GLE_VERTICES: u32 = 0x8892 // GL_ARRAY_BUFFER
 const GLE_NUMBERS: u32 = 0x8A11 // GL_UNIFORM_BUFFER
+const GLE_INDICES: u32 = 0x8893 // GL_ELEMENT_ARRAY_BUFFER
+const GLE_CULL: u32 = 0x0B44
 const GLE_TRIANGLES: u32 = 4
 const GLE_BYTE: u32 = 0x1401
 const GLE_FLOAT: u32 = 0x1406
@@ -53,6 +55,8 @@ const GLD_UBO: u64 = 0x844
 const GLD_VBO_AT: u64 = 0x848
 const GLD_UBO_AT: u64 = 0x84C
 const GLD_ALIGN: u64 = 0x850
+const GLD_IBO: u64 = 0x86C
+const GLD_IBO_AT: u64 = 0x88C
 const GLD_EMPTY: u64 = 0x854 // a vertex array of nothing
 const GLD_PLAIN: u64 = 0x858 // samplers
 const GLD_SMOOTH: u64 = 0x85C
@@ -70,20 +74,41 @@ const GLD_NOW_SAMP: u64 = 0x8D8
 const GLD_ARRAYS: u64 = 0x900 // vertex arrays by colours and coordinates
 const GLD_SMALL: u64 = 0xA00 // small programs, and where their a, b and c are
 const GLD_QUERIES: u64 = 0xB00 // 64 of them, and their groups
+const GLD_SET: u64 = 0xD00 // what the last batch left set, by GLT_..., NONE if something else has been at it
+const GLD_SENT: u64 = 0xE00 // the numbers in block U
 const GLD_DIR: u64 = 0x2000 // the directory programs are saved in
 const GLD_SAMPLERS: u64 = 0x3000 // word and object, 1024 times
 const GLD_IMAGES: u64 = 0x5000 // object, size, levels. Those from C_WAYS on are copies of the framebuffer
+const GLD_HARD: u64 = 0x1_8000 // vertex arrays by the layouts of `glvertex.blood`
 const GLD_PROGRAMS: u64 = 0x2_0000 // object and where its `at` is
 const GLD_MOST: u32 = 0x1_0000
 const GLD_PIXELS: u64 = 0xA_0000 // 640 x 1024
 const GLD_FETCHED: u64 = 0x34_0000 // colour and depth, for comparing
 const GLD_TEXT: u64 = 0x60_0000 // shaders and compiled programs on their way
 const GLD_TEXT_ROOM: u64 = 0x80_0000
-const GLD_SIZE: u64 = 0xE0_0000
+const GLD_ATS: u64 = 0xE0_0000 // each program's `at`, as the scissor offset x | y << 15 | 1 << 31
+const GLD_SIZE: u64 = 0xE4_0000
+
+const GLT_FRAME: u64 = 0
+const GLT_VIEW: u64 = 1
+const GLT_SCISSOR: u64 = 2 // two words
+const GLT_ARRAY: u64 = 4
+const GLT_CLIP: u64 = 5
+const GLT_CULL: u64 = 6
+const GLT_TEST: u64 = 7
+const GLT_ZMASK: u64 = 8
+const GLT_MASK: u64 = 9
+const GLT_BLEND: u64 = 10
+const GLT_EQ: u64 = 11
+const GLT_FACTORS: u64 = 12 // two words
+const GLT_LOGIC: u64 = 14
+const GLT_SENT: u64 = 15 // GLD_SENT is in the buffer, and bound
+const GLT_NUMBERED: u64 = 16 // and the vertices' numbers
 
 const GL_COMPARED: u64 = 112 // comparisons made, in the hardware renderer's block
 const GL_VBO_SIZE: u64 = 8 << 20
 const GL_UBO_SIZE: u64 = 2 << 20
+const GL_IBO_SIZE: u64 = 2 << 20
 const GL_SMALL_H: i32 = 1024 // a copy to the screen can be stretched past the framebuffer's height
 
 @inline(always) fn glx_int(d: u64, at: u64) -> i32 needs { std.Unsafe } { ld32(d + at).to_i32() }
@@ -116,7 +141,20 @@ fn glx_new_framebuffer(d: u64, color: u32, depth: u32) -> u32 needs { std.Unsafe
     f
 }
 
-fn glx_forget(d: u64) needs { std.Unsafe } { for k in 0..19u64 { st32(d + GLD_NOW_PROG + k * 4, NONE) } }
+fn glx_forget(d: u64) needs { std.Unsafe } {
+    for k in 0..19u64 { st32(d + GLD_NOW_PROG + k * 4, NONE) }
+    glx_unset(d)
+}
+/// To be called by whatever sets things a batch sets as well.
+fn glx_unset(d: u64) needs { std.Unsafe } { for k in 0..GLT_SENT { st32(d + GLD_SET + k * 4, NONE) } }
+/// Whether `k` isn't set to `v` yet.
+@inline(always) @overflow(wrap)
+fn glx_new(d: u64, k: u64, v: u32) -> bool needs { std.Unsafe } {
+    let e = d + GLD_SET + k * 4
+    if ld32(e) == v { return false }
+    st32(e, v)
+    true
+}
 @inline(always)
 fn glx_use(d: u64, p: u32) needs { std.Unsafe, Pool } {
     if ld32(d + GLD_NOW_PROG) == p { return }
@@ -242,6 +280,8 @@ fn glx_program(g: u64, vertex: [u8], fragment: [u8]) -> u32 needs { std.Unsafe, 
     for k in 0..9u32 { glx_unit(d, p, k) }
     let block = Pool.glx_1pu(ld64(d + GLX_GET_BLOCK), p, glx_name(d, "U"))
     if block != NONE { glx3(d, GLX_BLOCK_BINDING, p, block, 0) }
+    let numbers = Pool.glx_1pu(ld64(d + GLX_GET_BLOCK), p, glx_name(d, "W"))
+    if numbers != NONE { glx3(d, GLX_BLOCK_BINDING, p, numbers, 1) }
     let e = d + GLD_PROGRAMS + n.to_u64() * 8
     st32(e, p)
     st32(e + 4, glx_uniform(d, p, "at"))
@@ -273,6 +313,9 @@ fn glx_small(d: u64, k: u32) -> u64 needs { std.Unsafe, Pool } {
 }
 
 fn glx_quiet(d: u64) needs { std.Unsafe, Pool } {
+    glx_unset(d)
+    glx1(d, GLX_DISABLE, GLE_CULL)
+    if (ld32(d + GLD_CAPS) & GLC_HARD) != 0 { for k in 0..2u32 { glx1(d, GLX_DISABLE, 0x3000 + k) } }
     glx1(d, GLX_DISABLE, GLE_BLEND)
     glx1(d, GLX_DISABLE, GLE_DEPTH_TEST)
     if (ld32(d + GLD_CAPS) & GLC_LOGIC) != 0 { glx1(d, GLX_DISABLE, GLE_LOGIC) }
@@ -316,11 +359,15 @@ fn glx_takes(d: u64, extension: str, rest: str) -> bool needs { std.Unsafe, Pool
 /// What this OpenGL can do.
 fn glx_caps(d: u64) -> u32 needs { std.Unsafe, Pool } {
     let caps: u32 = 0
-    if glx_text(Pool.glx_1s(ld64(d + GLX_GET_STRING), GLE_VERSION)).contains("OpenGL ES") {
+    let version = glx_text(Pool.glx_1s(ld64(d + GLX_GET_STRING), GLE_VERSION))
+    if version.contains("OpenGL ES") {
         caps = GLC_ES
         if glx_takes(d, "GL_EXT_shader_framebuffer_fetch", "layout(location=0) inout vec4 o;void main(){o=o*0.5;}") { caps |= GLC_FETCH }
         if glx_takes(d, "GL_EXT_blend_func_extended", "layout(location=0,index=0) out vec4 o;layout(location=0,index=1) out vec4 p;void main(){o=vec4(0.0);p=vec4(1.0);}") { caps |= GLC_DUAL }
         if glx_has(d, "GL_EXT_depth_clamp") { caps |= GLC_CLAMP }
+        if version.contains("ES 3.0") || version.contains("ES 3.1") { st64(d + GLX_ELEMENTS, 0) }
+        // Before OpenGL ES 3.2 only an extension's own function works, though the other is there, too.
+        for name in ["EXT", "OES"] { if glx_has(d, "GL_${name}_draw_elements_base_vertex") { st64(d + GLX_ELEMENTS, glx_find(d, "glDrawElementsBaseVertex$name")) } }
         if glx_has(d, "GL_NV_occlusion_query_samples") { caps |= GLC_COUNT }
         if glx_env(c"GEKKO_PLAIN") is .Some(_) { caps = caps & ~(GLC_FETCH | GLC_DUAL | GLC_CLAMP) }
     } else {
@@ -328,6 +375,7 @@ fn glx_caps(d: u64) -> u32 needs { std.Unsafe, Pool } {
         // Runs the programs meant for GPUs that can read the framebuffer: slow, but blends exactly.
         if glx_env(c"GEKKO_FETCH") is .Some(_) { if glx_has(d, "GL_NV_texture_barrier") && ld64(d + GLX_TEXTURE_BARRIER) != 0 { caps |= GLC_FETCH | GLC_BARRIER } }
     }
+    if ld64(d + GLX_CULL_FACE) != 0 && ld64(d + GLX_ELEMENTS) != 0 && ((caps & GLC_ES) == 0 || glx_has(d, "GL_EXT_clip_cull_distance") || glx_has(d, "GL_ANGLE_clip_cull_distance")) { caps |= GLC_HARD }
     // GL_NUM_PROGRAM_BINARY_FORMATS
     if glx_integer(d, 0x87FE).to_i32() > 0 && ld64(d + GLX_GET_BINARY) != 0 && ld64(d + GLX_BINARY) != 0 && ld64(d + GLX_PROGRAM_PARAMETER) != 0 { caps |= GLC_BINARY }
     caps
@@ -359,7 +407,7 @@ fn glx_open(g: u64, how: u32, times: u32, dir: [u8]) -> u32 needs { std.Unsafe, 
     for k in 0..2u64 { st32(d + GLD_LOAD + k * 4, glx_new_texture(d, GLE_RGBA8, EFB_W, EFB_H, GLE_RGBA, GLE_BYTE)) }
     for k in 0..2u64 { st32(d + GLD_EFB + k * 4, glx_new_framebuffer(d, ld32(d + GLD_COLOR + k * 4), ld32(d + GLD_DEPTH))) }
     st32(d + GLD_SMALL_FBO, glx_new_framebuffer(d, small, 0))
-    for q in [(GLD_VBO, GLE_VERTICES, GL_VBO_SIZE), (GLD_UBO, GLE_NUMBERS, GL_UBO_SIZE)] {
+    for q in [(GLD_VBO, GLE_VERTICES, GL_VBO_SIZE), (GLD_UBO, GLE_NUMBERS, GL_UBO_SIZE), (GLD_IBO, GLE_INDICES, GL_IBO_SIZE)] {
         st32(d + q.0, glx_make(d, GLX_GEN_BUFFERS))
         glx2(d, GLX_BIND_BUFFER, q.1, ld32(d + q.0))
         glx_buffer_new(d, q.1, q.2)
@@ -478,9 +526,10 @@ fn glx_layout(d: u64, w: u32) needs { std.Unsafe, Pool } {
     let e = d + GLD_ARRAYS + (colors * 9 + coords).to_u64() * 4
     let v = ld32(e)
     if v != 0 {
-        glx1(d, GLX_BIND_VERTEX_ARRAY, v)
+        if glx_new(d, GLT_ARRAY, v) { glx1(d, GLX_BIND_VERTEX_ARRAY, v) }
         return
     }
+    st32(d + GLD_SET + GLT_ARRAY * 4, NONE)
     v = glx_make(d, GLX_GEN_VERTEX_ARRAYS)
     st32(e, v)
     glx1(d, GLX_BIND_VERTEX_ARRAY, v)
@@ -489,6 +538,41 @@ fn glx_layout(d: u64, w: u32) needs { std.Unsafe, Pool } {
     glx_attribute(d, 0, 3, stride, 0)
     for k in 0..colors { glx_attribute(d, 1 + k, 4, stride, 12 + k.to_u64() * 16) }
     for k in 0..coords { glx_attribute(d, 3 + k, 3, stride, 12 + colors.to_u64() * 16 + k.to_u64() * 12) }
+}
+/// The same for the layouts of `glvertex.blood`.
+@overflow(wrap)
+fn glx_layout_hard(d: u64, w: u32) needs { std.Unsafe, Pool } {
+    let e = d + GLD_HARD + (w & GLV_LAYOUT).to_u64() * 4
+    if ld32(e) != 0 {
+        if glx_new(d, GLT_ARRAY, ld32(e)) { glx1(d, GLX_BIND_VERTEX_ARRAY, ld32(e)) }
+        return
+    }
+    st32(d + GLD_SET + GLT_ARRAY * 4, NONE)
+    st32(e, glx_make(d, GLX_GEN_VERTEX_ARRAYS))
+    glx1(d, GLX_BIND_VERTEX_ARRAY, ld32(e))
+    glx2(d, GLX_BIND_BUFFER, GLE_VERTICES, ld32(d + GLD_VBO))
+    glx2(d, GLX_BIND_BUFFER, GLE_INDICES, ld32(d + GLD_IBO))
+    let stride = gl_stride(w).to_i32()
+    let n: u32 = 0
+    let at: u64 = 0
+    // Numbers in the order of the layout, or four bytes if there are none.
+    let bytes = w & GLV_IDX
+    let parts: [(u32, i32); 9] = [(1, 3), (bytes, 0), (bytes, 0), (bytes, 0), (w & GLV_NORMAL, 3), (w & GLV_TANGENTS, 3), (w & GLV_TANGENTS, 3), (w & GLV_COLOR, 0), (w & GLV_COLOR * 2, 0)]
+    for q in parts {
+        if q.0 == 0 { continue }
+        if q.1 != 0 { glx_attribute(d, n, q.1, stride, at) } else {
+            glx1(d, GLX_ENABLE_ATTRIBUTE, n)
+            Pool.glx_attribute(ld64(d + GLX_ATTRIBUTE), n, 4, GLE_BYTE, 1, stride, at)
+        }
+        at += if q.1 != 0 { 12 } else { 4 }
+        n += 1
+    }
+    for k in 0..8u32 {
+        if (w & GLV_COORD << k) == 0 { continue }
+        glx_attribute(d, n, 2, stride, at)
+        at += 8
+        n += 1
+    }
 }
 fn glx_attribute(d: u64, n: u32, size: i32, stride: i32, at: u64) needs { std.Unsafe, Pool } {
     glx1(d, GLX_ENABLE_ATTRIBUTE, n)
@@ -547,18 +631,36 @@ fn glx_rects(d: u64, r: u64, p: u32, first: u32, n: u32) needs { std.Unsafe, Poo
     let scale = glx_int(d, GLD_SCALE)
     glx_use(d, ld32(e))
     let q = r + GLR_RECT * 4
-    let x = glx_int(q, 0)
-    let y = glx_int(q, 4)
+    // Vertices from the processor are where the first rectangle has them.
+    let hard = gl_get(r, GLR_HARD) != 0
+    let x = if hard { 0 } else { glx_int(q, 0) }
+    let y = if hard { 0 } else { glx_int(q, 4) }
     for _ in 0..gl_get(r, GLR_RECTS) {
-        glx_4f(d, at, (x - glx_int(q, 0)).to_f32(), (y - glx_int(q, 4)).to_f32(), 1.0f32 / scale.to_f32(), 0.0)
-        glx_area(d, GLX_SCISSOR, glx_int(q, 8) * scale, glx_int(q, 12) * scale, (glx_int(q, 16) - glx_int(q, 8)) * scale, (glx_int(q, 20) - glx_int(q, 12)) * scale)
+        let dx = glx_int(q, 0) - x
+        let dy = glx_int(q, 4) - y
+        let there = (dx & 0x7FFF).to_u32() | (dy & 0x7FFF).to_u32() << 15 | 1 << 31
+        if ld32(d + GLD_ATS + (p - 1).to_u64() * 4) != there {
+            st32(d + GLD_ATS + (p - 1).to_u64() * 4, there)
+            glx_4f(d, at, (0 - dx).to_f32(), (0 - dy).to_f32(), 1.0f32 / scale.to_f32(), 0.0)
+        }
+        if glx_int(q, 16) <= glx_int(q, 8) || glx_int(q, 20) <= glx_int(q, 12) {
+            q += 24
+            continue
+        }
+        let corner = glx_new(d, GLT_SCISSOR, (glx_int(q, 8) | glx_int(q, 12) << 16).to_u32())
+        if glx_new(d, GLT_SCISSOR + 1, (glx_int(q, 16) | glx_int(q, 20) << 16).to_u32()) || corner {
+            glx_area(d, GLX_SCISSOR, glx_int(q, 8) * scale, glx_int(q, 12) * scale, (glx_int(q, 16) - glx_int(q, 8)) * scale, (glx_int(q, 20) - glx_int(q, 12)) * scale)
+        }
         if (ld32(d + GLD_CAPS) & GLC_BARRIER) != 0 {
             let t: u32 = 0
             while t < n {
                 glx0(d, GLX_TEXTURE_BARRIER)
-                glx3(d, GLX_DRAW_ARRAYS, GLE_TRIANGLES, first + t, 3)
+                if hard { Pool.glx_elements(ld64(d + GLX_ELEMENTS), GLE_TRIANGLES, 3, 0x1403, (ld32(d + GLD_IBO_AT) - (n - t) * 2).to_u64(), first.to_i32()) } else { glx3(d, GLX_DRAW_ARRAYS, GLE_TRIANGLES, first + t, 3) }
                 t += 3
             }
+        } else if hard {
+            // The indices are the last ones put in their buffer.
+            Pool.glx_elements(ld64(d + GLX_ELEMENTS), GLE_TRIANGLES, n.to_i32(), 0x1403, (ld32(d + GLD_IBO_AT) - n * 2).to_u64(), first.to_i32())
         } else {
             glx3(d, GLX_DRAW_ARRAYS, GLE_TRIANGLES, first, n)
         }
@@ -567,32 +669,58 @@ fn glx_rects(d: u64, r: u64, p: u32, first: u32, n: u32) needs { std.Unsafe, Poo
 }
 /// Draws a batch: `n` vertices as the record `r` says, see `gl.blood`.
 @overflow(wrap)
-fn glx_draw(g: u64, r: u64, vertices: u64, n: u32, uniform_bytes: u32) needs { std.Unsafe, Pool } {
+fn glx_draw(g: u64, r: u64, vertices: u64, count: u32, uniform_bytes: u32) needs { std.Unsafe, Pool } {
     let d = ld64(g + GL_GLX)
     let p = gl_get(r, GLR_PROG)
-    if p == 0 || n == 0 { return }
+    if p == 0 || count == 0 { return }
     let caps = ld32(d + GLD_CAPS)
+    let hard = gl_get(r, GLR_HARD) != 0
+    let n = if hard { ld32(g + GL_INDICES) } else { count }
     let logic = (caps & GLC_LOGIC) != 0
     let l = gl_get(r, GLR_LAYOUT)
-    let stride = (4 * (3 + 4 * (l & 15) + 3 * (l >> 4 & 15))).to_u64()
-    let at = glx_stream(d, GLE_VERTICES, GLD_VBO, GLD_VBO_AT, GL_VBO_SIZE, stride, vertices, n.to_u64() * stride)
+    let stride = ld32(g + GL_STRIDE).to_u64()
+    let at = glx_stream(d, GLE_VERTICES, GLD_VBO, GLD_VBO_AT, GL_VBO_SIZE, stride, vertices, count.to_u64() * stride)
     let first = (at / stride).to_u32()
-    let un = glx_stream(d, GLE_NUMBERS, GLD_UBO, GLD_UBO_AT, GL_UBO_SIZE, ld32(d + GLD_ALIGN).to_u64(), r + GLR_UNI * 4, uniform_bytes.to_u64())
-    Pool.glx_range(ld64(d + GLX_BIND_BUFFER_RANGE), GLE_NUMBERS, 0, ld32(d + GLD_UBO), un.to_i64(), uniform_bytes.to_i64())
-    glx_layout(d, l)
+    // Numbers stay where they are for as long as they don't change and the buffer isn't started over.
+    let bytes = if hard { ld32(g + GL_NUMBERS).to_u64() * 16 } else { 0 }
+    let unit = ld32(d + GLD_ALIGN).to_u64()
+    if ld32(d + GLD_UBO_AT).to_u64() + uniform_bytes.to_u64() + bytes + 2 * unit > GL_UBO_SIZE {
+        st32(d + GLD_UBO_AT, GL_UBO_SIZE.to_u32())
+        for k in GLT_SENT..GLT_NUMBERED + 1 { st32(d + GLD_SET + k * 4, 0) }
+    }
+    if glx_new(d, GLT_SENT, 1) || !gl_same(r + GLR_UNI * 4, d + GLD_SENT, uniform_bytes.to_u64()) {
+        blit(d + GLD_SENT, r + GLR_UNI * 4, uniform_bytes)
+        let to = glx_stream(d, GLE_NUMBERS, GLD_UBO, GLD_UBO_AT, GL_UBO_SIZE, unit, d + GLD_SENT, uniform_bytes.to_u64())
+        Pool.glx_range(ld64(d + GLX_BIND_BUFFER_RANGE), GLE_NUMBERS, 0, ld32(d + GLD_UBO), to.to_i64(), uniform_bytes.to_i64())
+    }
+    if hard {
+        glx_layout_hard(d, l)
+        let _ = glx_stream(d, GLE_INDICES, GLD_IBO, GLD_IBO_AT, GL_IBO_SIZE, 4, g + GL_INDEX, n.to_u64() * 2)
+        if glx_new(d, GLT_NUMBERED, 1) || ld32(g + GL_SEND) != 0 {
+            st32(g + GL_SEND, 0)
+            let to = glx_stream(d, GLE_NUMBERS, GLD_UBO, GLD_UBO_AT, GL_UBO_SIZE, unit, g + GL_VREC, bytes)
+            Pool.glx_range(ld64(d + GLX_BIND_BUFFER_RANGE), GLE_NUMBERS, 1, ld32(d + GLD_UBO), to.to_i64(), bytes.to_i64())
+        }
+    } else { glx_layout(d, l) }
+    if (caps & GLC_HARD) != 0 && glx_new(d, GLT_CLIP, if hard { 1 } else { 0 }) {
+        for k in 0..2u32 { glx1(d, if hard { GLX_ENABLE } else { GLX_DISABLE }, 0x3000 + k) } // GL_CLIP_DISTANCE0
+    }
+    let cull = gl_get(r, GLR_CULL)
+    if glx_new(d, GLT_CULL, cull) {
+        glx1(d, if cull != 0 { GLX_ENABLE } else { GLX_DISABLE }, GLE_CULL)
+        if cull != 0 { glx1(d, GLX_CULL_FACE, 0x403 + cull) } // GL_FRONT, GL_BACK
+    }
     for k in 0..8u32 {
         let t = gl_get(r, GLR_TEX + (k * 2).to_u64())
         if t != 0 { glx_bind(d, k, ld32(glx_at(d, t - 1)), glx_sampler(d, gl_get(r, GLR_TEX + (k * 2 + 1).to_u64()))) }
     }
     let cur = ld32(d + GLD_CUR).to_u64() * 4
     if (caps & GLC_BARRIER) != 0 { glx_bind(d, 8, ld32(d + GLD_COLOR + cur), ld32(d + GLD_PLAIN)) }
-    glx_area(d, GLX_VIEWPORT, 0, 0, glx_int(d, GLD_W), glx_int(d, GLD_H))
+    if glx_new(d, GLT_VIEW, 1) { glx_area(d, GLX_VIEWPORT, 0, 0, glx_int(d, GLD_W), glx_int(d, GLD_H)) }
     let depth = gl_get(r, GLR_DEPTH)
-    if (depth & 1) != 0 {
-        glx1(d, GLX_ENABLE, GLE_DEPTH_TEST)
-        glx1(d, GLX_DEPTH_FUNC, 0x200 + (depth >> 4 & 7))
-    } else {
-        glx1(d, GLX_DISABLE, GLE_DEPTH_TEST)
+    if glx_new(d, GLT_TEST, depth & 0x71) {
+        glx1(d, if (depth & 1) != 0 { GLX_ENABLE } else { GLX_DISABLE }, GLE_DEPTH_TEST)
+        if (depth & 1) != 0 { glx1(d, GLX_DEPTH_FUNC, 0x200 + (depth >> 4 & 7)) }
     }
     let box = gl_get(r, GLR_BOX)
     if box != 0 && ld32(d + GLD_MASK_FBO) != 0 {
@@ -603,9 +731,9 @@ fn glx_draw(g: u64, r: u64, vertices: u64, n: u32, uniform_bytes: u32) needs { s
         glx4(d, GLX_COLOR_MASK, 1, 1, 1, 1)
         glx1(d, GLX_DEPTH_MASK, 0)
         glx_rects(d, r, box, first, n)
+        for k in [GLT_FRAME, GLT_BLEND, GLT_LOGIC, GLT_MASK, GLT_ZMASK] { st32(d + GLD_SET + k * 4, NONE) }
     }
-    glx2(d, GLX_BIND_FRAMEBUFFER, GLE_FRAMEBUFFER, ld32(d + GLD_EFB + cur))
-    glx1(d, GLX_DEPTH_MASK, depth >> 8 & 1)
+    if glx_new(d, GLT_FRAME, cur.to_u32()) { glx2(d, GLX_BIND_FRAMEBUFFER, GLE_FRAMEBUFFER, ld32(d + GLD_EFB + cur)) }
     let rgb = gl_get(r, GLR_MASK) & 1
     let a = gl_get(r, GLR_MASK) >> 1 & 1
     if gl_get(r, GLR_ALPHA) != 0 {
@@ -615,18 +743,21 @@ fn glx_draw(g: u64, r: u64, vertices: u64, n: u32, uniform_bytes: u32) needs { s
         if logic { glx1(d, GLX_DISABLE, GLE_LOGIC) }
         glx1(d, GLX_DEPTH_MASK, 0)
         glx_rects(d, r, p, first, n)
-        glx1(d, GLX_DEPTH_MASK, depth >> 8 & 1)
+        for k in [GLT_BLEND, GLT_LOGIC, GLT_MASK, GLT_ZMASK] { st32(d + GLD_SET + k * 4, NONE) }
         a = 0
     }
-    glx4(d, GLX_COLOR_MASK, rgb, rgb, rgb, a)
-    if gl_get(r, GLR_BLEND) != 0 {
-        glx1(d, GLX_ENABLE, GLE_BLEND)
-        glx2(d, GLX_BLEND_EQUATION, gl_get(r, GLR_EQ), gl_get(r, GLR_EQA))
-        glx4(d, GLX_BLEND_FUNC, gl_get(r, GLR_SRC), gl_get(r, GLR_DST), gl_get(r, GLR_SRCA), gl_get(r, GLR_DSTA))
-    } else {
-        glx1(d, GLX_DISABLE, GLE_BLEND)
+    if glx_new(d, GLT_ZMASK, depth >> 8 & 1) { glx1(d, GLX_DEPTH_MASK, depth >> 8 & 1) }
+    if glx_new(d, GLT_MASK, rgb | a << 1) { glx4(d, GLX_COLOR_MASK, rgb, rgb, rgb, a) }
+    let blend = gl_get(r, GLR_BLEND)
+    if glx_new(d, GLT_BLEND, if blend != 0 { 1 } else { 0 }) { glx1(d, if blend != 0 { GLX_ENABLE } else { GLX_DISABLE }, GLE_BLEND) }
+    if blend != 0 {
+        if glx_new(d, GLT_EQ, gl_get(r, GLR_EQ) | gl_get(r, GLR_EQA) << 16) { glx2(d, GLX_BLEND_EQUATION, gl_get(r, GLR_EQ), gl_get(r, GLR_EQA)) }
+        let colors = glx_new(d, GLT_FACTORS, gl_get(r, GLR_SRC) | gl_get(r, GLR_DST) << 16)
+        if glx_new(d, GLT_FACTORS + 1, gl_get(r, GLR_SRCA) | gl_get(r, GLR_DSTA) << 16) || colors {
+            glx4(d, GLX_BLEND_FUNC, gl_get(r, GLR_SRC), gl_get(r, GLR_DST), gl_get(r, GLR_SRCA), gl_get(r, GLR_DSTA))
+        }
     }
-    if logic {
+    if logic && glx_new(d, GLT_LOGIC, gl_get(r, GLR_LOGIC)) {
         if gl_get(r, GLR_LOGIC) != 0 {
             glx1(d, GLX_ENABLE, GLE_LOGIC)
             glx1(d, GLX_LOGIC_OP, 0x1500 + gl_get(r, GLR_LOGIC) - 1)
@@ -738,6 +869,7 @@ fn glx_reformat(g: u64, six: u32) needs { std.Unsafe, Pool } {
 fn glx_clear(g: u64, x: i32, y: i32, w: i32, h: i32, color: u32, z: u32, what: u32) needs { std.Unsafe, Pool } {
     let d = ld64(g + GL_GLX)
     let scale = glx_int(d, GLD_SCALE)
+    glx_unset(d)
     glx2(d, GLX_BIND_FRAMEBUFFER, GLE_FRAMEBUFFER, glx_efb(d))
     glx_area(d, GLX_SCISSOR, x * scale, y * scale, w * scale, h * scale)
     if (what & 3) != 0 {
@@ -895,6 +1027,7 @@ fn glx_box_start(g: u64) needs { std.Unsafe, Pool } {
     let d = ld64(g + GL_GLX)
     let w = glx_int(d, GLD_W)
     let h = glx_int(d, GLD_H)
+    glx_unset(d)
     if ld32(d + GLD_MASK_FBO) == 0 {
         st32(d + GLD_MASK, glx_new_texture(d, GLE_RGBA8, w, h, GLE_RGBA, GLE_BYTE))
         st32(d + GLD_NOW_TEX, NONE)
