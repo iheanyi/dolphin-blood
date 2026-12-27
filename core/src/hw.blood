@@ -177,11 +177,7 @@ fn rt_pi_write(c: Cpu, o: u32, v: u32, n: u32) needs { std.Unsafe, Pool } {
             w32(c, o, v)
             // Bit 2 holds the disc drive in reset, bit 0 the whole machine. DVDReset leaves bit 0 alone.
             if (v & 4) == 0 { rt_di_restart(c, true) }
-            if (v & 1) == 0 {
-                note(c, NOTE_RESET, v, 0)
-                put(c, O_STOP, 1)
-                end_slice(c)
-            }
+            if (v & 1) == 0 { pe_reset(c, v) }
         }
         0x3028 => w32(c, o, v & 0x3FF),
         0x3030 => w32(c, o, v & 0x07FF_FFFF),
@@ -203,6 +199,8 @@ pub fn next_slice(c: Cpu) needs { std.Unsafe, Pool } {
     let beam = vi_poll(c, now)
     let card = exi_poll(c, now)
     reset_poll(c, now)
+    let link = pe_si_poll(c, now)
+    let plug = pe_exi_poll(c, now)
     let gpu = rt_gpu_poll(c, now)
     let event = pe_poll(c, now)
     let audio = audio_poll(c, now)
@@ -219,6 +217,8 @@ pub fn next_slice(c: Cpu) needs { std.Unsafe, Pool } {
     put(c, O_PC, get(c, O_NPC))
     let grant = std.num.min(beam, card)
     if gpu != 0 && gpu < grant { grant = gpu }
+    if link != 0 && link < grant { grant = link }
+    if plug != 0 && plug < grant { grant = plug }
     if event != 0 && event < grant { grant = event }
     if audio < grant { grant = audio }
     if disc < grant { grant = disc }

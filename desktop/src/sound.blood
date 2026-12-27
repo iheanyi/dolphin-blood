@@ -7,6 +7,8 @@ priv extern service Audio {
     fn SDL_SetAudioStreamFormat(stream: u64, src: u64, dst: u64) -> bool = "SDL_SetAudioStreamFormat";
     fn SDL_PutAudioStreamData(stream: u64, data: u64, len: i32) -> bool = "SDL_PutAudioStreamData";
     fn SDL_GetAudioStreamQueued(stream: u64) -> i32 = "SDL_GetAudioStreamQueued";
+    fn SDL_GetAudioStreamData(stream: u64, data: u64, len: i32) -> i32 = "SDL_GetAudioStreamData";
+    fn SDL_DestroyAudioStream(stream: u64) = "SDL_DestroyAudioStream";
     fn SDL_ResumeAudioStreamDevice(stream: u64) -> bool = "SDL_ResumeAudioStreamDevice";
 }
 
@@ -59,4 +61,26 @@ fn feed(mut s: Source, spec: u64, ring: u64, total: u32, rate: u32) needs { std.
 fn play(mut s: Sound, c: gekko.Cpu) needs { std.Unsafe, Audio } {
     feed(mut s.speaker, s.spec, c.st + gekko.A_RING, gekko.get(c, gekko.A_FRAMES), gekko.speaker_rate(c))
     feed(mut s.disc, s.spec, c.st + gekko.D_RING, gekko.get(c, gekko.D_FRAMES), gekko.stream_rate(c))
+}
+
+/// The computer's microphone, while `rate` isn't 0. `room` is for 4 KiB of its sound.
+struct Mic { stream: u64, rate: u32, room: u64 }
+
+/// Gives the game's microphones what the computer's heard, which is on only while a game listens.
+@overflow(wrap)
+fn listen(mut s: Mic, c: gekko.Cpu) needs { std.Unsafe, Audio } {
+    let rate = std.num.max(gekko.pe_mic_rate(c, 0), gekko.pe_mic_rate(c, 1))
+    if rate != s.rate {
+        if s.stream != 0 { Audio.SDL_DestroyAudioStream(s.stream) }
+        s.stream = 0
+        s.rate = rate
+        if rate == 0 { return }
+        set_spec(s.room, rate)
+        gekko.st32(s.room + 4, 1)
+        s.stream = Audio.SDL_OpenAudioDeviceStream(0xFFFF_FFFE, s.room, 0, 0)
+        if s.stream != 0 { let _ = Audio.SDL_ResumeAudioStreamDevice(s.stream) }
+    }
+    if s.stream == 0 { return }
+    let n = Audio.SDL_GetAudioStreamData(s.stream, s.room, 4096)
+    if n > 1 { for k in 0..2u32 { gekko.pe_mic_hear(c, k, s.room, (n / 2).to_u32()) } }
 }

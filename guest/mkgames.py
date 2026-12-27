@@ -20,7 +20,7 @@ LEFT_OUT = {
     'Core.HLE_BS2': 'there is no boot ROM image to start from, so always so',
     'Core.JITFollowBranch': "about Dolphin's translator",
     'Core.PageTableFastmem': "about how Dolphin's translator finds pages",
-    'Core.HSPDevice': 'the Game Boy Player needs a Game Boy Advance, which is missing',
+    'Core.HSPDevice': 'the Game Boy Player is missing',
     'Core.Overclock': 'for the Game Boy Player only', 'Core.OverclockEnable': 'the same',
     'Core.RealWiiRemoteRepeatReports': 'Wii',
     'Video_Hacks.CapImmediateXFB': 'pictures are never shown at once',

@@ -1,0 +1,168 @@
+/// Devices beyond the usual ones, and what all of them share: where they keep things. What a device needs of the
+/// host (files, sockets, sound) is done by functions that the front end calls between fields, never while a game
+/// reads or writes a register.
+namespace gekko
+
+const PE_S: u64 = O_HW + 0x1_8C00 // up to O_HW + 0x1_9000
+// The first 256 bytes belong to this run of the emulator and aren't loaded from save states.
+const PE_HOST: u64 = 0x100
+const PE_ENDS: u64 = PE_S // software resets until one ends the run; 0 is never
+const PE_FOLDERS: u64 = PE_S + 8 // two u64: what is kept for a card that is a folder, 0 for others
+const PE_KINDS: u64 = PE_S + 0x18 // four u32: what is in each controller port, PE_PAD and so on
+const PE_DOORS: u64 = PE_S + 0x28 // the sockets that Game Boys connect to, two u32, each with one added
+const PE_LINES: u64 = PE_S + 0x30 // four u32: the connection of the Game Boy in each port, with one added
+const PE_CLOCKS: u64 = PE_S + 0x40 // likewise the one that tells it the time
+const PE_ALIVE: u64 = PE_S + 0x50 // four u32: it answered the last time
+const PE_TOLD: u64 = PE_S + 0x60 // four u64: the cycle it was last told the time
+const PE_KEYS: u64 = PE_S + 0x80 // four u32: the keys held on each keyboard
+const PE_PLUGS: u64 = PE_S + 0x90 // four u32: what is in the card slots and serial ports, PE_MIC and so on
+const PE_OWN: u64 = PE_S + 0xA0 // four u64: the host address of what such a device keeps
+// The rest is part of the machine; all zero is a machine without any of it.
+const PE_READ_OLD: u64 = PE_S + PE_HOST // the running disc read is of a disc that was taken out: 1 the last one, 2 the one at RT_NEXT
+const PE_COUNT: u64 = PE_S + 0x110 // four u32: polls a keyboard counted
+const PE_PULL: u64 = PE_S + 0x120 // four u32: how hard a steering wheel pulls
+const PE_SAID: u64 = PE_S + 0x130 // four u32: the last command to a Game Boy
+const PE_SENT: u64 = PE_S + 0x140 // four u64: the cycle it was sent, 0 once it is answered
+const PE_SI_DUE: u64 = PE_S + 0x160 // u64: the cycle at which the running transfer goes on, 0 with none waiting
+const PE_DEVICES: u64 = PE_S + 0x180 // four times 64 bytes: transfers under way with what PE_PLUGS says
+
+/// Has the `n`-th software reset end the run, for programs that say they are done that way. Dolphin's never does.
+pub fn pe_end_on_reset(c: Cpu, n: u32) needs { std.Unsafe } { put(c, PE_ENDS, n) }
+
+/// A game restarts the console. Dolphin only resets the drive, which is done by now, and so the game waits for a
+/// reset that never comes.
+fn pe_reset(c: Cpu, v: u32) needs { std.Unsafe } {
+    note(c, NOTE_RESET, v, 0)
+    let left = get(c, PE_ENDS)
+    if left == 0 { return }
+    put(c, PE_ENDS, left - 1)
+    if left == 1 {
+        put(c, O_STOP, 1)
+        end_slice(c)
+    }
+}
+
+/// The disc is taken out, or the next one put in after that (`flip`). A read under way goes on with the old one.
+fn pe_read_moved(c: Cpu, flip: bool) needs { std.Unsafe } {
+    let old = get(c, PE_READ_OLD)
+    put(c, PE_READ_OLD, if get(c, D_READN) == 0 { 0 } else if !flip { std.num.max(old, 1) } else if old == 1 { 2 } else { 0 })
+}
+/// Reads for the running disc read, from the disc it began on.
+fn pe_disc_read(c: Cpu, at: u64, n: u64, to: u64) -> bool needs { std.Unsafe, Pool } {
+    let old = get(c, PE_READ_OLD)
+    if old == 0 { return blob_read(c, at, n, to) }
+    rt_reader_idle(c)
+    if old == 2 { rt_disc_flip(c) }
+    let file = get64(c, B_FILE)
+    if file == 0 { put64(c, B_FILE, get64(c, RT_OUT)) }
+    let ok = get64(c, B_FILE) != 0 && blob_read(c, at, n, to)
+    put64(c, B_FILE, file)
+    if old == 2 { rt_disc_flip(c) }
+    ok
+}
+
+// ---- Settings -----------------------------------------------------------------------------------------------
+
+/// Sets one of the settings of this package's devices, by name: false if there is no such setting or it can't be had.
+/// Call after `load_file`. The settings, with what they are without being set first:
+///   port1 to port4   pad, keyboard, wheel, mat, bongos, gba, gba-far: what is in the controller port. A Game Boy is
+///                    another emulator that connects, from this computer or with gba-far from any
+///   slot-a, slot-b   card FILE, folder DIR, mic, mic DB, sd FILE, cartridge FILE, none: what is in the memory card
+///                    slot. A microphone can be made louder by DB decibels
+///   serial1          network, network ADDRESS, network ADDRESS DNS, none: the broadband adapter. It is this computer
+///                    on the network, by its address there or auto, and without one is kept from everything else.
+///                    Names are looked up at the address DNS, and without one aren't
+///   serial2          sd FILE, none: an SD card where games never look, but homebrew does
+pub fn pe_set(c: Cpu, name: str, value: str) -> bool needs { std.Unsafe, Host, Pool } {
+    let b = std.bytes.of_str(value)
+    let at: u64 = 0
+    while at < b.len() && b[at] != 32 { at += 1 }
+    let what = value[..at]
+    let more = value[at..].trim()
+    for k in 0..4u32 {
+        if name != "port${k + 1}" { continue }
+        for q in [("pad", PE_PAD), ("keyboard", PE_KEYBOARD), ("wheel", PE_WHEEL), ("mat", PE_MAT), ("bongos", PE_BONGOS), ("gba", PE_GBA), ("gba-far", PE_GBA)] {
+            if what != q.0 { continue }
+            put(c, pe_word(PE_KINDS, k), q.1)
+            return q.1 != PE_GBA || pe_gba_open(c, what == "gba-far")
+        }
+    }
+    let k: u32 = match name { "slot-a" => 0, "slot-b" => 1, "serial2" => 2, "serial1" => 3, _ => return false }
+    match what {
+        "none" => true,
+        "card" if k < 2 => use_card(c, k, more),
+        "folder" if k < 2 => pe_use_folder(c, k, more, ""),
+        "mic" if k < 2 => pe_mic_plug(c, k, std.num.parse_i64(more) ?? 0),
+        "cartridge" if k < 2 => pe_cart_insert(c, k, more),
+        "sd" if k < 3 => pe_sd_insert(c, k, more),
+        "network" if k == 3 => {
+            let parts = more.split(" ")
+            let ip: u32 = 0x7F00_0001
+            if more != "" { ip = if parts[0] == "auto" { pe_own_address(pe_regs(c, 3)) } else { pe_ip(parts[0]) } }
+            ip != 0 && pe_net_plug(c, ip, if parts.len() > 1 { pe_ip(parts[1]) } else { 0 }, (Host.local_seconds() * 1000 + Host.millis() % 1000).to_u32())
+        }
+        _ => false,
+    }
+}
+
+/// Plugs in everything that a player of the apps has, by the file `saves`/devices.txt: a line `name = value` for each
+/// setting of `pe_set`, where files are looked for in `saves` unless they begin with a slash. Without a line for them,
+/// the slots have the memory cards card-a.raw and card-b.raw; `folder` alone is the folder card-a or card-b, which
+/// begins with what is on the card. Returns the lines that didn't work.
+pub fn pe_start(c: Cpu, saves: str) -> str needs { std.Unsafe, Host, Pool } {
+    let wrong = ""
+    let cards = [true, true]
+    for raw in std.text.from_utf8_lossy(read_file("$saves/devices.txt")).split("\n") {
+        let l = raw.trim()
+        let parts = l.split("=")
+        if l == "" || l.starts_with("#") { continue }
+        if parts.len() < 2 {
+            wrong = "$wrong$l\n"
+            continue
+        }
+        let name = parts[0].trim().clone()
+        let value = l[parts[0].len() + 1..].trim().clone()
+        let in_slot = name == "slot-a" || name == "slot-b"
+        let slot = if name == "slot-a" { "a" } else { "b" }
+        let k: u32 = if slot == "a" { 0 } else { 1 }
+        let ok = true
+        if in_slot { cards[k.to_u64()] = false }
+        if in_slot && value == "folder" {
+            ok = pe_use_folder(c, k, "$saves/card-$slot", "$saves/card-$slot.raw")
+        } else if in_slot && value == "card" {
+            ok = use_card(c, k, "$saves/card-$slot.raw")
+        } else {
+            for q in ["card ", "folder ", "sd ", "cartridge "] {
+                if value.starts_with(q) && !value.starts_with("$q/") && !value.starts_with("${q}fd:") { value = "$q$saves/${value[q.len()..].trim()}" }
+            }
+            ok = pe_set(c, name, value)
+        }
+        if !ok { wrong = "$wrong$l\n" }
+    }
+    for k in 0..2u32 {
+        let file = "$saves/card-${if k == 0 { "a" } else { "b" }}.raw"
+        if cards[k.to_u64()] && !use_card(c, k, file) { wrong = "${wrong}the memory card $file\n" }
+    }
+    wrong
+}
+
+/// What `name` is set to in the apps, as `pe_start` reads it; "" if it isn't set.
+pub fn pe_chosen(saves: str, name: str) -> str needs { std.Unsafe, Host } { pe_line_of(std.text.from_utf8_lossy(read_file("$saves/devices.txt")), name) }
+fn pe_line_of(text: str, name: str) -> str {
+    let out = ""
+    for raw in text.split("\n") {
+        let parts = raw.split("=")
+        if parts.len() > 1 && parts[0].trim() == name { out = raw[parts[0].len() + 1..].trim().clone() }
+    }
+    out
+}
+/// Sets it, from the next start of a game on; "" goes back to what is there without a setting.
+pub fn pe_choose(saves: str, name: str, value: str) -> bool needs { std.Unsafe, Host } {
+    let file = std.bytes.of_str("$saves/devices.txt")
+    Host.file_write(file, std.bytes.of_str(pe_with_line(std.text.from_utf8_lossy(read_file("$saves/devices.txt")), name, value))) != 0
+}
+fn pe_with_line(text: str, name: str, value: str) -> str {
+    let out = ""
+    for raw in text.split("\n") { if raw.trim() != "" && raw.split("=")[0].trim() != name { out = "$out$raw\n" } }
+    if value == "" { out } else { "$out$name = $value\n" }
+}

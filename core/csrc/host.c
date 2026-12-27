@@ -157,7 +157,14 @@ uint64_t host_card_map(const uint8_t *path, size_t n, uint64_t len) {
   memcpy(name, path, n);
   name[n] = 0;
   file_new = 0;
-  int fd = open(name, O_RDWR);
+  // A file the app opened, as for `host_file_map`; an empty one is new.
+  int given = !strncmp(name, "fd:", 3);
+  int fd = given ? dup(atoi(name + 3)) : open(name, O_RDWR);
+  if (given && fd < 0) return 0;
+  if (given && fstat(fd, &st) == 0 && st.st_size == 0) {
+    file_new = 1;
+    if (ftruncate(fd, (off_t)len) != 0) return close(fd), 0;
+  }
   if (fd < 0) {
     fd = open(name, O_RDWR | O_CREAT | O_EXCL, 0644);
     if (fd < 0) return 0;
@@ -172,6 +179,8 @@ uint64_t host_card_map(const uint8_t *path, size_t n, uint64_t len) {
   return (uint64_t)p;
 }
 int32_t host_file_new(void) { return file_new; }
+// Has connecting a socket not wait. In C because fcntl takes any number of arguments, which Blood can't pass.
+void host_dont_wait(int32_t s) { fcntl(s, F_SETFL, fcntl(s, F_GETFL) | O_NONBLOCK); }
 
 // Seconds since 1970 on the local clock.
 uint64_t host_local_seconds(void) {

@@ -138,6 +138,8 @@ pub fn pg_user(c: Cpu, text: str) needs { std.Unsafe, Pool } {
     for x in pg_read(text) { pg_set(c, x.0, x.1) }
     if pg_get(c, PG_MMU) != mmu { mmu_enable(c, pg_get(c, PG_MMU) != 0) }
 }
+/// Size of the memory card that PG_CARD_SIZE `n` stands for.
+fn pg_card_bytes(n: u32) -> u64 { if n <= 5 { 0x8_0000u64 << n } else { 0x100_0000 } }
 /// What setting `k` is for a game that isn't running.
 pub fn pg_value_of(id: str, rev: u32, k: u32) -> u32 {
     let out = PG_KEYS[k.to_u64()].2

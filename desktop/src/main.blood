@@ -6,7 +6,8 @@
 /// guide button, opens the menu: change the disc, cheats.
 ///
 /// Memory cards, console settings, states and cheats are kept in DIR, by default ~/.dolphin-blood. A game's cheats are
-/// the file named by its code, as in GALE01.ini. Saves are moved before a game starts, and without one if FILE is left out.
+/// the file named by its code, as in GALE01.ini. DIR/devices.txt says what else is plugged in, see `pe_start` in
+/// core/src/pe.blood; M is the button on a microphone. Saves are moved before a game starts, and without one if FILE is left out.
 namespace desktop
 
 priv extern service Sdl {
@@ -140,11 +141,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             gekko.rt_set_language(c, o.language)
             gekko.rt_set_component(c, o.component)
             if o.lle { gekko.hle_choose(c, false) }
-            for n in ["a", "b"] {
-                let file = "${o.saves}/card-$n.raw"
-                if !gekko.use_card(c, if n == "a" { 0 } else { 1 }, file) { std.sys.Stdio.eprintln("could not use the memory card $file") }
-            }
+            let lost = gekko.pe_start(c, o.saves)
+            if lost != "" { std.sys.Stdio.eprintln("could not use this:\n$lost") }
             let code = show(mut j, o)
+            let unsaved = gekko.pe_cards_close(c)
+            if unsaved != "" { std.sys.Stdio.eprintln(unsaved) }
             std.sys.Fs.write("${o.saves}/sram.raw", gekko.save_sram(c)) catch { _ => () }
             return code
         }
@@ -269,6 +270,7 @@ fn show(mut j: gekko.Jit, o: Options) -> u8 needs { std.Unsafe, gekko.Host, gekk
     let size = (0u32, 0u32)
     let full = false
     let sound = open_sound()
+    let mic = Mic { stream: 0, rate: 0, room: gekko.Host.zeroed(4096) }
     let cheats = gekko.pg_codes(gekko.pg_game_text(c), read_cheats(c, o))
     if o.splash && o.shot_at == 0 && !splash(mut j, screen, o, event, mut sound, mut cheats) { return 0 }
     let over = open_menu(screen)
@@ -311,6 +313,8 @@ fn show(mut j: gekko.Jit, o: Options) -> u8 needs { std.Unsafe, gekko.Host, gekk
         if quit { break }
         if wants_menu { menu(c, screen, over, o, event, mut cheats, false) }
         send_pads(c, ports, keys)
+        gekko.pe_keys(c, keys)
+        listen(mut mic, c)
         let at_field = gekko.get(c, gekko.H_FRAMES)
         if at_field >= o.press.0 && at_field < o.press.0 + 8 && o.press.0 != 0 { gekko.set_pad(c, 0, o.press.1, 0x8080_0000, 0) }
         field += 1
@@ -318,6 +322,8 @@ fn show(mut j: gekko.Jit, o: Options) -> u8 needs { std.Unsafe, gekko.Host, gekk
         if lost != "" { std.sys.Stdio.eprintln("the cheat \"$lost\" uses something that isn't supported, so it is off") }
         gekko.run_jit(mut j, gekko.get(c, gekko.H_FRAMES) + 1)
         gekko.log_field(c)
+        let unsaved = gekko.pe_cards_sync(c)
+        if unsaved != "" { std.sys.Stdio.eprintln(unsaved) }
         if gekko.app_disc_due(c, mut ask) && !disc_beside(c, o) && o.shot_at == 0 { menu(c, screen, over, o, event, mut cheats, true) }
         play(mut sound, c)
         // 486 MHz: field_cycles / 0.486 nanoseconds.

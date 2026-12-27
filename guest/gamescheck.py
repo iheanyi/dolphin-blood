@@ -1,8 +1,10 @@
 """gamescheck.py DOLPHIN: compares what `gekko --game` says with Dolphin's own files, read here the way Dolphin's
 IniFile, GameConfigLoader, PatchEngine, ActionReplay and GeckoCodeConfig do, for every GameCube game in Dolphin's
 list of titles and every file, in revisions 0 to 3. Shares nothing with mkgames.py."""
-import os, re, subprocess, sys
+import contextlib, io, os, re, subprocess, sys
 here = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, here)
+with contextlib.redirect_stdout(io.StringIO()): import cheats
 top = os.path.join(sys.argv[1], 'Data', 'Sys')
 folder = os.path.join(top, 'GameSettings')
 there = set(os.listdir(folder))
@@ -59,8 +61,23 @@ def codes(sections, section, gecko):
                 if l.strip() == '$' + c[0]: c[1] = what == 'enabled'
     return [c for c in out if c[2]]
 
+def plain(l):
+    """An encrypted line without the letters that can be taken for one another."""
+    return l.upper().translate(str.maketrans('ILOS', '1105'))
+
+def uncover(rows, hidden):
+    """Takes the codes in `hidden` out of `rows` if they are what the encrypted lines hold: ours, encrypted again, are
+    those lines, but for a first one that only says which game it is for."""
+    for row in list(rows):
+        name, *lines = row.split('|')
+        if name not in hidden: continue
+        again = [cheats.letters(*cheats.encrypt(*map(int, l.split()))) for l in lines]
+        if again and again in (hidden[name], hidden[name][1:]):
+            rows.remove(row)
+            del hidden[name]
+
 def expect(game, rev):
-    sections = {}
+    sections, hidden = {}, {}
     for name in game[0], game[:3], game, f'{game}r{rev}': load(sections, name + '.ini')
     head = f'{game} {rev}'
     for (s, k), (kind, usual) in SETTINGS.items():
@@ -72,6 +89,9 @@ def expect(game, rev):
         for name, on, lines in codes(sections, s, letter == 'G'):
             text = ''
             broken = False
+            if letter == 'A' and any('-' in l for l in lines):
+                hidden[('+' if on else '-') + 'A ' + name] = [plain(l) for l in lines]
+                continue
             for l in lines:
                 if letter == 'P':
                     w = l.replace('=', ':', 1).split(':')
@@ -84,14 +104,14 @@ def expect(game, rev):
                         broken = letter == 'G'
                 if broken: break
             if not broken: out.add(('+' if on else '-') + letter + ' ' + name + text)
-    return head, out
+    return head, out, hidden
 
 odd = set()
 if __name__ == '__main__':
     games = {l[:6] for l in open(os.path.join(top, 'wiitdb-en.txt'), encoding='utf8') if re.match(r'[GDPU]\w{5} = ', l)}
     games |= {n[:6] for n in there if re.fullmatch(r'[GDPU]\w{5}(r\d)?\.ini', n)} | {n[:3] + 'E99' for n in there if re.fullmatch(r'[GDPU]\w\w\.ini', n)}
     ask = [(g, r) for g in sorted(games) for r in range(4)]
-    bad = settings = total = on = 0
+    bad = settings = total = on = coded = 0
     for k in range(0, len(ask), 400):
         part = ask[k:k + 400]
         got = subprocess.run([os.path.join(here, '..', 'out', 'gekko'), *(x for g, r in part for x in ('--game', f'{g}r{r}'))], capture_output=True, check=True).stdout.decode()
@@ -99,12 +119,16 @@ if __name__ == '__main__':
         assert len(got) == len(part)
         for (g, r), text in zip(part, got):
             head, *rows = text.split('\n')
-            want, want_rows = expect(g, r)
+            want, want_rows, hidden = expect(g, r)
+            total += len(hidden)
+            coded += len(hidden)
+            rows = set(rows)
+            uncover(rows, hidden)
             settings += want.count('=')
             total += len(want_rows)
             on += sum(x[0] == '+' for x in want_rows)
-            if sorted(head.split()) != sorted(want.split()) or set(rows) != want_rows:
+            if sorted(head.split()) != sorted(want.split()) or rows != want_rows or hidden:
                 bad += 1
-                if bad < 6: print(g, r, head, '/', want, sorted(set(rows) ^ want_rows)[:4])
-    print(f'{len(games)} games in 4 revisions: {bad} differ; {settings} settings, {total} patches and codes, {on} of them on; lines not in the usual form: {len(odd)} {sorted(odd)}')
+                if bad < 6: print(g, r, head, '/', want, sorted(rows ^ want_rows)[:4], hidden)
+    print(f'{len(games)} games in 4 revisions: {bad} differ; {settings} settings, {total} patches and codes, {on} of them on, {coded} encrypted; lines not in the usual form: {len(odd)} {sorted(odd)}')
     sys.exit(bad != 0)

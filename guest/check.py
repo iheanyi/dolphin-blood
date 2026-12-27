@@ -7,8 +7,12 @@ first of runs whose samples were compared with Dolphin's, the second only to not
 import gzip, hashlib, os, random, re, struct, subprocess, sys, tempfile, zlib
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, here)
-import mkwia
+import check_pe, mkwia
 gekko = os.path.join(here, '..', 'out', 'gekko')
+# Sample programs of devkitPro and others, which aren't in the repository.
+samples = [n + '.dol' for n in ('snd_mp3player', 'snd_oggplayer', 'snd_modplay', 'acube', 'lesson06', 'texturetest', 'triangle', 'gxSprites')]
+absent = [n for n in samples if not os.path.exists(os.path.join(here, n))]
+if absent: sys.exit(f'Missing from guest/: {", ".join(absent)}. In a new worktree, copy them from the main one.')
 tmp = tempfile.mkdtemp()
 failed = False
 
@@ -17,9 +21,9 @@ def report(name, ok, text):
     failed |= not ok
     print(f"{'ok  ' if ok else 'FAIL'} {name}: {text}", flush=True)
 
-def finish(command, env, idle=300):
+def finish(command, env, idle=300, pass_fds=()):
     """Runs a command to its end, but stops one whose threads all sleep: no CPU time used for `idle` seconds."""
-    p = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    p = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, pass_fds=pass_fds)
     used, still = '', 0
     while True:
         try:
@@ -35,12 +39,12 @@ def finish(command, env, idle=300):
                 sys.exit(f'HUNG {" ".join(command)}: no CPU time used for {idle} seconds')
 
 
-def run(*args, dsp='lle', vk='', **more):
+def run(*args, dsp='lle', vk='', pass_fds=(), **more):
     env = {**os.environ, 'GEKKO_VK': vk, **more}
     # Where Homebrew has Vulkan's validation layers. macOS doesn't pass DYLD_LIBRARY_PATH on to Python.
     layers = '/opt/homebrew/opt/vulkan-validationlayers'
     if 'validate' in vk and os.path.isdir(layers): env = {'VK_LAYER_PATH': layers + '/share/vulkan/explicit_layer.d', 'DYLD_LIBRARY_PATH': layers + '/lib', **env}
-    p = finish([gekko, '--dsp', dsp, *map(str, args)], env)
+    p = finish([gekko, '--dsp', dsp, *map(str, args)], env, pass_fds=pass_fds)
     return p.stdout.decode('latin-1') + p.stderr.decode('latin-1')
 
 def dol(name): return os.path.join(here, name)
@@ -95,13 +99,13 @@ for region in 'ntsc', 'pal':
 compare('gather pipe aimed at memory', ref('gather.txt.gz'), run('--fields', 60, dol('gathertest.dol')))
 # Seek times depend on where the last read ended to the nearest sector, hence the slack.
 # The discs aren't in the repository, only the programs on them.
-for args in [('disctest.dol', 'disctest.iso'), ('swaptest.dol', 'swap0.iso', 'E', '0'), ('swaptest.dol', 'swap1.iso', 'E', '1'), ('cheattest.dol', 'cheattest.iso', 'E'), ('pgtest.dol', 'pgtest.iso', 'E')] + [('boottest.dol', f'boot{r}.iso', r) for r in 'EJP']:
+for args in [('disctest.dol', 'disctest.iso'), ('swaptest.dol', 'swap0.iso', 'E', '0'), ('swaptest.dol', 'swap1.iso', 'E', '1'), ('cheattest.dol', 'cheattest.iso', 'E'), ('cardtest.dol', 'cardtest.iso', 'E'), ('pgtest.dol', 'pgtest.iso', 'E')] + [('boottest.dol', f'boot{r}.iso', r) for r in 'EJP']:
     subprocess.run([sys.executable, 'mkdisc.py', 'apploader.bin', *args], cwd=here, check=True, stdout=subprocess.DEVNULL)
 compare('disc', ref('disc.txt.gz'), run(dol('disctest.iso')), slack=20)
 purged = os.path.join(tmp, 'purge.wia')
 open(purged, 'wb').write(mkwia.build(open(dol('disctest.iso'), 'rb').read()))
 compare('disc, purged image', ref('disc.txt.gz'), run(purged), slack=20)
-swap = ['--fields', 6000, '--disc2', dol('swap1.iso')]
+swap = ['--fields', 6000, '--resets', 1, '--disc2', dol('swap1.iso')]
 whole = run(*swap, dol('swap0.iso'))
 compare('two discs', ref('swap.txt.gz'), whole, slack=8)
 state = os.path.join(tmp, 'swap.state')
@@ -160,6 +164,8 @@ first = blank('bootE.iso', 'GZZE01', '--import-save', save, '--export-saves', os
 again = blank('bootE.iso', 'GZZE01', '--import-save', save)
 back = bytearray(open(os.path.join(tmp, 'out0.gci'), 'rb').read()); back[0x36:0x38] = gci[0x36:0x38]
 report('save in and out of a card', back == gci and 'could not add' not in first and 'could not add' in again, f'{len(back)} bytes')
+
+check_pe.check(gekko, here, tmp, run, ref, bench, compare, report)
 
 # What the apps know of a game before it runs: its code, disc number and title, whatever the image's format.
 def gcz(b, size=0x4000):
