@@ -324,6 +324,7 @@ fn sp_setup(c: Cpu, vat: u32) needs { std.Unsafe } {
     put(c, SP_FORM, 1)
     put(c, SP_VAT, vat)
     put(c, SP_MATRICES, 0)
+    gl_unform(c)
     sp_defaults(c)
     let need = sp_needs(c)
     put(c, SP_NEED, need)
@@ -699,6 +700,12 @@ pub fn draw(c: Cpu, prim: u32, vat: u32, p: u64, n: u32, size: u32) needs { std.
     let nk = cp(c, 0x50) >> 11 & 3
     let m: u32 = 0 // vertices that weren't skipped
     if get(c, SP_FORM) == 0 || get(c, SP_VAT) != vat { sp_setup(c, vat) }
+    // The GPU may do all of the below. When comparing it is done here as well.
+    if gl_on(c) && gl_vertices(c, prim, vat, p, n, size) && gl_alone(c) {
+        if nk != 0 { save_normals(c, vat, p + ((n - 1) * size).to_u64()) }
+        gpu_kick(c)
+        return
+    }
     if get(c, SP_MATRICES) == 0 { sp_matrices(c) }
     if (bp(c, 0) >> 19 & 1) != 0 { sp_settle(c) }
     let lo = cp(c, 0x50)
@@ -923,7 +930,20 @@ fn triangle(c: Cpu, a: u64, p1: u64, p2: u64) needs { std.Unsafe, Pool } {
         sp_raster(c, a, b, d)
         return
     }
-    // Sutherland-Hodgman against each plane some vertex is outside of.
+    let (src, n) = sp_clip(c, a, b, d, mask)
+    for j in 2..n {
+        let v0 = ld64(src)
+        let v1 = ld64(src + (j - 1) * 8)
+        let v2 = ld64(src + j * 8)
+        divide(c, v0)
+        divide(c, v1)
+        divide(c, v2)
+        sp_raster(c, v0, v1, v2)
+    }
+}
+/// Sutherland-Hodgman against each plane in `mask`: returns where the corners' addresses are, and how many are left.
+@overflow(wrap)
+fn sp_clip(c: Cpu, a: u64, b: u64, d: u64, mask: u32) -> (u64, u64) needs { std.Unsafe } {
     let src = c.st + L_A
     let dst = c.st + L_B
     st64(src, a)
@@ -954,21 +974,13 @@ fn triangle(c: Cpu, a: u64, p1: u64, p2: u64) needs { std.Unsafe, Pool } {
             prev = cur
             dp = dc
         }
-        if out < 3 { return }
+        if out < 3 { return (src, 0) }
         let t = src
         src = dst
         dst = t
         n = out
     }
-    for j in 2..n {
-        let v0 = ld64(src)
-        let v1 = ld64(src + (j - 1) * 8)
-        let v2 = ld64(src + j * 8)
-        divide(c, v0)
-        divide(c, v1)
-        divide(c, v2)
-        sp_raster(c, v0, v1, v2)
-    }
+    (src, n)
 }
 
 /// Texture coordinate offset selected by a 3-bit line or point field.

@@ -4,7 +4,7 @@
 namespace gekko
 
 // Operations: a word with the code and the length in 64-bit words, then 32-bit arguments.
-const VKC_DRAW: u32 = 1 // pipeline, that of the marks + 1, that of the constant alpha + 1, query + 1, vertices, how many, uniforms, depth, rectangles; the textures at 10, rectangles at 26
+const VKC_DRAW: u32 = 1 // pipeline, that of the marks + 1, that of the constant alpha + 1, query + 1, vertices, how many, uniforms, depth, rectangles, how many indices or 0, where they are, the vertex program's numbers; the textures at 12, rectangles at 28
 const VKC_IMAGE: u32 = 2 // image, size and further levels, where from, size of the texels, their row, entry at 10, levels at 26
 const VKC_CLEAR: u32 = 3 // x, y, w, h, colour, depth, what
 const VKC_STORE: u32 = 4
@@ -59,6 +59,7 @@ const VKR_UNI: u64 = 56
 const VKR_Z: u64 = 60
 const VKR_CUT: u64 = 64 // scissor
 const VKR_SAME: u64 = 80 // the last draw's textures are those at VKR_WORDS
+const VKR_NUM: u64 = 84 // where the vertex program's numbers are
 const VKR_WAIT_C: u64 = 96 // a clear that waits for the next pass: on, x, y, w, h, colour
 const VKR_WAIT_Z: u64 = 120 // the same for the depth
 const VKR_FB: u64 = 0x100 // framebuffers: the two halves, the marks
@@ -245,7 +246,7 @@ fn vk_recorder(v: u64, t: u64) -> bool needs { std.Unsafe, Pool } {
     let depth = ld64(vk_image_at(v, VKI_DEPTH) + VKE_VIEW)
     for k in 0..2u64 { st64(r + VKR_FB + k * 8, vk_target(v, t, 0, ld64(vk_image_at(v, VKI_COLOR + k) + VKE_VIEW), depth, w, h)) }
     let reads = (ld32(v + VKO_CAPS) & GLC_FETCH) != 0
-    let sizes = vk_put(t + 0x40, [vk_two(8, 8), vk_two(10, 8)])
+    let sizes = vk_put(t + 0x40, [vk_two(8, 16), vk_two(10, 8)])
     st64(r + VKR_POOL, vk_make(v, VKF_SET_POOL, vk_put(t, [33, 0, vk_two(0, 8), if reads { 2 } else { 1 }, sizes])))
     for k in 0..VK_SLOTS {
         let s = v + VKO_SLOTS + k * VKS_SIZE
@@ -254,8 +255,10 @@ fn vk_recorder(v: u64, t: u64) -> bool needs { std.Unsafe, Pool } {
             if vk_dev(v, VKF_SETS, vk_put(t, [34, 0, ld64(r + VKR_POOL), 1, v + VKO_SET0]), to, 0) != 0 { return false }
             let buffer = vk_put(t + 0x100, [ld64(s + VKS_STREAM), 0, GLU_WORDS * 4])
             let pixel = vk_put(t + 0x120, [0, ld64(vk_image_at(v, VKI_COLOR + half) + VKE_VIEW), 1])
-            let _ = vk_put(t, [35, 0, ld64(to), 0, vk_two(1, 8), 0, buffer, 0, 35, 0, ld64(to), 1, vk_two(1, 10), pixel, 0, 0])
-            let _ = vk_run(v, VKF_WRITE_SETS, ld64(v + VKO_DEVICE), if reads { 2 } else { 1 }, t, 0, 0, 0, 0, 0)
+            let numbers = vk_put(t + 0x140, [ld64(s + VKS_STREAM), 0, VK_NUMBERS])
+            let _ = vk_put(t, [35, 0, ld64(to), 0, vk_two(1, 8), 0, buffer, 0, 35, 0, ld64(to), 2, vk_two(1, 8), 0, numbers, 0])
+            let _ = vk_put(t + 0x80, [35, 0, ld64(to), 1, vk_two(1, 10), pixel, 0, 0])
+            let _ = vk_run(v, VKF_WRITE_SETS, ld64(v + VKO_DEVICE), if reads { 3 } else { 2 }, t, 0, 0, 0, 0, 0)
         }
     }
     true
@@ -324,7 +327,7 @@ fn vk_enter_efb(v: u64, t: u64, p: u64, end: u64) needs { std.Unsafe, Pool } {
         if k == VKC_DRAW {
             if o != p && (ld32(o + 12) != 0 || vk_apart(v)) { break }
             for q in 0..ld32(o + 8 + 32).to_u64() {
-                let w = o + 8 + 104 + q * 24
+                let w = o + 8 + 112 + q * 24
                 vk_widen(a, ld32(w + 8).to_i32(), ld32(w + 12).to_i32(), ld32(w + 16).to_i32() - ld32(w + 8).to_i32(), ld32(w + 20).to_i32() - ld32(w + 12).to_i32())
             }
         } else if k == VKC_CLEAR { vk_widen(a, ld32(o + 8).to_i32(), ld32(o + 12).to_i32(), ld32(o + 16).to_i32(), ld32(o + 20).to_i32()) } else if k != VKC_IMAGE { break }
@@ -513,15 +516,19 @@ fn vk_say_push(v: u64, words: [u32]) needs { std.Unsafe } { let _ = vk_put32(v +
 @overflow(wrap)
 fn vk_rects(v: u64, t: u64, o: u64, first: u32, n: u32) needs { std.Unsafe, Pool } {
     let s = ld32(v + VKO_SCALE).to_i32()
-    let q = o + 104
+    let q = o + 112
+    // Vertices from the processor are where the first rectangle has them.
+    let hard = ld32(o + 36) != 0
+    let left = if hard { 0 } else { ld32(q).to_i32() }
+    let top = if hard { 0 } else { ld32(q + 4).to_i32() }
     for k in 0..ld32(o + 32).to_u64() {
         let w = q + k * 24
-        let _ = vk_put32(t + 0x20, [(ld32(q).to_i32() - ld32(w).to_i32()).to_f32().to_bits(), (ld32(q + 4).to_i32() - ld32(w + 4).to_i32()).to_f32().to_bits(), (1.0f32 / s.to_f32()).to_bits(), 0])
+        let _ = vk_put32(t + 0x20, [(left - ld32(w).to_i32()).to_f32().to_bits(), (top - ld32(w + 4).to_i32()).to_f32().to_bits(), (1.0f32 / s.to_f32()).to_bits(), 0])
         let _ = vk_run(v, VKF_CMD_PUSH, ld64(v + VKO_REC + VKR_CB), ld64(v + VKO_LAYOUT), 17, 0, 16, t + 0x20, 0, 0)
         let x = ld32(w + 8).to_i32() * s
         let y = ld32(w + 12).to_i32() * s
         vk_cut(v, t, x, y, ld32(w + 16).to_i32() * s - x, ld32(w + 20).to_i32() * s - y)
-        vk_cmd(v, VKF_CMD_DRAW, n.to_u64(), 1, first.to_u64(), 0)
+        if hard { let _ = vk_run(v, VKF_CMD_DRAW_INDEXED, ld64(v + VKO_REC + VKR_CB), n.to_u64(), 1, first.to_u64(), 0, 0, 0, 0) } else { vk_cmd(v, VKF_CMD_DRAW, n.to_u64(), 1, first.to_u64(), 0) }
     }
 }
 @overflow(wrap)
@@ -530,15 +537,19 @@ fn vk_play_draw(v: u64, t: u64, p: u64, end: u64) needs { std.Unsafe, Pool } {
     let s = ld64(r + VKR_SLOT)
     let o = p + 8
     let z = ld32(o + 28)
-    let all = ld32(o + 20)
+    let hard = ld32(o + 36) != 0
+    let all = if hard { ld32(o + 36) } else { ld32(o + 20) }
     st64(t, ld64(s + VKS_STREAM))
     st64(t + 8, ld32(o + 16).to_u64())
     vk_cmd(v, VKF_CMD_VERTICES, 0, 1, t, t + 8)
-    if ld32(r + VKR_UNI) != ld32(o + 24) {
+    if hard { vk_cmd(v, VKF_CMD_INDICES, ld64(s + VKS_STREAM), ld32(o + 40).to_u64(), 0, 0) }
+    if ld32(r + VKR_UNI) != ld32(o + 24) || hard && ld32(r + VKR_NUM) != ld32(o + 44) {
+        if hard { st32(r + VKR_NUM, ld32(o + 44)) }
         st32(r + VKR_UNI, ld32(o + 24))
         st64(t, ld64(s + VKS_SETS + ld32(r + VKR_HALF).to_u64() * 8))
         st32(t + 8, ld32(o + 24))
-        let _ = vk_run(v, VKF_CMD_SETS, ld64(r + VKR_CB), 0, ld64(v + VKO_LAYOUT), 0, 1, t, 1, t + 8)
+        st32(t + 12, ld32(r + VKR_NUM))
+        let _ = vk_run(v, VKF_CMD_SETS, ld64(r + VKR_CB), 0, ld64(v + VKO_LAYOUT), 0, 1, t, 2, t + 8)
     }
     if ld32(o + 4) != 0 && ld64(vk_image_at(v, VKI_MARKS)) != 0 {
         // Marks where anything will be drawn, for the bounding box. Comes first, while depths are as they were.
@@ -548,13 +559,13 @@ fn vk_play_draw(v: u64, t: u64, p: u64, end: u64) needs { std.Unsafe, Pool } {
         st32(r + VKR_IN, VKD_MARKS + 1)
         if vk_bind(v, ld32(o + 4) - 1) {
             vk_test(v, z & 0xFF)
-            vk_textures(v, t, o + 40)
+            vk_textures(v, t, o + 48)
             vk_rects(v, t, o, 0, all)
         }
     }
     if vk_apart(v) { vk_leave_pass(v) }
     vk_enter_efb(v, t, p, end)
-    vk_textures(v, t, o + 40)
+    vk_textures(v, t, o + 48)
     if ld32(o + 8) != 0 && vk_bind(v, ld32(o + 8) - 1) {
         // A pixel gets the constant alpha if any triangle passes, which is known before depths change.
         vk_test(v, z & 0xFF)

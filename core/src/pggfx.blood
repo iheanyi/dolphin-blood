@@ -18,6 +18,9 @@ fn pg_whole(p: f32, half: f32, mid: f32) -> f32 {
     std.f32.floor(from + 0.5f32) + std.f32.floor(p - from - 1.0f32 / 12.0f32 + 0.5f32) * std.f32.floor(r * 2.0f32 + 0.5f32) / (r * 2.0f32)
 }
 
+/// The same in the program of `gl_vertex_body`.
+const PG_WHOLE: str = "vec2 ra=max(abs(X[2].xy),vec2(1e-20)),fr=X[2].zw-ra;if(q.w==1.0)P.xy=floor(fr+0.5)+floor(q.xy*X[2].xy+X[2].zw-fr-1.0/12.0+0.5)*floor(ra*2.0+0.5)/(ra*2.0)+at.xy-0.0625*part;\n"
+
 /// PG_MIPS, from Dolphin's TextureCacheBase.cpp: whether the smaller levels of a decoded image show something else
 /// than the image made smaller, such as fog. They then have to come in at the same distance at any resolution.
 @overflow(wrap)
