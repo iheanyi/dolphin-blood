@@ -1,7 +1,11 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.dolphinblood" android:versionCode="3" android:versionName="0.3">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="org.dolphinblood" android:versionCode="5" android:versionName="0.5">
     <uses-sdk android:minSdkVersion="28" android:targetSdkVersion="36" />
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- For the microphone, the link to a Game Boy Advance emulator and the broadband adapter, each only where it is plugged in. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-feature android:name="android.hardware.microphone" android:required="false" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
     <uses-feature android:name="android.hardware.gamepad" android:required="false" />
     <application android:label="dolphin-blood" android:theme="@style/App" android:extractNativeLibs="false" android:appCategory="game" android:allowBackup="false">

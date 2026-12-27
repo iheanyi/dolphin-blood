@@ -1,6 +1,6 @@
 // Goes through a disc change the way the SDK's DVD library does: stops the motor, watches the lid, resets the
 // drive, reads the new disc's header and carries on; then back to the first disc. Also resets the drive in
-// the middle of things. Needs an emulator that swaps the discs when the motor stops.
+// the middle of things, and at the end the whole console once. Needs an emulator that swaps the discs when the motor stops.
 typedef unsigned int u32; typedef unsigned char u8;
 #define EXI ((volatile u32 *)0xCC006800)
 #define DI ((volatile u32 *)0xCC006000)
@@ -85,6 +85,17 @@ void cmain(void) {
     header();
   }
   id = 0x400; DI[1] = 6; run(0xE3020000, 0, 0, 0); lid(); error(); lid(); reset(); header();
+  // The lid opens, and later closes on the other disc, while a long read runs: it gets the old disc's data.
+  for (int k = 0; k < 2; k++) {
+    id = 0x500 + k * 0x40;
+    u32 len = k ? 0xC00000 : 0x300000;
+    DI[1] = 6; run(0xE3000000, 0, 0, 0); reset(); run(0xA8000040, 0, 0x20, 0x20); d(BUF[6]);
+    run(0xA8000000, 0x100000 >> 2, len, len);
+    d(DI[1]); error(); wait(2 * TB); d(DI[1]); DI[1] = 6; error();
+    reset(); run(0xA8000040, 0, 0x20, 0x20); d(BUF[6]);
+  }
+  // What a game writes to restart the console only resets the drive.
+  id = 0x600; PI[9] = 0; d(PI[9]); error(); run(0xA8000040, 0, 0x20, 0x20); PI[9] = 7; error();
   uart("BENCH end");
   PI[9] = 0;
   for (;;);

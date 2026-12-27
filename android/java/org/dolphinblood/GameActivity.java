@@ -1,8 +1,10 @@
 package org.dolphinblood;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
@@ -41,6 +43,8 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     native void ask(int what);
     native void pause(boolean on);
     native void fast(boolean on);
+    /** A key of a keyboard, by its number in Linux. */
+    native void key(int scan, boolean down);
     /** Changes to the disc image open as `fd`. */
     native void disc(int fd);
 
@@ -95,6 +99,8 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             String uri = getPreferences(MODE_PRIVATE).getString("disc" + n + game, null);
             if (uri != null && !game.isEmpty() && !discs.contains(n + uri)) discs.add(n + uri);
         }
+        if ((Core.device(this, "slot-a") + " " + Core.device(this, "slot-b")).contains("mic") && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+            requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, 0);
         options(language(), option("component"), option("interpretedSound"));
         start("fd:" + file, getFilesDir() + "/saves", name.replace('/', '_'), false,
               GRAPHICS[graphics()][0], GRAPHICS[graphics()][1]);
@@ -132,10 +138,11 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         if (on) v.vibrate(VibrationEffect.createOneShot(1000, VibrationEffect.DEFAULT_AMPLITUDE)); else v.cancel();
     }
 
-    /** What the graphics setting offers: how to draw (0 without the GPU, 1 with it, 2 with it and faster) and at how many times the resolution. */
-    private static final int[][] GRAPHICS = {{2, 1}, {2, 2}, {2, 3}, {2, 4}, {1, 2}, {0, 1}};
-    private static final String[] GRAPHICS_NAMES = {"GPU, 1x resolution", "GPU, 2x resolution", "GPU, 3x resolution", "GPU, 4x resolution", "GPU, 2x, slower but more exact", "No GPU"};
-    private int graphics() { return Math.max(0, Math.min(GRAPHICS.length - 1, getPreferences(MODE_PRIVATE).getInt("graphics", 1))); }
+    /** What the graphics setting offers: how to draw (0 without the GPU, 1 with it, 2 with it and faster, 3 and 4 the same with Vulkan) and at how many times the resolution. */
+    private static final int[][] GRAPHICS = {{2, 1}, {2, 2}, {2, 3}, {2, 4}, {1, 2}, {0, 1}, {4, 1}, {4, 2}, {4, 3}, {3, 1}, {3, 2}};
+    private static final String[] GRAPHICS_NAMES = {"GPU, 1x resolution", "GPU, 2x resolution", "GPU, 3x resolution", "GPU, 4x resolution", "GPU, 2x, slower but more exact", "No GPU",
+        "Vulkan, 1x resolution", "Vulkan, 2x resolution", "Vulkan, 3x resolution", "Vulkan, 1x, more exact", "Vulkan, 2x, more exact"};
+    private int graphics() { return Math.max(0, Math.min(GRAPHICS.length - 1, getPreferences(MODE_PRIVATE).getInt("graphics", 7))); }
     private void chooseGraphics() {
         show(new AlertDialog.Builder(this).setTitle("Graphics, from the next start of a game").setSingleChoiceItems(GRAPHICS_NAMES, graphics(), (d, i) -> {
             getPreferences(MODE_PRIVATE).edit().putInt("graphics", i).apply();
@@ -373,6 +380,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             if (e.getAction() == KeyEvent.ACTION_UP) menu();
             return true;
         }
+        if (!e.isFromSource(InputDevice.SOURCE_GAMEPAD)) key(e.getScanCode(), e.getAction() == KeyEvent.ACTION_DOWN);
         int b = button(e.getKeyCode());
         if (b == 0 || !e.isFromSource(InputDevice.SOURCE_GAMEPAD) && !e.isFromSource(InputDevice.SOURCE_DPAD)) return super.dispatchKeyEvent(e);
         int k = port(e.getDeviceId());

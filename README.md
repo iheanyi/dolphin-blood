@@ -4,10 +4,10 @@ A port of [Dolphin](https://dolphin-emu.org)'s GameCube emulation to
 [Blood](https://github.com/anomalyco/blood), for macOS and Android on ARM64. An experiment.
 GPL-2.0-or-later, like Dolphin, whose code it is ported from.
 
-**One commercial game has been tried: Metroid Prime.** It boots, saves to a memory card and reaches its first
-playable room. Its disc reads match Dolphin's apart from menu movies it picks at random; its picture was compared
+**Two commercial games have been tried.** Metroid Prime boots, saves to a memory card and reaches its first
+playable room; Twilight Princess has only been run through its title sequence. Metroid Prime's disc reads match Dolphin's apart from menu movies it picks at random; its picture was compared
 with Dolphin's only by eye.
-Everything below was checked with homebrew and test programs, and with one commercial game, Metroid Prime.
+Everything below was checked with homebrew and test programs, and with those two games.
 It is not a complete port of Dolphin: Dolphin is about 500,000 lines and this is about 20,000.
 
 ## What works
@@ -22,20 +22,24 @@ It is not a complete port of Dolphin: Dolphin is about 500,000 lines and this is
 | Discs | ISO/GCM, CISO, GCZ, WIA, RVZ, also trimmed or purged; a second disc with `--disc2` | 349 results equal; 301 of 320 timings within 10 ticks; two discs: 355 equal |
 | Start of a game, graphics FIFO timing | as Dolphin leaves and times them; `--language`, `--component` | 6 kinds of start, no differences; FIFO: 930 results equal |
 | Cheats, saves | Action Replay and Gecko codes (`--cheats FILE.ini`), `.gci` import and export | codes: 780 results equal |
-| Video, serial, expansion interfaces, memory cards | yes | 879 of 882 results equal; the other three hash the time of day |
+| Video, serial, expansion interfaces, memory cards | yes; a card can be a folder of `.gci` files, as in Dolphin | 879 of 882 results equal, the other three hash the time of day; folders: 486 results and 131 files equal |
+| Controller ports | bongos, steering wheel, keyboard, dance mat, or a Game Boy Advance emulator over TCP | 260 results for each and 811 for the link, no differences; the link only with a scripted Game Boy |
+| Card slots and serial ports | microphone, SDHC cards, Game Boy Advance cartridges, broadband adapter (stays on this computer unless given an address) | cartridge and adapter: 2,295 results equal, network on this computer only; microphone and SD cards have no Dolphin build to compare with |
 | Save states | yes, own format | - |
 | GPU renderer, Metal (the Mac app's default) | macOS on Apple GPUs, 1 to 4 times the resolution. `--renderer metal` is the exact one; `metal-fast` keeps framebuffer copies on the GPU and leaves texture filtering to it. Without Metal the app falls back to `software` | 2,312 of 2,501 random scenes close to the software renderer, 14 differ for no known excuse; Metroid Prime's first 5,700 fields |
+| GPU renderer, Vulkan (the Android app's default) | Vulkan 1.1, written in Blood, including its SPIR-V compiler. `--renderer vulkan` and `vulkan-fast` in `gekko`; on a Mac that needs `brew install molten-vk vulkan-loader` | 14 of 2,501 random scenes differ for no known excuse when it can read the framebuffer, 59 on this Mac's driver, which lacks logic operations; Metroid Prime's title on the Android emulator |
 | GPU renderer, OpenGL | OpenGL and OpenGL ES, at 1 to 4 times the resolution. `--renderer gl` is the exact one, `gl-fast` keeps framebuffer copies on the GPU | 2,289 of 2,501 random scenes close to the software renderer, 27 differ for no known excuse; Metroid Prime to its first gameplay, at most 1.4% of pixels visibly off |
 | Mac app | window, sound, four gamepads, keyboard, loading screen (`--no-splash` skips it) | - |
 | Android app | touch controls, gamepads, sound, save states, GPU drawing, loading screen | on the emulator: Metroid Prime's opening; changing discs, cheats, settings, and moving saves with test discs |
 
 ## What does not
 
-- **Vulkan**: being written; Android draws with OpenGL ES, which has not been checked on a real phone GPU yet
+- **Real phone GPUs**: neither Vulkan nor OpenGL ES has been confirmed on one yet, only on the emulator
 - **Cheats**: switching one off doesn't undo what it already wrote to memory
 - **Two-disc games**: only tried with test discs, not with a real game
 - **Wii**: nothing at all; GameCube comes first
-- Per-game fixes, GCI folders, netplay, debugger, encrypted Action Replay codes, x86-64
+- **Devices on Android**: built, but not run yet. The app has no screen for them: they are set in `devices.txt`
+- Per-game fixes, Dolphin's built-in Game Boy Advance, netplay, debugger, x86-64
 
 ## Speed
 
@@ -67,6 +71,10 @@ Android app needs a JDK and the Android SDK with its build tools, platform 36 an
 `FILE` is a disc image or a DOL. Saves go to `~/.dolphin-blood`. F5 saves the state, F7 loads it, F9 resets,
 F11 is fullscreen, Tab runs at full speed and Esc quits. F1, or a gamepad's back button, opens a menu
 for changing the disc and for cheats: Action Replay and Gecko codes in `~/.dolphin-blood/<game code>.ini`. On Android, "Open a game" picks a file, and Select or Back opens the menu; a gamepad is enough for everything.
+
+`devices.txt` beside the saves says what is plugged in, one `name = value` a line: `port1` to `port4` (`pad`, `keyboard`,
+`wheel`, `mat`, `bongos`, `gba`), `slot-a` and `slot-b` (`card`, `folder`, `mic`, `sd FILE`, `cartridge FILE`, `none`),
+`serial1` (`network [ADDRESS]`) and `serial2` (`sd FILE`). It applies from the next start of a game.
 
 Both apps write `log.txt` beside the saves: anything a game asked for that is missing, how fast it runs every
 300 fields and, after a crash, where it was. On Android, "Share the log" sends it. **Please attach it when
