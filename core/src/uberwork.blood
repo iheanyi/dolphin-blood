@@ -36,28 +36,29 @@ pub fn ub_stop(c: Cpu) needs { std.Unsafe, Pool } {
     ub_ring(u)
     for i in 0..n { Pool.wait(u + UB_LEFT + i * 8, 0) }
 }
-/// How many of the programs asked for aren't made yet, so that an app can wait for them before it starts.
-pub fn ub_waiting(c: Cpu) -> u32 needs { std.Unsafe, Pool } {
-    let n: u32 = 0
-    ub_each_waiting(c) { _ => n += 1 }
-    n
+/// Whether a loading screen can let the game start: the general programs are there or, with `all`, everything on
+/// the game's list as well.
+pub fn ub_ready(c: Cpu, all: bool) -> bool needs { std.Unsafe, Pool } {
+    let left: u32 = 0
+    ub_each_waiting(c) { u, id => if all || id <= ld32(u + UB_FIRST) { left += 1 } }
+    left == 0
 }
-/// Waits for all of them.
+/// Waits for everything asked for so far.
 pub fn ub_warm(c: Cpu) needs { std.Unsafe, Pool } {
-    ub_each_waiting(c) { j => for seen in 0..2u64 { Pool.wait(j + UBJ_STEP, seen) } }
+    ub_each_waiting(c) { u, id => for seen in 0..2u64 { Pool.wait(ub_job(u, id) + UBJ_STEP, seen) } }
     let g = get64(c, GL_AT)
     if g != 0 { ub_poll(g) }
 }
-/// Calls `f` with the job of each.
+/// Calls `f` for each key whose program is still being made.
 @inline(always)
-fn ub_each_waiting(c: Cpu, f: u64 -> ()) needs { std.Unsafe, Pool } {
+fn ub_each_waiting(c: Cpu, f: (u64, u32) -> ()) needs { std.Unsafe, Pool } {
     let g = get64(c, GL_AT)
     if g == 0 || ld64(g + GL_UB) == 0 { return }
     let u = ld64(g + GL_UB)
     if ld32(u + UB_THREADS) == 0 { return }
     for id in 1..ld32(u + UB_COUNT) + 1 {
         let j = ub_job(u, id)
-        if (ld64(j) == UBS_LATER || ld64(j) == UBS_WANTED) && Pool.load(j + UBJ_STEP) != 2 { f(j) }
+        if (ld64(j) == UBS_LATER || ld64(j) == UBS_WANTED) && Pool.load(j + UBJ_STEP) != 2 { f(u, id) }
     }
 }
 
@@ -83,6 +84,7 @@ fn ub_prepare(g: u64, u: u64) needs { std.Unsafe, Pool } {
         let id = ub_key(g, u, u + UB_STATIC, n)
         if id != 0 { ub_ask(u, id, false) }
     }
+    st32(u + UB_FIRST, ld32(u + UB_COUNT))
 }
 
 /// Queues key `id` with the thread it belongs to, unless it already is, or was.

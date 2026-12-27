@@ -27,7 +27,7 @@ static uint32_t pads[4][3] = {{1, 0x00808080u, 0x80800000u}};
 static uint32_t tapped[4];
 static uint32_t asked;
 static int paused, fast;
-static int options[3];  // language, component cable, interpreted sound
+static int options[4];  // language, component cable, interpreted sound, what to do while shaders are made
 static int next_disc = -1;  // the file of the disc to change to
 static pthread_t runner;
 static int running;

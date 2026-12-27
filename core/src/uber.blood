@@ -24,6 +24,7 @@ const UB_BOUND: u64 = 88 // u32, the key OpenGL is set to
 const UB_THREADS: u64 = 92 // u32
 const UB_SEED: u64 = 96 // u64, begins the sums in the file and tells apart what can't share one
 const UB_STATE: u64 = 104 // u64, host address of the machine's state
+const UB_FIRST: u64 = 128 // u32, how many keys were there before the game's list
 const UB_HANDED: u64 = 112 // u64 x 2: functions `mtl_program` is to take instead of making them
 const UB_FILE: u64 = 0x800 // name of the file with this game's keys, ending in 0, or empty
 const UB_KINDS: u64 = 0x90 // for each kind: how many, total and longest u64 ns
@@ -175,7 +176,16 @@ pub fn ub_report(c: Cpu) -> str needs { std.Unsafe } {
 
 // ---- Choosing programs --------------------------------------------------------------------------------
 
-/// Decides what happens while a program is made, see UBM_....
+/// The mode a setting names, see UBM_....
+pub fn ub_mode(name: str) -> u32 {
+    match name {
+        "general" => UBM_GENERAL,
+        "background" => UBM_STAND_IN,
+        "skip" => UBM_SKIP,
+        _ => UBM_WAIT,
+    }
+}
+/// Decides what happens while a program is made.
 pub fn ub_choose(c: Cpu, mode: u32) needs { std.Unsafe } {
     let g = get64(c, GL_AT)
     if g != 0 && ld64(g + GL_UB) != 0 { st32(ld64(g + GL_UB) + UB_MODE, mode) }

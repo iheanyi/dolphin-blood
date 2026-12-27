@@ -118,6 +118,8 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
         let programs = "$saves/programs"
         let _ = gekko.Host.make_dir(std.bytes.of_str(programs))
         if !gekko.gl_start(c, 0, scale, if renderer == 1 { 0 } else { 6 }, std.bytes.of_str(programs)) { Front.say(std.bytes.of_str("This device's OpenGL can't be used, so drawing without it")) }
+        // The setting is one of UBM_...; 0 waits for each program, but those of earlier runs are made at the start.
+        gekko.ub_start(c, Front.option(3).to_u32(), 0, std.bytes.of_str(programs))
     }
     if !gekko.gl_alone(c) { gekko.gpu_threads(c, 0) }
     let pads = gekko.Host.zeroed(4096)
@@ -134,7 +136,7 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
         early = early | Front.poll(pads)
         if (early & ASK_QUIT) != 0 { break }
         gekko.gl_to_window(c, Front.window())
-        if !ready {
+        if !ready && gekko.ub_ready(c, false) {
             let _ = gekko.app_cheats_run(c, mut cheats)
             gekko.run_jit(mut j, gekko.get(c, gekko.H_FRAMES) + 1)
             ready = gekko.gl_showing(c)
@@ -190,6 +192,7 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
         let (at, w, h, stride) = gekko.display(c)
         if w != 0 && h != 0 && at + stride * h <= gekko.RAM_SIZE { Front.present(gekko.host(c, at), w, h, stride) }
     }
+    gekko.ub_stop(c)
     let _ = gekko.Host.file_write(std.bytes.of_str("$saves/sram.raw"), gekko.save_sram(c))
     0
 }
