@@ -2,7 +2,7 @@
 
 `check_pe.py folder DIR` makes the folder of saves that `folder.txt.gz` was recorded on, and `check_pe.py files DIR`
 lists one the way that reference does."""
-import glob, hashlib, os, random, struct, sys, zlib
+import glob, hashlib, os, random, socket, struct, sys, threading, time, zlib
 
 def gci(code, name, blocks, seed, size=None):
     r = random.Random(seed)
@@ -26,6 +26,37 @@ def folder(to):
 
 def files(d):
     return ''.join(f'FILE {n} {hashlib.sha256(open(os.path.join(d, n), "rb").read()).hexdigest()}\n' for n in sorted(os.listdir(d)))
+
+class GameBoy(threading.Thread):
+    """Another emulator's side of the link cable: connects to this computer's two ports and answers every command but 99."""
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.told, self.said, self.over = [], [], False
+        self.start()
+    def door(self, port):
+        while not self.over:
+            try: return socket.create_connection(('127.0.0.1', port))
+            except OSError: time.sleep(.01)
+    def run(self):
+        line, clock = self.door(0xD6BA), self.door(0xC10C)
+        if self.over: return
+        def read(s, n):
+            b = b''
+            while len(b) < n:
+                more = s.recv(n - len(b))
+                if not more: raise OSError
+                b += more
+            return b
+        word = b'\x12\x34\x56\x78'
+        try:
+            while True:
+                what = read(line, 1)
+                self.told.append(struct.unpack('>I', read(clock, 4))[0])
+                if what == b'\x15': word = read(line, 4)
+                self.said.append(what + word)
+                if what == b'\x99': continue
+                line.sendall({b'\x15': b'\x32', b'\x14': bytes(v ^ 0xA5 for v in word) + b'\x38'}.get(what, b'\x00\x04\x28'))
+        except OSError: self.over = True
 
 def check(gekko, here, tmp, run, ref, bench, compare, report):
     dol = lambda name: os.path.join(here, name)
@@ -79,6 +110,21 @@ def check(gekko, here, tmp, run, ref, bench, compare, report):
     out = os.path.join(tmp, 'fd0.gci')
     report('card already open', len(sums[0]) == 1 << 24 and sums[0] == sums[1] and os.path.exists(out) and open(out, 'rb').read()[64:] == saves['mine'][64:], f'{len(sums[0])} bytes')
 
+    # Everything else that goes into a controller port, all worked by one pad and three keys.
+    for n in 'bongos', 'wheel', 'mat':
+        ports = [x for k, v in enumerate((n, 'keyboard', 'mat', 'bongos')) for x in ('--device', f'port{k + 1}', v)]
+        compare('controller ports, first the ' + n, ref(f'si_{n}.txt.gz'), run('--pad', '0508C080', '80DF994D', '--keys', '4,5,40,41', '--fields', 900, *ports, dol('sitest.dol')))
+    boy = GameBoy()
+    compare('Game Boy Advance on the link cable', ref('si_gba.txt.gz'), run('--fields', 6000, '--device', 'port1', 'gba', dol('sitest.dol')))
+    boy.over = True
+    n = len(boy.said)
+    # In the Game Boy's cycles, 2^24 a second; the first is a sixtieth of a second.
+    report('what the Game Boy got', n > 160 and len(boy.told) == n and boy.told[0] == (1 << 24) // 60 and [s[0] for s in boy.said[-160:]] == [0xFF, 0, 0x15, 0x14] * 40, f'{n} commands, {len(boy.told)} times')
+
 if __name__ == '__main__':
     if sys.argv[1] == 'folder': folder(sys.argv[2])
+    elif sys.argv[1] == 'gba':
+        boy = GameBoy()
+        while not boy.over: time.sleep(.1)
+        print(len(boy.said), boy.told[:3], boy.told[-160:][:8])
     else: print(files(sys.argv[2]), end='')

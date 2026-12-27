@@ -1,0 +1,315 @@
+/// What can be plugged into the four controller ports besides a controller: the keyboard, the steering wheel, the
+/// dance mat, the bongos and a Game Boy Advance.
+///
+/// All but the keyboard and the Game Boy are controllers with other wiring, so `set_pad` works them too.
+namespace gekko
+
+const PE_PAD: u32 = 0
+const PE_KEYBOARD: u32 = 1
+const PE_WHEEL: u32 = 2
+const PE_MAT: u32 = 3
+const PE_BONGOS: u32 = 4
+const PE_GBA: u32 = 5
+const PE_AS_PAD: i32 = -99 // the command is answered as a controller does
+
+@overflow(wrap) fn pe_word(at: u64, k: u32) -> u64 { at + (k & 3).to_u64() * 4 }
+fn pe_kind(c: Cpu, k: u32) -> u32 needs { std.Unsafe } { get(c, pe_word(PE_KINDS, k)) }
+
+/// Holds down up to three keys of the keyboards that are plugged in. `usb` is the address of 256 bytes, one for each
+/// key by its number in the USB standard, which SDL uses too; those that aren't zero are down.
+@overflow(wrap)
+pub fn pe_keys(c: Cpu, usb: u64) needs { std.Unsafe } {
+    let any = false
+    for k in 0..4u32 { if pe_kind(c, k) == PE_KEYBOARD { any = true } }
+    if !any { return }
+    let held: [u8; 0x62] = [0; 0x62]
+    for k in 4..232u64 { if ld8(usb + k) != 0 { held[pe_key_of(k.to_u32()).to_u64()] = 1 } }
+    let v: u32 = 0
+    let n: u32 = 0
+    // The lowest three, as Dolphin.
+    for k in 1..0x62u32 {
+        if held[k.to_u64()] == 0 || n == 3 { continue }
+        v |= k << (24 - n * 8)
+        n += 1
+    }
+    for k in 0..4u32 { put(c, pe_word(PE_KEYS, k), v) }
+}
+/// The keyboard's own number for a key of the USB standard, 0 if it has no such key.
+@overflow(wrap)
+fn pe_key_of(usb: u32) -> u32 {
+    if usb >= 4 && usb < 40 { return usb + 12 } // letters and digits
+    if usb >= 58 && usb < 70 { return usb + 6 } // F1 to F12
+    match usb {
+        40 => 0x61, // enter, escape, backspace, tab, space
+        41 => 0x4C,
+        42 => 0x50,
+        43 => 0x51,
+        44 => 0x59,
+        45 => 0x34, // - = [ ] \ # ; ' ` , . /
+        46 => 0x35,
+        47 => 0x37,
+        48 => 0x38,
+        49 | 50 => 0x3B,
+        51 => 0x39,
+        52 => 0x3A,
+        53 => 0x4F,
+        54 => 0x3C,
+        55 => 0x3D,
+        56 => 0x3E,
+        57 => 0x53, // caps lock, print screen, scroll lock
+        70 => 0x36,
+        71 => 0x0A,
+        73 => 0x4D, // insert, home, page up, delete, end, page down
+        74 => 6,
+        75 => 8,
+        76 => 0x4E,
+        77 => 7,
+        78 => 9,
+        79 => 0x5F, // right, left, down, up
+        80 => 0x5C,
+        81 => 0x5D,
+        82 => 0x5E,
+        100 | 135 => 0x3F,
+        101 => 0x5B, // menu
+        224 | 228 => 0x56, // control, shift, alt, command
+        225 => 0x54,
+        229 => 0x55,
+        226 | 230 => 0x57,
+        227 => 0x58,
+        231 => 0x5A,
+        _ => 0,
+    }
+}
+
+/// How hard the steering wheel in port `k` pulls: -128 all the way left to 128 right.
+@overflow(wrap)
+pub fn pe_pull(c: Cpu, k: u32) -> i32 needs { std.Unsafe } { get(c, pe_word(PE_PULL, k)).to_i32() }
+
+/// The two words port `k` returns when polled, or nothing if it is empty.
+@overflow(wrap)
+fn pe_data(c: Cpu, k: u32) -> Option<(u32, u32)> needs { std.Unsafe } {
+    let kind = pe_kind(c, k)
+    let p = port(c, k)
+    let there = ld32(p + S_THERE) != 0
+    let old = (r32(c, 0x6404 + k * 12), r32(c, 0x6408 + k * 12))
+    match kind {
+        PE_KEYBOARD => {
+            let n = get(c, pe_word(PE_COUNT, k))
+            let v = get(c, pe_word(PE_KEYS, k))
+            .Some((n << 24, v | (v >> 24 ^ v >> 16 ^ v >> 8 ^ n) & 0xFF))
+        }
+        PE_WHEEL => {
+            if ld32(p + S_MODE) != 6 { return pad_data(c, k) }
+            let _ = pad_combo(c, p)
+            let hi = ld32(p + S_HI)
+            let lo = ld32(p + S_LO)
+            // The pedals are the stick's up and down, or the C-stick's the other way round to press both.
+            let y = (hi & 0xFF).to_i32() - 128
+            let cy = (lo >> 16 & 0xFF).to_i32() - 128
+            let gas = std.num.clamp(std.num.max(y, -cy) * 2, 0, 255).to_u32()
+            let brake = std.num.clamp(std.num.max(cy, -y) * 2, 0, 255).to_u32()
+            .Some((hi & 0xFFFF_0000 | 0x0080_0800 | hi >> 8 & 0xFF, gas << 24 | brake << 16 | lo & 0xFFFF))
+        }
+        PE_MAT => {
+            if !there { return .Some((old.0, 0x8080_FFFF)) }
+            let _ = pad_combo(c, p)
+            let hi = ld32(p + S_HI) >> 16
+            let v: u32 = 0
+            // Arrows, then Y, A, B, X, Z and Start.
+            for q in [(8u32, 8u32), (4, 4), (1, 1), (2, 2), (0x800, 0x400), (0x100, 0x100), (0x200, 0x200), (0x400, 0x800), (0x10, 0x10), (0x1000, 0x1000)] {
+                if (hi & q.0) != 0 { v |= q.1 }
+            }
+            .Some((v << 16 | 0x8080, 0x8080_FFFF))
+        }
+        PE_BONGOS => {
+            let (hi, lo) = pad_data(c, k) ?? old
+            .Some((hi & 0x1F20_0000, lo))
+        }
+        PE_GBA => .None,
+        _ => pad_data(c, k),
+    }
+}
+
+/// Answers the command in the transfer buffer, as `si_command`.
+fn pe_command(c: Cpu, k: u32) -> i32 needs { std.Unsafe, Pool } {
+    let buf = reg(c, 0x6480)
+    let what = ld8(buf)
+    let kind = pe_kind(c, k)
+    let name: (u8, u8, u8) = match kind {
+        PE_KEYBOARD if what == 0 || what == 0xFF => (8, 0x20, 0),
+        PE_WHEEL if what == 0 || what == 0xFF => (8, 0, 0),
+        PE_MAT if what == 0 => (9, 0, 3),
+        _ => (0, 0, 0),
+    }
+    if name.0 != 0 {
+        st8(buf, name.0)
+        st8(buf + 1, name.1)
+        st8(buf + 2, name.2)
+        return 3
+    }
+    if kind == PE_GBA { return pe_gba_command(c, k) }
+    if kind != PE_KEYBOARD { return PE_AS_PAD }
+    if what != 0x54 { return 0 }
+    let (hi, lo) = pe_data(c, k) ?? (0, 0)
+    w32(c, 0x6480, hi)
+    w32(c, 0x6484, lo)
+    8
+}
+
+/// The direct command register `v` of port `k`. False if it is to be done as for a controller.
+@overflow(wrap)
+fn pe_direct(c: Cpu, k: u32, v: u32) -> bool needs { std.Unsafe } {
+    match pe_kind(c, k) {
+        PE_KEYBOARD => {
+            let at = pe_word(PE_COUNT, k)
+            if (v >> 16 & 0xFF) == 0x54 { put(c, at, get(c, at) + 1 & 15) }
+            true
+        }
+        PE_WHEEL if (v >> 16 & 0xFF) == 0x30 => {
+            // Strength is 9 bits with 128 in the middle; 3 is on and 2 off.
+            let on = (v >> 9 & 0x7F) == 3
+            let pull = if on { (v & 0x1FF).to_i32() - 128 } else { 0 }
+            if on || (v >> 9 & 0x7F) == 2 {
+                put(c, pe_word(PE_PULL, k), pull.to_u32())
+                st32(port(c, k) + S_RUMBLE, if pull != 0 { 1 } else { 0 })
+            }
+            if (r32(c, 0x6430) >> (7 - k) & 1) == 0 { st32(port(c, k) + S_MODE, v >> 8 & 0xFF) }
+            true
+        }
+        PE_GBA => true,
+        _ => false,
+    }
+}
+
+// ---- Game Boy Advance ---------------------------------------------------------------------------------------
+
+// Another emulator is the Game Boy and connects to this one, the way Dolphin has it: one connection for the link
+// cable's bytes and one that tells it how much time passed.
+const PE_GBA_DATA: u32 = 0xD6BA
+const PE_GBA_CLOCK: u32 = 0xC10C
+
+/// Waits for Game Boy emulators to connect, from this computer or, with `far`, from any. False if something else has
+/// their ports. Leaving out the first port that has a Game Boy is fine: they are taken in the order they come.
+fn pe_gba_open(c: Cpu, far: bool) -> bool needs { std.Unsafe, Pool } {
+    if get(c, PE_DOORS) != 0 { return true }
+    let a = pe_listen(PE_GBA_DATA, far)
+    let b = pe_listen(PE_GBA_CLOCK, far)
+    if a < 0 || b < 0 {
+        pe_shut(a)
+        pe_shut(b)
+        return false
+    }
+    // Kept with one added, so that zero is none.
+    put(c, PE_DOORS, a.to_u32() + 1)
+    put(c, PE_DOORS + 4, b.to_u32() + 1)
+    true
+}
+fn pe_gba_hang_up(c: Cpu, k: u32) needs { std.Unsafe, Pool } {
+    for at in [PE_LINES, PE_CLOCKS] {
+        if get(c, pe_word(at, k)) != 0 { pe_shut(get(c, pe_word(at, k)).to_i32() - 1) }
+        put(c, pe_word(at, k), 0)
+    }
+    put64(c, PE_TOLD + k.to_u64() * 8, 0)
+    put(c, pe_word(PE_ALIVE, k), 0)
+}
+/// Gives port `k` the next connection to door `n`, unless it has one.
+@overflow(wrap)
+fn pe_gba_line(c: Cpu, k: u32, at: u64, n: u64) -> bool needs { std.Unsafe, Pool } {
+    if get(c, pe_word(at, k)) != 0 { return true }
+    let door = get(c, PE_DOORS + n * 4)
+    if door == 0 { return false }
+    let s = pe_answer(door.to_i32() - 1)
+    if s < 0 { return false }
+    put(c, pe_word(at, k), s.to_u32() + 1)
+    true
+}
+
+/// Tells the Game Boy how long it may run, in its own cycles.
+@overflow(wrap)
+fn pe_gba_time(c: Cpu, k: u32) needs { std.Unsafe, Pool } {
+    if !pe_gba_line(c, k, PE_CLOCKS, 1) { return }
+    let at = PE_TOLD + k.to_u64() * 8
+    let now = cycles(c)
+    let n = if get64(c, at) == 0 { CPU_HZ / 60 } else { (now - get64(c, at)) & 0xFFFF_FFFF }
+    put64(c, at, now)
+    let v = (n * 16_777_216 / CPU_HZ).to_u32()
+    if pe_say(get(c, pe_word(PE_CLOCKS, k)).to_i32() - 1, [(v >> 24).to_u8(), (v >> 16).to_u8(), (v >> 8).to_u8(), v.to_u8()]) { return }
+    pe_shut(get(c, pe_word(PE_CLOCKS, k)).to_i32() - 1)
+    put(c, pe_word(PE_CLOCKS, k), 0)
+}
+
+/// How long command `what` and its answer take on the cable, in cycles: 200000 bits a second there, 250000 back, and
+/// the stop bits.
+@overflow(wrap)
+fn pe_gba_cycles(what: u32) -> u64 {
+    let back: u64 = match what {
+        0 | 0xFF => 3,
+        0x14 => 5,
+        0x15 => 1,
+        _ => 0,
+    }
+    let there: u64 = if what == 0x15 { 5 } else { 1 }
+    back * 8 * CPU_HZ / 250_000 + there * 8 * CPU_HZ / 200_000 + 20_500 * CPU_HZ / 1_000_000_000
+}
+
+/// First sends the command and comes back for the answer once it can be there, by way of `pe_si_poll`.
+@overflow(wrap)
+fn pe_gba_command(c: Cpu, k: u32) -> i32 needs { std.Unsafe, Pool } {
+    let buf = reg(c, 0x6480)
+    let sent = PE_SENT + k.to_u64() * 8
+    let last = pe_word(PE_SAID, k)
+    if get64(c, sent) == 0 {
+        pe_gba_time(c, k)
+        if !pe_gba_line(c, k, PE_LINES, 0) { return -1 }
+        let s = get(c, pe_word(PE_LINES, k)).to_i32() - 1
+        // Answers that came too late.
+        while pe_hear(s, 5, 0) is .Some(b) && b.len() != 0 {}
+        let what = ld8(buf).to_u32()
+        if !pe_say(s, bytes_at(buf, if what == 0x15 { 5 } else { 1 })) { pe_gba_hang_up(c, k) }
+        put(c, last, what)
+        put64(c, sent, cycles(c))
+        put64(c, PE_SI_DUE, cycles(c) + pe_gba_cycles(what))
+        end_slice(c)
+        return 0
+    }
+    let due = get64(c, sent) + pe_gba_cycles(get(c, last))
+    if cycles(c) < due {
+        // The game asked again; the answer is still to that one.
+        put64(c, PE_SI_DUE, due)
+        end_slice(c)
+        return 0
+    }
+    put64(c, sent, 0)
+    let line = get(c, pe_word(PE_LINES, k))
+    if line == 0 { return -1 }
+    let most: u64 = match get(c, last) {
+        0 | 0xFF => 3,
+        0x14 => 5,
+        _ => 1,
+    }
+    // One that answered before gets a second to do it again.
+    let alive = pe_word(PE_ALIVE, k)
+    if pe_hear(line.to_i32() - 1, most, if get(c, alive) != 0 { 1000 } else { 0 }) is .Some(b) {
+        put(c, alive, if b.len() != 0 { 1 } else { 0 })
+        if b.len() == 0 { return -1 }
+        // Dolphin always writes five bytes, zeros after what came.
+        for i in 0..5u64 { st8(buf + i, if i < b.len() { b[i] } else { 0 }) }
+        return b.len().to_i32()
+    }
+    pe_gba_hang_up(c, k)
+    -1
+}
+
+/// Carries on with a transfer that waited for its device; returns the cycles until one does, 0 with none.
+@overflow(wrap)
+fn pe_si_poll(c: Cpu, now: u64) -> u64 needs { std.Unsafe, Pool } {
+    let due = get64(c, PE_SI_DUE)
+    if due == 0 { return 0 }
+    if now < due { return due - now }
+    put64(c, PE_SI_DUE, 0)
+    let v = r32(c, 0x6434)
+    if (v & 1) == 0 { return 0 }
+    si_answer(c, v)
+    let next = get64(c, PE_SI_DUE)
+    if next > now { next - now } else { 0 }
+}

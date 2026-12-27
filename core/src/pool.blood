@@ -14,6 +14,16 @@ pub extern service Pool {
     // Not about threads, but wanted wherever guest code runs: see `mmu.blood`.
     fn view_map(mem: u64, ea: u32, at: u32, len: u64, writable: i32) -> i32 = "host_arena_map";
     fn zero_again(p: u64, len: u64) -> i32 = "host_zero_again";
+    // Sockets, see pe_net.blood.
+    fn pe_socket(family: i32, kind: i32, protocol: i32) -> i32 = "socket";
+    fn pe_bind(s: i32, @ptr address: [u8], n: u32) -> i32 = "bind";
+    fn pe_listen(s: i32, most: i32) -> i32 = "listen";
+    fn pe_accept(s: i32, address: u64, n: u64) -> i32 = "accept";
+    fn pe_send(s: i32, b: [u8], how: i32) -> i64 = "send";
+    fn pe_recv(s: i32, mut b: [u8], how: i32) -> i64 = "recv";
+    fn pe_poll(@ptr mut what: [u8], n: u32, ms: i32) -> i32 = "poll";
+    fn pe_close(s: i32) -> i32 = "close";
+    fn pe_setsockopt(s: i32, level: i32, name: i32, @ptr value: [u8], n: u32) -> i32 = "setsockopt";
     // OpenGL, see glcall.blood: finding its functions and calling them, by the arguments they take.
     fn glx_library(name: u64, how: i32) -> u64 = "dlopen";
     fn glx_symbol(library: u64, name: u64) -> u64 = "dlsym";

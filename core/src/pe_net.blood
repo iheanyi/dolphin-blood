@@ -1,0 +1,60 @@
+/// Sockets, for the devices that talk to other programs. Nothing here is used until the player plugs such a device in.
+namespace gekko
+
+/// Flags for `send` and `recv` that keep them from waiting, and `send` from raising a signal.
+fn pe_at_once() -> i32 { if std.os.macos() { 0x80 } else { 0x4040 } }
+
+/// An internet address as the system has it.
+fn pe_address(ip: u32, port: u32) -> [u8; 16] {
+    let a: [u8; 16] = [0; 16]
+    if std.os.macos() {
+        a[0] = 16
+        a[1] = 2
+    } else { a[0] = 2 }
+    a[2] = (port >> 8 & 255).to_u8()
+    a[3] = (port & 255).to_u8()
+    for k in 0..4u64 { a[4 + k] = (ip >> (24 - k * 8).to_u32() & 255).to_u8() }
+    a
+}
+/// Small messages go out at once, and a connection that went away is no reason to stop the program.
+fn pe_set_up(s: i32) needs { Pool } {
+    let one: [u8; 4] = [1, 0, 0, 0]
+    let _ = Pool.pe_setsockopt(s, 6, 1, one, 4)
+    if std.os.macos() { let _ = Pool.pe_setsockopt(s, 0xFFFF, 0x1022, one, 4) }
+}
+fn pe_shut(s: i32) needs { Pool } { if s >= 0 { let _ = Pool.pe_close(s) } }
+
+/// Opens a port for connections from this computer or, with `far`, from anywhere. Negative if it can't.
+fn pe_listen(port: u32, far: bool) -> i32 needs { Pool } {
+    let s = Pool.pe_socket(2, 1, 0)
+    if s < 0 { return -1 }
+    let one: [u8; 4] = [1, 0, 0, 0]
+    let _ = if std.os.macos() { Pool.pe_setsockopt(s, 0xFFFF, 4, one, 4) } else { Pool.pe_setsockopt(s, 1, 2, one, 4) }
+    if Pool.pe_bind(s, pe_address(if far { 0 } else { 0x7F00_0001 }, port), 16) == 0 && Pool.pe_listen(s, 8) == 0 { return s }
+    pe_shut(s)
+    -1
+}
+/// Whether there is something to read, or a connection to take, within `ms` milliseconds.
+fn pe_ready(s: i32, ms: i32) -> bool needs { Pool } {
+    let v = s.to_u32()
+    let q: [u8; 8] = [(v & 255).to_u8(), (v >> 8 & 255).to_u8(), (v >> 16 & 255).to_u8(), (v >> 24).to_u8(), 1, 0, 0, 0]
+    Pool.pe_poll(mut q, 1, ms) > 0
+}
+/// The next connection to a port, negative if there is none.
+fn pe_answer(s: i32) -> i32 needs { Pool } {
+    if !pe_ready(s, 0) { return -1 }
+    let n = Pool.pe_accept(s, 0, 0)
+    if n >= 0 { pe_set_up(n) }
+    n
+}
+/// Sends `b`. False if the other end is gone.
+fn pe_say(s: i32, b: [u8]) -> bool needs { Pool } { Pool.pe_send(s, b, pe_at_once()) >= 0 }
+/// What came, at most `most` bytes, after waiting for it up to `ms`; empty if nothing did. None if the other end is gone.
+fn pe_hear(s: i32, most: u64, ms: i32) -> Option<Vec<u8>> needs { Pool } {
+    if !pe_ready(s, ms) { return .Some([]) }
+    let b: Vec<u8> = Vec.filled(most, 0u8)
+    let n = Pool.pe_recv(s, mut b, pe_at_once())
+    if n <= 0 { return .None }
+    b.truncate(n.to_u64())
+    .Some(b)
+}

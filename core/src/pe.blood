@@ -8,8 +8,20 @@ const PE_S: u64 = O_HW + 0x1_8C00 // up to O_HW + 0x1_9000
 const PE_HOST: u64 = 0x100
 const PE_ENDS: u64 = PE_S // software resets until one ends the run; 0 is never
 const PE_FOLDERS: u64 = PE_S + 8 // two u64: what is kept for a card that is a folder, 0 for others
+const PE_KINDS: u64 = PE_S + 0x18 // four u32: what is in each controller port, PE_PAD and so on
+const PE_DOORS: u64 = PE_S + 0x28 // the sockets that Game Boys connect to, two u32, each with one added
+const PE_LINES: u64 = PE_S + 0x30 // four u32: the connection of the Game Boy in each port, with one added
+const PE_CLOCKS: u64 = PE_S + 0x40 // likewise the one that tells it the time
+const PE_ALIVE: u64 = PE_S + 0x50 // four u32: it answered the last time
+const PE_TOLD: u64 = PE_S + 0x60 // four u64: the cycle it was last told the time
+const PE_KEYS: u64 = PE_S + 0x80 // four u32: the keys held on each keyboard
 // The rest is part of the machine; all zero is a machine without any of it.
 const PE_READ_OLD: u64 = PE_S + PE_HOST // the running disc read is of a disc that was taken out: 1 the last one, 2 the one at RT_NEXT
+const PE_COUNT: u64 = PE_S + 0x110 // four u32: polls a keyboard counted
+const PE_PULL: u64 = PE_S + 0x120 // four u32: how hard a steering wheel pulls
+const PE_SAID: u64 = PE_S + 0x130 // four u32: the last command to a Game Boy
+const PE_SENT: u64 = PE_S + 0x140 // four u64: the cycle it was sent, 0 once it is answered
+const PE_SI_DUE: u64 = PE_S + 0x160 // u64: the cycle at which the running transfer goes on, 0 with none waiting
 
 /// Has the `n`-th software reset end the run, for programs that say they are done that way. Dolphin's never does.
 pub fn pe_end_on_reset(c: Cpu, n: u32) needs { std.Unsafe } { put(c, PE_ENDS, n) }
@@ -44,4 +56,22 @@ fn pe_disc_read(c: Cpu, at: u64, n: u64, to: u64) -> bool needs { std.Unsafe, Po
     put64(c, B_FILE, file)
     if old == 2 { rt_disc_flip(c) }
     ok
+}
+
+// ---- Settings -----------------------------------------------------------------------------------------------
+
+/// Sets one of the settings of this package's devices, by name: false if there is no such setting or it can't be had.
+/// Call after `load_file`. The settings, with what they are without being set first:
+///   port1 to port4   pad, keyboard, wheel, mat, bongos, gba, gba-far: what is in the controller port. A Game Boy is
+///                    another emulator that connects, from this computer or with gba-far from any
+pub fn pe_set(c: Cpu, name: str, value: str) -> bool needs { std.Unsafe, Host, Pool } {
+    for k in 0..4u32 {
+        if name != "port${k + 1}" { continue }
+        for q in [("pad", PE_PAD), ("keyboard", PE_KEYBOARD), ("wheel", PE_WHEEL), ("mat", PE_MAT), ("bongos", PE_BONGOS), ("gba", PE_GBA), ("gba-far", PE_GBA)] {
+            if value != q.0 { continue }
+            put(c, pe_word(PE_KINDS, k), q.1)
+            return q.1 != PE_GBA || pe_gba_open(c, value == "gba-far")
+        }
+    }
+    false
 }

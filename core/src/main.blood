@@ -164,6 +164,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let wav = ""
     let cards = ["", ""]
     let folders: [str; 2] = ["", ""]
+    let devices: Vec<(str, str)> = [] // see `pe_set`
+    let typed = "" // the numbers of keys held on keyboards
     let image = "" // the card that a new folder starts with
     let sram = ""
     let other = ""
@@ -342,6 +344,16 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             k += 2
             continue
         }
+        if args[k] == "--device" && k + 2 < args.len() {
+            devices.push((args[k + 1].clone(), args[k + 2].clone()))
+            k += 3
+            continue
+        }
+        if args[k] == "--keys" && k + 1 < args.len() {
+            typed = args[k + 1].clone()
+            k += 2
+            continue
+        }
         if args[k] == "--folder-image" && k + 1 < args.len() {
             image = args[k + 1].clone()
             k += 2
@@ -383,7 +395,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         return 0
     }
     if path == "" {
-        std.sys.Stdio.eprintln("usage: gekko [--interp] [--mmu] [--pal] [--component] [--language 0-5] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--folder-a DIR] [--folder-b DIR] [--folder-image FILE] [--sram FILE] [--import-save FILE.gci]... [--export-saves PREFIX] [--disc2 FILE] [--cheats FILE.ini] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--renderer software|gl|gl-fast|both|metal|metal-fast|metal-both|metal-both-fast] [--scale N] [--programs DIR] [--hash] [--dsp hle|lle] [--resets N] [--about] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
+        std.sys.Stdio.eprintln("usage: gekko [--interp] [--mmu] [--pal] [--component] [--language 0-5] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--folder-a DIR] [--folder-b DIR] [--folder-image FILE] [--device NAME VALUE]... [--keys USB,...] [--sram FILE] [--import-save FILE.gci]... [--export-saves PREFIX] [--disc2 FILE] [--cheats FILE.ini] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--renderer software|gl|gl-fast|both|metal|metal-fast|metal-both|metal-both-fast] [--scale N] [--programs DIR] [--hash] [--dsp hle|lle] [--resets N] [--about] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
         return 2
     }
     if about {
@@ -436,6 +448,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             rt_set_language(c, language)
             rt_set_component(c, component)
             set_pad(c, 0, held.0, held.1, 0)
+            for q in devices { if !pe_set(c, q.0, q.1) { std.sys.Stdio.eprintln("could not set ${q.0} to ${q.1}") } }
+            if typed != "" {
+                let usb = Host.zeroed(256)
+                for q in typed.split(",") { st8(usb + ((std.num.parse_u64(q) ?? 0) & 255), 1) }
+                pe_keys(c, usb)
+            }
             for n in 0..2u64 {
                 if cards[n] != "" && !use_card(c, n.to_u32(), cards[n]) { std.sys.Stdio.eprintln("could not use the memory card ${cards[n]}") }
                 if folders[n] != "" && !pe_use_folder(c, n.to_u32(), folders[n], image) { std.sys.Stdio.eprintln("could not use the folder ${folders[n]}") }
