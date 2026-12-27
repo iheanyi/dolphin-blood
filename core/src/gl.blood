@@ -483,6 +483,7 @@ pub fn gl_flush(c: Cpu) needs { std.Unsafe, Pool } {
     let g = get64(c, GL_AT)
     let n = ld32(g + GL_COUNT)
     if n == 0 { return }
+    if ld32(g + GL_FROZEN) != 0 { gl_settle(c) }
     st32(g + GL_COUNT, 0)
     let r = g + GL_REC
     gl_ready(c, gl_get(r, GLR_SIX))

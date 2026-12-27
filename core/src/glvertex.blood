@@ -17,12 +17,15 @@ const GL_ATTRS: u64 = 0x98 // attributes in GL_ATTR
 const GL_TAIL: u64 = 0x9C // the last batch may hold the triangle whose depth slope zfreeze repeats
 const GL_NUMBERS: u64 = 0xA0 // vectors in GL_VREC
 const GL_BATCHES: u64 = 0xA4 // handed over since the start, by either way
+const GL_SEND: u64 = 0xB4 // GL_VREC changed since the GPU got it
 // Of the last draw: indices up to its end, its key's GLK_VERT, and the scissor offset's register.
-const GL_SEND: u64 = 0xB4 // GL_VREC changed since OpenGL got it
 const GL_LAST: u64 = 0xA8
 const GL_LASTW: u64 = 0xAC
 const GL_LASTO: u64 = 0xB0
-const GL_CODE: u64 = 0xB8 // u64 host address of the code from `vloader.blood` for GL_ATTR, or 0
+const GL_LASTX: u64 = 0xE8 // i32 x 2: the offset of its scissor rectangle, which may have wrapped around
+const GL_LASTC: u64 = 0xB8 // what it culls, as in the register
+const GL_FROZEN: u64 = 0xBC // zfreeze has been used, so every batch has to leave its slope
+const GL_CODE: u64 = 0xF0 // u64 host address of the code from `vloader.blood` for GL_ATTR, or 0
 const GL_WHY: u64 = 0xC0 // u32 x 9: draws by what `gl_why` says
 const GL_FORM: u64 = 0x4000 // the key's words from GLK_VERT on, for the current registers
 const GL_VREC: u64 = 0x5000 // the program's numbers, for the batch
@@ -423,6 +426,7 @@ fn gl_vertices(c: Cpu, prim: u32, vat: u32, p: u64, n: u32, size: u32) -> bool n
     let tally = g + GL_WHY + why.to_u64() * 4
     st32(tally, ld32(tally) + 1)
     if why != 0 {
+        if why == 2 { st32(g + GL_FROZEN, 1) }
         gl_settle(c)
         gl_join(c, g, 0)
         return false
@@ -431,6 +435,8 @@ fn gl_vertices(c: Cpu, prim: u32, vat: u32, p: u64, n: u32, size: u32) -> bool n
     gl_join(c, g, 1)
     // Before `raster_in` draws into the arrays too, if it does.
     if ld32(g + GL_OWNER) == 0 { gl_ready(c, gl_get(g + GL_REC, GLR_SIX)) }
+    // Less than a triangle must not touch the last batch, see `gl_settle`.
+    if !gl_enough(p, sp_attr(g + GL_ATTR), n, size) { return true }
     let stride = ld32(g + GL_STRIDE)
     if (ld32(g + GL_COUNT) + n) * stride > GL_ROOM || ld32(g + GL_COUNT) + n > 0xFFFF || ld32(g + GL_INDICES) + n * 3 > GL_INDEX_ROOM { gl_flush(c) }
     let first = ld32(g + GL_COUNT)
@@ -441,19 +447,32 @@ fn gl_vertices(c: Cpu, prim: u32, vat: u32, p: u64, n: u32, size: u32) -> bool n
     } else {
         gl_unpack(c, g + GL_ATTR, ld32(g + GL_ATTRS), gl_own(c, gl_get(g + GL_REC, GLR_LAYOUT)), p, n, size, to, stride, g + GL_KEPT)
     }
-    if count < 3 { return true }
     st32(g + GL_COUNT, first + count)
     st32(g + GL_INDICES, gl_assemble(g + GL_INDEX, ld32(g + GL_INDICES), prim, first, count))
     st32(g + GL_TAIL, 1)
     st32(g + GL_LAST, ld32(g + GL_INDICES))
     st32(g + GL_LASTW, gl_get(g + GL_KEY, GLK_VERT))
     st32(g + GL_LASTO, bp(c, 0x59))
+    st32(g + GL_LASTC, bp(c, 0) >> 14 & 3)
+    st64(g + GL_LASTX, ld64(c.st + R_SC))
     true
 }
 @inline(always) @overflow(wrap)
 fn gl_skipped(p: u64, a: SpAttr) -> bool needs { std.Unsafe } {
     let s = p + a.at.to_u64()
     if a.kind == 2 { ld8(s) == 0xFF } else { ld16(s) == 0xFFFF }
+}
+
+/// Whether at least three of `n` vertices aren't left out.
+@inline(always) @overflow(wrap)
+fn gl_enough(p: u64, a: SpAttr, n: u32, size: u32) -> bool needs { std.Unsafe } {
+    let kept: u32 = 0
+    let i: u32 = 0
+    while i < n && kept < 3 {
+        if a.kind == 1 || !gl_skipped(p + (i * size).to_u64(), a) { kept += 1 }
+        i += 1
+    }
+    kept == 3
 }
 
 /// Turns a primitive into triangles, in the order `draw` makes them. Returns how many indices there are then.
@@ -628,6 +647,7 @@ fn gl_settle(c: Cpu) needs { std.Unsafe } {
     while k >= 3 {
         k -= 3
         let both = 63u32
+        let some = 0u32
         for i in 0..3u32 {
             // Slots 5 to 7 are free, see `sp_settle`.
             let o = vtx(c, 5 + i)
@@ -646,9 +666,17 @@ fn gl_settle(c: Cpu) needs { std.Unsafe } {
                 stf(o + V_PJ + 8, fma(ldf(x + 16), mv.z, ldf(x + 20)))
                 stf(o + V_PJ + 12, 1.0)
             }
-            both = both & clip_mask(o)
+            let m = clip_mask(o)
+            both = both & m
+            some = some | m
         }
         if both != 0 { continue }
+        // Culled ones count, but not those that clipping leaves nothing of.
+        let culled = gl_culled(vtx(c, 5), vtx(c, 6), vtx(c, 7), ld32(g + GL_LASTC), ldf(x + 36) > 0.0)
+        if some != 0 && !culled {
+            let (_, left) = sp_clip(c, vtx(c, 5), vtx(c, 6), vtx(c, 7), some)
+            if left < 3 { continue }
+        }
         let o = c.st + SP_CULLED
         for i in 0..3u32 { svf(o + (i * 16).to_u64(), vf(vtx(c, 5 + i) + V_PJ)) }
         // The viewport's six numbers, and the offset as the register has it.
@@ -656,10 +684,27 @@ fn gl_settle(c: Cpu) needs { std.Unsafe } {
         st32(o + 56, ld32(x + 24))
         st64(o + 60, ld64(x + 40))
         st32(o + 68, ld32(x + 28))
-        st32(o + 72, ld32(g + GL_LASTO))
+        let off = ld32(g + GL_LASTO)
+        st32(o + 72, off)
+        if !culled {
+            stf(o + 60, ldf(o + 60) - (ld32(g + GL_LASTX).to_i32() - (off & 0x1FF).to_i32() * 2).to_f32())
+            stf(o + 64, ldf(o + 64) - (ld32(g + GL_LASTX + 4).to_i32() - (off >> 10 & 0x1FF).to_i32() * 2).to_f32())
+        }
         put(c, SP_PENDING, 1)
         return
     }
+}
+
+/// As in `triangle`.
+fn gl_culled(a: u64, b: u64, d: u64, cull: u32, flipped: bool) -> bool needs { std.Unsafe } {
+    let p = [ldf(a + V_PJ), ldf(a + V_PJ + 4), ldf(a + V_PJ + 12)]
+    let q = [ldf(b + V_PJ), ldf(b + V_PJ + 4), ldf(b + V_PJ + 12)]
+    let r = [ldf(d + V_PJ), ldf(d + V_PJ + 4), ldf(d + V_PJ + 12)]
+    let e0 = fma(p[0], r[2], 0.0f32 - r[0] * p[2])
+    let e1 = fma(r[0], p[1], 0.0f32 - p[0] * r[1])
+    let e2 = fma(r[1], p[2], 0.0f32 - p[1] * r[2])
+    let back = (fma(e2, q[0], fma(e0, q[1], e1 * q[2])) <= 0.0) != flipped
+    (cull & (if back { 2 } else { 1 })) != 0
 }
 
 // ---- Program --------------------------------------------------------------------------------------
