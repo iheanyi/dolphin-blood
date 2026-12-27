@@ -24,8 +24,8 @@ static void d(u32 v) {
 }
 __attribute__((noinline)) static u32 call(int k, u32 x) { return ((u32 (*)(u32))(STUB + k * 8))(x); }
 // Functions 32 bytes apart that add 1, 2, ... to their argument.
-static void stubs(void) {
-  for (int k = 0; k < 4; k++) {
+static void stubs(int first) {
+  for (int k = first; k < 4; k++) {
     STUB[k * 8] = 0x38630000 | (k + 1); STUB[k * 8 + 1] = 0x60000000; STUB[k * 8 + 2] = 0x4E800020;
     asm volatile("dcbst 0,%0; sync; icbi 0,%0; sync; isync" : : "r"(STUB + k * 8));
   }
@@ -42,14 +42,15 @@ __attribute__((noinline)) static void fields(int n) {
 __attribute__((noinline)) static void work(void) {
   for (int i = 0; i < 0x100; i++) BUF[i] = 0x01010101u * (u32)i;
   BUF[0x80] = 0x80400300; BUF[0x81] = 3; BUF[0x82] = 0x3F800000; BUF[0x83] = 0; BUF[0x84] = 0x80400320; BUF[0x85] = 0x80400340;
-  stubs();
-  for (int round = 0; round < 3; round++) {
+  stubs(0);
+  for (int round = 0; round < 4; round++) {
     fields(12);
     id = round << 12;
     for (int k = 0; k < 4; k++) d(call(k, 0x100));
     for (int i = 0; i < 0x100; i++) d(BUF[i]);
-    // A game loads new code over the old.
-    stubs();
+    // A game loads new code over the old. The last time it is only the function that a code finds through a
+    // pointer, or the changes to the others would hide that this one was missed.
+    stubs(round == 2 ? 3 : 0);
   }
 }
 void cmain(void) { uart("BENCH start"); work(); uart("BENCH end"); *(volatile u32 *)0xCC003024 = 0; for (;;); }

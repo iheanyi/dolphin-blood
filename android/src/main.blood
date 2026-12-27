@@ -21,6 +21,10 @@ extern service Front {
     /// The game asks for another disc than number `now`.
     fn want_disc(now: u32) = "front_want_disc";
     fn answer(bytes: [u8]) = "front_answer";
+    /// 256 bytes, one for each key of a keyboard by its number in Linux, not zero while it is down.
+    fn keys() -> u64 = "front_keys";
+    /// Has the microphone on at `rate`, or off if that is 0, and gives up to `most` new samples.
+    fn listen(rate: u32, to: u64, most: u32) -> u32 = "front_listen";
 }
 
 const ASK_QUIT: u32 = 1
@@ -30,7 +34,7 @@ const ASK_RESET: u32 = 8
 const ASK_FAST: u32 = 16
 const ASK_CHEATS: u32 = 32 // read their file again
 const ASK_DISC: u32 = 64
-const AU_ASK_REST: u32 = 128 // the next call waits until the game goes on
+const ASK_REST: u32 = 128 // the app goes to the background and may be ended there
 
 @export("JNI_OnLoad") pub fn loaded(vm: u64, reserved: u64) -> i32 { provide { Front } { Front.on_load(vm) } }
 
@@ -66,6 +70,12 @@ fn app_answer(what: i32, path: str, data: [u8], n: u64) needs { std.Unsafe, gekk
             let all = gekko.app_saves(path)
             if n < all.len() { out = gekko.app_save_get(all[n]) }
         }
+        7 => for b in std.bytes.of_str(gekko.pe_chosen(path, std.text.from_utf8_lossy(data))) { out.push(b) },
+        8 => {
+            let text = std.text.from_utf8_lossy(data)
+            let name = text.split("=")[0].clone()
+            if name.len() < text.len() && gekko.pe_choose(path, name, text[name.len() + 1..]) { out.push(1) }
+        }
         6 => for b in std.bytes.of_str(gekko.app_save_add(path, data)) { out.push(b) },
         _ => (),
     }
@@ -94,8 +104,8 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
     gekko.rt_set_language(c, Front.option(0).to_u32())
     gekko.rt_set_component(c, Front.option(1) != 0)
     if Front.option(2) != 0 { gekko.hle_choose(c, false) }
-    let _ = gekko.use_card(c, 0, "$saves/card-a.raw")
-    let _ = gekko.use_card(c, 1, "$saves/card-b.raw")
+    let lost = gekko.pe_start(c, saves)
+    if lost != "" { Front.say(std.bytes.of_str("Could not use this: $lost")) }
     let state = "$saves/$name.state"
     // Only discs have codes to name the file by.
     let codes = "$saves/${gekko.rt_game_id(c)}.ini"
@@ -123,7 +133,7 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
     let left: u32 = 20
     let early: u32 = 0 // what was asked for meanwhile
     while cover != 0 && left > 0 && !gekko.stopped(c) {
-        early = early | au_poll(sound, pads)
+        early = early | au_poll(mut sound, pads)
         if (early & ASK_QUIT) != 0 { break }
         gekko.gl_to_window(c, Front.window())
         if !ready {
@@ -131,9 +141,9 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
             gekko.run_jit(mut j, gekko.get(c, gekko.H_FRAMES) + 1)
             ready = gekko.gl_showing(c)
             au_play(mut sound, c, false)
-            // The machine waits from then on.
-            if ready { gekko.au_set(sound.mixer, gekko.AU_RUNNING, 0) }
         }
+        // The machine waits from then on.
+        if ready { gekko.au_set(sound.mixer, gekko.AU_RUNNING, 0) }
         let n = ((gekko.Host.millis() - from) * 60 / 1000).to_u32()
         if ready && n >= gekko.SPLASH_FRAMES - 20 || n > 600 { left -= 1 }
         gekko.splash_draw(cover, n, left.to_f32() / 20.0f32)
@@ -143,8 +153,13 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
     }
     gekko.au_set(sound.mixer, gekko.AU_RUNNING, 1)
     while !gekko.stopped(c) {
-        let ask = au_poll(sound, pads) | early
+        let ask = au_poll(mut sound, pads) | early
         early = 0
+        if (ask & ASK_REST) != 0 {
+            unsaved(gekko.pe_cards_close(c))
+            early = ask & ~ASK_REST
+            continue
+        }
         if (ask & ASK_QUIT) != 0 { break }
         if (ask & ASK_SAVE) != 0 {
             let ok = gekko.Host.file_write(std.bytes.of_str(state), gekko.save_state(c)) != 0
@@ -163,10 +178,12 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
             gekko.set_pad(c, k, gekko.ld32(p + 4), gekko.ld32(p + 8), 0)
             Front.rumble(k, if gekko.rumbling(c, k) { 1 } else { 0 })
         }
+        plugged(c, pads + 0x100)
         let lost = gekko.app_cheats_run(c, mut cheats)
         if lost != "" { Front.say(std.bytes.of_str("The cheat \"$lost\" uses something that isn't supported, so it is off")) }
         gekko.run_jit(mut j, gekko.get(c, gekko.H_FRAMES) + 1)
         gekko.log_field(c)
+        unsaved(gekko.pe_cards_sync(c))
         if gekko.app_disc_due(c, mut wait) { Front.want_disc(gekko.app_disc_number(c)) }
         au_play(mut sound, c, (ask & ASK_FAST) != 0)
         // 486 MHz. Pacing says when the machine is behind; a few pictures are then not shown.
@@ -185,8 +202,22 @@ fn play(path: str, saves: str, name: str, pal: bool, renderer: i32, scale: u32) 
         let (at, w, h, stride) = gekko.display(c)
         if w != 0 && h != 0 && at + stride * h <= gekko.RAM_SIZE { Front.present(gekko.host(c, at), w, h, stride) }
     }
+    unsaved(gekko.pe_cards_close(c))
+    let _ = Front.listen(0, pads, 0)
     let _ = gekko.Host.file_write(std.bytes.of_str("$saves/sram.raw"), gekko.save_sram(c))
     if sound.stream != 0 { let _ = AuDevice.close(sound.stream) }
     let _ = gekko.vk_close(c)
     0
+}
+fn unsaved(wrong: str) needs { Front } { if wrong != "" { Front.say(std.bytes.of_str(wrong)) } }
+
+/// Hands on the keyboard and the microphone. `room` is for 2 KiB of keys and sound.
+@overflow(wrap)
+fn plugged(c: gekko.Cpu, room: u64) needs { std.Unsafe, Front } {
+    let down = Front.keys()
+    gekko.mem_zero(room, 256)
+    for k in 0..128u32 { if gekko.ld8(down + k.to_u64()) != 0 { gekko.st8(room + gekko.pe_key_linux(k).to_u64(), 1) } }
+    gekko.pe_keys(c, room)
+    let n = Front.listen(std.num.max(gekko.pe_mic_rate(c, 0), gekko.pe_mic_rate(c, 1)), room, 1024)
+    if n != 0 { for k in 0..2u32 { gekko.pe_mic_hear(c, k, room, n) } }
 }

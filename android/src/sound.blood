@@ -27,7 +27,7 @@ const AU_PAUSED: i32 = 6
 const AU_GONE: i32 = 13
 
 /// `size` is how many frames AAudio itself keeps waiting, and `late` how often that was too few.
-struct AuOut { mixer: gekko.Au, stream: u64, size: i32, late: i32, fields: u32 }
+struct AuOut { mixer: gekko.Au, stream: u64, size: i32, late: i32, fields: u32, resting: bool }
 
 @c_fn("au_on_android")
 fn au_on_sound(stream: u64, mixer: u64, out: u64, frames: i32) -> i32 {
@@ -59,21 +59,22 @@ fn au_connect(mut s: AuOut) needs { std.Unsafe, gekko.Host, AuDevice, AuSym } {
     let _ = AuDevice.start(s.stream)
 }
 fn au_begin() -> AuOut needs { std.Unsafe, gekko.Host, AuDevice, AuSym } {
-    let s = AuOut { mixer: gekko.au_open(48000), stream: 0, size: 0, late: 0, fields: 0 }
+    let s = AuOut { mixer: gekko.au_open(48000), stream: 0, size: 0, late: 0, fields: 0, resting: false }
     au_connect(mut s)
     s
 }
 
-/// Asks the app what to do, as `Front.poll`. While that waits because the game is paused, the output rests too.
-fn au_poll(s: AuOut, pads: u64) -> u32 needs { std.Unsafe, AuDevice, Front } {
+/// Asks the app what to do, as `Front.poll`. After ASK_REST the next call waits until the game goes on, and the
+/// output rests until that returns.
+fn au_poll(mut s: AuOut, pads: u64) -> u32 needs { std.Unsafe, AuDevice, Front } {
     let ask = Front.poll(pads)
-    if (ask & AU_ASK_REST) == 0 { return ask }
-    gekko.au_set(s.mixer, gekko.AU_RUNNING, 0)
-    if s.stream != 0 { let _ = AuDevice.pause(s.stream) }
-    let more = Front.poll(pads)
-    gekko.au_set(s.mixer, gekko.AU_RUNNING, 1)
-    if s.stream != 0 { let _ = AuDevice.start(s.stream) }
-    ask & ~AU_ASK_REST | more
+    let rest = (ask & ASK_REST) != 0
+    if rest != s.resting {
+        s.resting = rest
+        gekko.au_set(s.mixer, gekko.AU_RUNNING, if rest { 0 } else { 1 })
+        if s.stream != 0 { let _ = if rest { AuDevice.pause(s.stream) } else { AuDevice.start(s.stream) } }
+    }
+    ask
 }
 
 /// Call after each field.
