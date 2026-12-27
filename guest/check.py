@@ -369,6 +369,36 @@ for r in ['gl'] + ['metal'] * (sys.platform == 'darwin') + ['vulkan'] * (scene('
     deep = colours(scene(r + '-fast', 8, '--msaa', 4))
     report('antialiasing, ' + r, len(flat) == 2 and set(mixed) == quarters and each == mixed and len(deep) == 2, 'the edge is mixed from 4 samples, the depths are not')
 
+# What is done to the finished picture. The seventh scene has two flat colours, for which it is known what each
+# correction and effect makes of them; the numbers are those of Dolphin's shaders. Smoothing may only touch the edge.
+def corrected(c, space, gamma, to):
+    c = [(v / 255) ** 2.35 for v in c]
+    if space: c = [sum(v * row[k] for v, row in zip(c, space)) for k in range(3)]
+    c = [max(v, 0) for v in c]
+    return [(v * 12.92 if v <= .0031308 else 1.055 * v ** (1 / 2.4) - .055) if to == 'srgb' else v ** (1 / to) for v in c]
+def television(c, column):
+    # Pixels as large as the console's all are in the middle of a line.
+    return [((v / 255) ** 2.4 * (1 + 2 / 3) / 3 * 1.5) ** (1 / 2.2) * (1 if column % 3 == k else .7) for k, v in enumerate(c)]
+american = [[.939497, .050227, .010276], [.017756, .965825, .016420], [-.001622, -.004374, 1.005996]]
+japanese = [[.768498, -.210804, .000297], [.039790, 1.048254, .005558], [.001475, .032879, 1.365151]]
+def alike(got, want): return all(abs(g - min(max(w, 0), 1) * 255) <= 1.01 for g, w in zip(got, want))
+for r in ['gl'] + ['metal'] * (sys.platform == 'darwin') + ['vulkan'] * (scene('vulkan', 0) is not None):
+    own = scene(r + '-fast', 6)
+    pixel = lambda b, x, y: tuple(b[54 + (y * 640 + x) * 4 + k] for k in (2, 1, 0))
+    spots = [(x, y) for y in (100, 240, 380) for x in (100, 101, 102, 320, 321, 322, 500, 501, 502)] if own else []
+    flat = {pixel(own, *q) for q in spots}
+    def right(want, *how):
+        got = scene(r + '-fast', 6, *how)
+        return got is not None and all(alike(pixel(got, *q), want(pixel(own, *q), q[0])) for q in spots)
+    fix = lambda **v: [w for k, x in v.items() for w in ('--set', f'Graphics.ColorCorrection.{k}={x}')]
+    report('corrected colours, ' + r, len(flat) == 2 and right(lambda c, x: corrected(c, american, 0, 2.35), *fix(CorrectColorSpace=True))
+           and right(lambda c, x: corrected(c, None, 1, 'srgb'), *fix(CorrectGamma=True)) and right(lambda c, x: corrected(c, japanese, 1, 2.4), *fix(CorrectColorSpace=True, GameColorSpace=1, CorrectGamma=True, SDRDisplayGammaSRGB=False, SDRDisplayCustomGamma=2.4)), 'as Dolphin does')
+    smooth = scene(r + '-fast', 6, '--effect', 'fxaa')
+    changed = sum(own[k:k + 3] != smooth[k:k + 3] for k in range(54, len(own), 4)) if own and smooth else 0
+    grey = lambda c, x: [sum(c) / 765] * 3
+    brown = lambda c, x: [(.222 * c[0] + .707 * c[1] + .071 * c[2]) / 255 * k for k in (1, .75, .5)]
+    report('effects, ' + r, len(flat) == 2 and right(grey, '--effect', 'grey') and right(brown, '--effect', 'sepia') and right(television, '--effect', 'tv') and 0 < changed < 9000, f'as Dolphin\'s; smoothing changes {changed} pixels')
+
 # Textures from files. What is dumped has to be what Dolphin dumps: names and texels. Put back as it is, that changes
 # nothing; packs of one colour show that PNG and the compressed kinds are read alike, by the GPU and by us.
 def png(w, h, texels):

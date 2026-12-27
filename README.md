@@ -84,6 +84,10 @@ instead of stretching it. It has the faults it has in Dolphin: things may be mis
 from a copy of its own picture is narrowed twice, such as the sun in Twilight Princess. The apps have both in their
 graphics settings.
 
+`--effect fxaa|tv|grey|sepia` changes the finished picture with one of Dolphin's shaders: smoother edges, an old television,
+greys or browns. The graphics settings also have Dolphin's corrections of colours and gamma; on the command line these are
+`--set Graphics.ColorCorrection.CorrectGamma=True` and so on. They work with every GPU renderer.
+
 Texture packs made for Dolphin work with every GPU renderer: PNG, and DDS with BC1, 2, 3 or 7. Put them in
 `Load/Textures/<game code>` beside the saves, or on Android in `Android/data/org.dolphinblood/files/Load/Textures`, and switch them
 on in the graphics settings. What can't be read is named in the log. Another switch writes the game's own textures to

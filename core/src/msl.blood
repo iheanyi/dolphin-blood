@@ -158,7 +158,7 @@ fn mtl_small_text(k: u32) -> std.bytes.Bytes {
     b.push_str(MSL_NAMES)
     b.push_str(MSL_COVER)
     let efb = k < MTP_COPY
-    b.push_str("struct Pixel{${if efb { "pixel s0;device const uint* words;" } else { "sampler2D s0,s1;" }}ivec4 a,b;vec4 c,gl_FragCoord,o;float gl_FragDepth;\nvoid go(){ivec2 p=ivec2(gl_FragCoord.xy);\n")
+    b.push_str("struct Pixel{${if efb { "pixel s0;device const uint* words;" } else { "sampler2D s0,s1;" }}ivec4 a,b;vec4 c,gl_FragCoord,o;float gl_FragDepth;\n${if k == MTP_NICE { GLQ_TEXT } else { "" }}void go(){ivec2 p=ivec2(gl_FragCoord.xy);\n")
     b.push_str(match k {
         // The arrays keep 24 bits for each pixel: a.x is the scale and a.y whether that is 6 bits a channel.
         MTP_LOAD => "p/=a.x;uint v=words[p.y*640+p.x];o=vec4(v>>16&255,v>>8&255,v&255,255)/255.0;\nif(a.y==1){uvec4 w=uvec4(v>>18,v>>12,v>>6,v)&63;o=vec4(w<<2|w>>4)/255.0;}gl_FragDepth=float(words[640*528+p.y*640+p.x]&0xFFFFFF)/16777216.0;",
@@ -167,6 +167,7 @@ fn mtl_small_text(k: u32) -> std.bytes.Bytes {
         MTP_COPY => gl_small(GLS_COPY),
         MTP_SCREEN => gl_small(GLS_SCREEN),
         MTP_SHOW => gl_small(GLS_SHOW),
+        MTP_NICE => gl_small(GLS_NICE),
         _ => gl_small(GLS_YUYV),
     })
     b.push_str("}};\n")

@@ -102,9 +102,10 @@ const MTP_COPY: u32 = 24
 const MTP_SCREEN: u32 = 25
 const MTP_SHOW: u32 = 26
 const MTP_YUYV: u32 = 27
-const MTP_FETCH: u32 = 28
-const MTP_GRAB: u32 = 29
-const MTP_BOX: u32 = 30
+const MTP_NICE: u32 = 28
+const MTP_FETCH: u32 = 29
+const MTP_GRAB: u32 = 30
+const MTP_BOX: u32 = 31
 
 /// An object of Objective-C. Metal's are kept as plain numbers in the block and turned into this to be called.
 @derive(Copy) @repr(transparent) pub struct MtlId { priv raw: u64 }
@@ -1026,7 +1027,7 @@ fn mtl_show_start(g: u64, w: i32, h: i32) -> i32 needs { std.Unsafe, Pool } {
 }
 /// Shows a texture in lines `top` to `bottom` of a picture of `of` lines.
 @overflow(wrap)
-fn mtl_show_part(m: u64, k: u32, texture: u64, top: i32, bottom: i32, of: i32) needs { std.Unsafe, Pool } {
+fn mtl_show_part(m: u64, k: u32, texture: u64, top: i32, bottom: i32, of: i32, how: GlNice) needs { std.Unsafe, Pool } {
     let e = mtl_at(m, MT_SHOWING)
     let v = m + MT_VIEW
     let h = ld32(v + 12).to_i32()
@@ -1035,18 +1036,18 @@ fn mtl_show_part(m: u64, k: u32, texture: u64, top: i32, bottom: i32, of: i32) n
     if y1 <= y0 || ld32(v + 8) == 0 { return }
     let y = ld32(v + 4).to_i32() + y0
     Pool.mtl_set_scissor(e, MtlRect { x: ld32(v).to_u64(), y: y.to_u64(), w: ld32(v + 8).to_u64(), h: (y1 - y0).to_u64() })
-    Pool.mtl_set_pipeline(e, mtl_small(m, k))
+    Pool.mtl_set_pipeline(e, mtl_small(m, if how.on { MTP_NICE } else { k }))
     Pool.mtl_fragment_texture(e, texture, 0)
     // The part may reach below the picture, which must not squeeze it.
     let whole = (h * bottom / of - y0).to_f32()
-    Pool.mtl_fragment_bytes(e, mtl_floats([0; 8], [ld32(v).to_f32(), y.to_f32(), ld32(v + 8).to_f32(), whole]), 48, 2)
+    Pool.mtl_fragment_bytes(e, mtl_floats([how.a[0], how.a[1], how.a[2], how.a[3], how.b[0], how.b[1], how.b[2], how.b[3]], [ld32(v).to_f32(), y.to_f32(), ld32(v + 8).to_f32(), whole]), 48, 2)
     Pool.mtl_draw(e, 3, 0, 3)
 }
 fn mtl_show(g: u64, n: u32, top: i32, bottom: i32, of: i32) needs { std.Unsafe, Pool } {
     let m = ld64(g + GL_METAL)
     let i = m + MT_IMAGES + n.to_u64() * 32
     st64(i + 24, ld64(m + MT_NOW))
-    mtl_show_part(m, MTP_SHOW, ld64(i), top, bottom, of)
+    mtl_show_part(m, MTP_SHOW, ld64(i), top, bottom, of, gl_nice_for(g, ld32(i + 8), ld32(i + 12), top, bottom, of, 0))
 }
 /// Shows a picture from memory. As `gl_show_memory`.
 fn mtl_show_memory(g: u64, at: u64, w: u32, h: u32, stride: u32, rgba: u32) needs { std.Unsafe, Pool } {
@@ -1056,7 +1057,7 @@ fn mtl_show_memory(g: u64, at: u64, w: u32, h: u32, stride: u32, rgba: u32) need
     let t = mtl_size_image(m, n, wide, h, 0, MTL_READ, MTL_SHARED)
     Pool.mtl_replace(mtl_id(t), MtlArea { x: 0, y: 0, z: 0, w: wide.to_u64(), h: h.to_u64(), d: 1 }, 0, at, stride.to_u64())
     st64(m + MT_IMAGES + n.to_u64() * 32 + 24, ld64(m + MT_NOW))
-    mtl_show_part(m, if rgba != 0 { MTP_SHOW } else { MTP_YUYV }, t, 0, 1, 1)
+    mtl_show_part(m, if rgba != 0 { MTP_SHOW } else { MTP_YUYV }, t, 0, 1, 1, gl_nice_for(g, w, h, 0, 1, 1, if rgba != 0 { GLQ_NEVER } else { 2 }))
 }
 /// Ends the pass on the picture. False if there is none.
 fn mtl_show_done(m: u64) -> bool needs { std.Unsafe, Pool } {

@@ -1151,6 +1151,16 @@ fn vk_play_show(v: u64, t: u64, o: u64) needs { std.Unsafe, Pool } {
     let y1 = ld32(a + 12) * ld32(o + 8) / ld32(o + 12)
     let lines = ld32(o + 16)
     let x = ld32(a).to_f32()
+    if ld32(o + 24) != 0 {
+        // Its own size, or that of the YUYV texels.
+        let shape = ld32(vk_image_at(v, ld32(o).to_u64()) + VKE_SHAPE)
+        let w = if lines != 0 { ld32(o + 20) } else { shape & 0xFFFF }
+        let h = if lines != 0 { lines } else { shape >> 16 }
+        let all = h * ld32(o + 12) / std.num.max(ld32(o + 8) - ld32(o + 4), 1)
+        vk_say_push(v, [gl_nice_lines(all) << 2 | (if lines != 0 { 2 } else { 0 }), ld32(o + 28), w, h, ld32(o + 32), ld32(o + 36), ld32(o + 40), ld32(o + 44), x.to_bits(), (ld32(a + 4) + y0).to_f32().to_bits(), ld32(a + 8).to_f32().to_bits(), (y1 - y0).to_f32().to_bits()])
+        vk_flat_draw(v, t, ld32(o + 24) - 1, ld32(o).to_u64(), if lines != 0 { 1 << 31 } else { 0x30 }, 0, ld32(a).to_i32(), (ld32(a + 4) + y0).to_i32(), ld32(a + 8).to_i32(), (y1 - y0).to_i32())
+        return
+    }
     vk_say_push(v, [0, 0, ld32(o + 20), lines, 0, 0, 0, 0, x.to_bits(), (ld32(a + 4) + y0).to_f32().to_bits(), ld32(a + 8).to_f32().to_bits(), (y1 - y0).to_f32().to_bits()])
     let k: u64 = if lines != 0 { 1 } else { 0 }
     let pipe = if ld32(r + VKR_SHOWING) == 1 { ld32(r + VKR_SHOW + k * 4) } else { 6 + k.to_u32() }
