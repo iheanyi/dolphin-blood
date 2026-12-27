@@ -590,7 +590,7 @@ fn mtl_program(g: u64, k: u64) -> u32 needs { std.Unsafe, Pool } {
         }
     }
     blit(m + MT_KEYS + (n - 1).to_u64() * GLK_WORDS * 4, k, GLK_WORDS.to_u32() * 4)
-    if mtl_handed(g, m + MT_FUNCS + (n - 1).to_u64() * 16) { return n }
+    if ub_handed(g, m + MT_FUNCS + (n - 1).to_u64() * 16) { return n }
     let text = mtl_vertex(k)
     text.push_bytes(gl_fragment(k).view_of())
     if mtl_compile(m, text.view_of(), m + MT_FUNCS + (n - 1).to_u64() * 16) { n } else { 0 }

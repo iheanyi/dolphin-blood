@@ -75,6 +75,8 @@ namespace gekko
 /// The program for key `k`.
 fn mtl_via_program(g: u64, k: u64) -> u32 needs { std.Unsafe, Pool } {
     if std.os.target() is .MacOs { if mtl_on(g) { return mtl_program(g, k) } }
+    let made = ub_handed_gl(g)
+    if made != 0 { return made }
     glx_program(g, gl_vertex(k), gl_fragment(k))
 }
 fn mtl_via_compare(g: u64, color: u64, depth: u64, six: u32, x: i32, y: i32, w: i32, h: i32, note: u32, about: u64) needs { std.Unsafe, Pool } {

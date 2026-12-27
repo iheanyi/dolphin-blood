@@ -214,6 +214,7 @@ fn ub_general(g: u64, u: u64, k: u64, n: u64, id: u32) -> u32 needs { std.Unsafe
         if (caps & GLC_FETCH) != 0 { gl_put(n, GLR_MASK, 3) }
         // And always takes both colours. One the vertices don't have, it ignores.
         gl_put(n, GLR_LAYOUT, gl_get(n, GLR_LAYOUT) & ~15u32 | 2)
+        if (caps & (GLC_FETCH | GLC_DUAL)) == GLC_DUAL { ub_fold(n) }
     }
     let s = u + UB_STATIC
     ub_static(s, caps, gl_get(k, GLK_GEN) & 15, gl_get(k, GLK_FLAGS))
@@ -234,6 +235,15 @@ fn ub_general(g: u64, u: u64, k: u64, n: u64, id: u32) -> u32 needs { std.Unsafe
         ub_poll(g)
     }
     if ld64(j) == UBS_READY { ld32(j + UBJ_PROG) } else { ub_now(g, u, s, own) }
+}
+/// Gives record `n` the one state in which a program with two colours can do most kinds of blending, none at all
+/// and what isn't to be written, because drivers make a program anew for each state.
+fn ub_fold(n: u64) needs { std.Unsafe } {
+    if gl_get(n, GLR_LOGIC) != 0 || gl_get(n, GLR_ALPHA) != 0 { return }
+    if gl_get(n, GLR_BLEND) != 0 && (gl_get(n, GLR_EQ) != 0x8006 || gl_get(n, GLR_SRC) != 1 || gl_get(n, GLR_DST) != 0x88F9) { return }
+    gl_blend(n, 0x8006, 1, 0x88F9)
+    gl_put(n, GLR_DSTA, 0x8589)
+    gl_put(n, GLR_MASK, 3)
 }
 /// Writes to `s` the key of the general program for `ntex` coordinates and what matters of a key's `flags`.
 @overflow(wrap)
