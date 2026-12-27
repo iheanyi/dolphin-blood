@@ -49,16 +49,18 @@ pub fn gl_option(name: str, value: str) -> Option<(u32, u32)> {
 }
 pub const GL_OPTIONS: str = "[--filter game|nearest|linear] [--anisotropy 1|2|4|8|16] [--aspect 4:3|auto|16:9|stretch] [--widescreen-hack on|off]"
 
-/// How a unit filters, as in the key: the game's `mode` register changed by the settings. `can` is whether
-/// the hardware does the filtering. From `GetSamplerState` in Dolphin's TextureCacheBase.cpp.
+/// How unit `u` filters, as in the key: as the game says, changed by the settings where the game bears it. `can`
+/// is whether the hardware does the filtering. From `GetSamplerState` in Dolphin's TextureCacheBase.cpp.
 @overflow(wrap)
-fn gl_filter(g: u64, mode: u32, can: bool) -> u32 needs { std.Unsafe } {
+fn gl_filter(c: Cpu, g: u64, u: u64, can: bool) -> u32 needs { std.Unsafe } {
+    let mode = ld32(u + T_MODE)
     let near = mode >> 4 & 1
     let far = mode >> 7 & 1
     let mip = mode >> 5 & 3
     // What the game never filters is mostly text and signs, which would end up beside their pixels.
-    let sharp = can && (near | far) != 0 && gl_sharp(g) != 0
-    let way = if sharp { 2 } else { gl_setting(g, GLS_FILTER) }
+    // Nor may levels that are different pictures be taken from farther away.
+    let sharp = can && (near | far) != 0 && gl_sharp(g) != 0 && !(mip != 0 && pg_owns_mips(u))
+    let way = if sharp { 2 } else if pg_on(c, PG_FILTER) { gl_setting(g, GLS_FILTER) } else { 0 }
     if way != 0 {
         near = way - 1
         far = near

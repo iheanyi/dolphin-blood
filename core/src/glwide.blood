@@ -17,10 +17,10 @@ const GLW_STRETCH: u32 = 3
 @overflow(wrap)
 fn gl_wide_count(c: Cpu, g: u64, prim: u32, n: u32) needs { std.Unsafe } {
     let ratio = std.f32.abs(xff(c, 0x1022) / xff(c, 0x1020) / (xff(c, 0x101A) / xff(c, 0x101B)))
-    // PAL and NTSC stray from square pixels by 9%, one to each side.
-    let slop = 0.11f32
-    let wide = std.f32.abs(ratio - 4.0f32 / 3.0f32) < slop
-    if !wide && !(std.f32.abs(ratio - 1.0f32) < slop) { return }
+    // Usually 1, 4/3 and 0.11: PAL and NTSC stray from square pixels by 9%, one to each side.
+    let slop = pg_get(c, PG_WIDE_SLOP).to_f32() / 1000.0f32
+    let wide = std.f32.abs(ratio - pg_get(c, PG_WIDE_WIDE).to_f32() / 1000.0f32) < slop
+    if !wide && !(std.f32.abs(ratio - pg_get(c, PG_WIDE_STANDARD).to_f32() / 1000.0f32) < slop) { return }
     let corners = match prim {
         0 | 1 => n / 4 * 6,
         2 => n / 3 * 3,
@@ -40,7 +40,8 @@ fn gl_wide_count(c: Cpu, g: u64, prim: u32, n: u32) needs { std.Unsafe } {
 fn gl_wide_frame(c: Cpu, g: u64) needs { std.Unsafe } {
     let aspect = gl_setting(g, GLS_ASPECT)
     let hack = gl_setting(g, GLS_WIDE) != 0
-    if gl_wide_asked(g) {
+    let known = pg_get(c, PG_ASPECT)
+    if known != 0 { st32(g + GL_IS_WIDE, if known == 1 { 1 } else { 0 }) } else if gl_wide_asked(g) {
         let n = [ld32(g + GL_SEEN), ld32(g + GL_SEEN + 4), ld32(g + GL_SEEN + 8), ld32(g + GL_SEEN + 12)]
         // A game seldom changes its shape, so it takes a clear majority.
         let flat_wide = n[3] > n[2] * 3
@@ -82,6 +83,12 @@ fn gl_wide_frame(c: Cpu, g: u64) needs { std.Unsafe } {
 fn gl_widen(c: Cpu) -> (f32, f32) needs { std.Unsafe } {
     let g = get64(c, GL_AT)
     if g == 0 { (1.0f32, 1.0f32) } else { (ldf(g + GL_WIDE_W), ldf(g + GL_WIDE_H)) }
+}
+
+/// The shape of the picture for whoever makes the window fit it: as GL_SHAPE, 0 for 4:3, less for all of the screen.
+pub fn gl_shape(c: Cpu) -> f32 needs { std.Unsafe } {
+    let g = get64(c, GL_AT)
+    if g == 0 { 0.0f32 } else { ldf(g + GL_SHAPE) }
 }
 
 /// Size of the picture in a window of `w` by `h` pixels, for GL_SHAPE's number.

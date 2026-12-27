@@ -72,10 +72,14 @@ fn pg_image(c: Cpu, u: u64, at: u64) needs { std.Unsafe } {
     let levels = (ld32(u + T_LODS) >> 8 & 255) + 15 >> 4
     st32(at + PG_OWN_MIPS, if mips && pg_own_mips(at, ld32(u + T_W), ld32(u + T_H), levels) { 1 } else { 0 })
 }
+/// Whether the levels of unit `t`'s image are different pictures, not smaller ones.
+fn pg_owns_mips(t: u64) -> bool needs { std.Unsafe } {
+    let at = ld64(t + T_PIX)
+    at != 0 && at != NONE.to_u64() && ld32(at + PG_OWN_MIPS) != 0
+}
 /// What to add to the level of detail of unit `t` at `scale`, in sixteenths.
 fn pg_lod(t: u64, scale: u32) -> u32 needs { std.Unsafe } {
-    let at = ld64(t + T_PIX)
-    if scale == 1 || at == 0 || at == NONE.to_u64() || ld32(at + PG_OWN_MIPS) == 0 { return 0 }
+    if scale == 1 || !pg_owns_mips(t) { return 0 }
     // log2, whose fraction Dolphin has in more digits than the console's levels do
     [0u32, 0, 16, 25, 32, 37, 41, 44, 48, 50, 53, 55, 57][std.num.min(scale, 12).to_u64()]
 }

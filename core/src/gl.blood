@@ -294,7 +294,7 @@ fn gl_key(c: Cpu, k: u64) needs { std.Unsafe } {
         // Hardware can only do sizes and wraps that it agrees with the console about.
         let odd = odd_w && ((m & 3) == 1 || (m & 3) == 2) || odd_h && ((m >> 2 & 3) == 1 || (m >> 2 & 3) == 2) || (odd_w || odd_h) && mip != 0
         let fast = ld32(g + GL_FAST) != 0 && !odd && pg_on(c, PG_FAST_SAMPLING) || kept
-        gl_put(k, GLK_UNIT + i.to_u64(), m & 15 | (m >> 8 & 1) << 8 | gl_filter(g, m, fast) | (if fast { 0x1200 } else { 0x1000 }))
+        gl_put(k, GLK_UNIT + i.to_u64(), m & 15 | (m >> 8 & 1) << 8 | gl_filter(c, g, u, fast) | (if fast { 0x1200 } else { 0x1000 }))
     }
 }
 
