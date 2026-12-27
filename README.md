@@ -43,15 +43,17 @@ It is not a complete port of Dolphin: Dolphin is about 500,000 lines and this is
 
 ## Speed
 
-CPU time against Dolphin's C++ on an M1 Max: Metroid Prime, as fast as each can go, both drawing with Metal
-(`metal-fast` at 1x here, one core for Dolphin). The Mac was busy, so take these as approximate.
+CPU time of all threads against Dolphin's C++ on an M1 Max, as fast as each can go, both drawing with Metal
+(`metal-fast` at 1x here, one core for Dolphin), run by turns. The first row is from an older version of this port
+on a busier Mac. Vulkan on a phone hasn't been measured.
 
 | Part of the game | Dolphin | This port |
 |---|---|---|
-| Logos and title, first 20 s (median of 5) | 3.3 s | 2.5 s |
-| Space cutscene, 50 s of 3D (median of 3) | 24.5 s | 42.8 s |
+| Metroid Prime, logos and title, first 20 s (median of 5) | 3.3 s | 2.5 s |
+| Metroid Prime, space cutscene, 50 s of 3D (median of 4) | 21.8 s | 20.7 s |
+| Twilight Princess, opening ride, 50 s of 3D (median of 4) | 6.6 s | 9.2 s |
 
-Idle loops are skipped when one lap provably changes nothing. In 3D most of the time goes to vertices.
+Idle loops are skipped when one lap provably changes nothing. In 3D most of the time goes to the game's own translated code.
 
 ## Build
 
