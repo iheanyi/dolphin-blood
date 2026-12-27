@@ -287,6 +287,9 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
                 text.setTextSize(17);
                 text.setGravity(Gravity.CENTER_VERTICAL);
                 text.setPadding(Math.round(12 * dp), 0, 0, 0);
+                // The layout's own text is grey, which should only mean that there is nothing in a slot.
+                text.setTextColor(i < slots.length && !slots[i][0].equals("1") ? 0x80FFFFFF : 0xFFFFFFFF);
+                ((LinearLayout) v).setGravity(Gravity.CENTER_VERTICAL);
                 return v;
             }
         };

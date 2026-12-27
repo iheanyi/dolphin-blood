@@ -15,9 +15,11 @@ static void uart(const char *s) {
   EXI[0] = 0;
 }
 static u32 count;
-static void say(u32 v) {
+// Depths have the top bit of their number set, as they may be a step off where the hardware makes them.
+static void say(int depth, u32 v) {
   char b[24] = "BENCH d";
-  for (int k = 0; k < 4; k++) b[7 + k] = "0123456789abcdef"[count >> (12 - k * 4) & 15];
+  u32 n = count | depth << 15;
+  for (int k = 0; k < 4; k++) b[7 + k] = "0123456789abcdef"[n >> (12 - k * 4) & 15];
   b[11] = ' ';
   for (int k = 0; k < 8; k++) b[12 + k] = "0123456789abcdef"[v >> (28 - k * 4) & 15];
   count++;
@@ -69,8 +71,7 @@ int main(void) {
   uart("BENCH start");
   int six = 1, wx = 0, wy = 0; // where the processor last wrote
   for (int k = 0; k < 256; k++) {
-    u32 h = 2166136261u;
-    // Four pictures an answer. Reads keep to a few squares, others in every sixteenth answer.
+    // Reads keep to a few squares, others after every 64 pictures.
     for (int p = 0; p < 4; p++) {
       int left = 40 + k / 16 % 8 * 64, top = 40 + k / 16 / 8 * 192;
       for (int n = 4 + below(12); n--;) {
@@ -103,14 +104,14 @@ int main(void) {
           drain(below(3));
           for (int q = 1 + below(3); q--;) {
             int again = below(2) && wx >= left && wx < left + 56 && wy >= top && wy < top + 56, rx = left + below(56), ry = top + below(56);
-            h = (h ^ *pixel(again ? wx : rx, again ? wy : ry, below(2))) * 16777619;
+            int depth = below(2);
+            say(depth, *pixel(again ? wx : rx, again ? wy : ry, depth));
           }
         }
       }
       GX_CopyDisp(fb, below(8) ? GX_TRUE : GX_FALSE);
       if (below(2)) GX_DrawDone();
     }
-    say(h);
   }
   uart("BENCH end");
   *(vu32 *)0xCC003024 = 0;

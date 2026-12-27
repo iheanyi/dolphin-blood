@@ -30,7 +30,7 @@ def pages(b):
         k += 1; n += 1
     return out
 # HOST_PARTS in save.blood: addresses in this run of the app.
-HOST = [(0x318, 8), (0x330, 24), (0x368, 0x90), (0x13A40, 8), (0x14500, 16), (0x14600, 16), (0x1F000, 8), (0x29C98, 8), (0x29CA8, 8)]
+HOST = [(0x318, 8), (0x330, 24), (0x368, 0x90), (0x13A40, 8), (0x14500, 16), (0x14600, 16), (0x1DFF8, 8), (0x1F000, 8), (0x29C98, 8), (0x29CA8, 8)]
 def differ(x, y, runs=False):
     """Where two states differ, but for the marks that loading one leaves to have things made anew from memory: translated code,
     vertex plans, the rasteriser's registers and what was overwritten when; and for two `runs`, host addresses."""
