@@ -15,7 +15,6 @@ extern service Front {
     fn window_moved() -> i32 = "front_window_moved";
     /// The picture's width over its height: 0 is 4:3, less all of the screen.
     fn shape(across: f32) = "front_shape";
-    fn sound(source: u32, frames: u64, n: u32, rate: u32) = "front_sound";
     fn pace(ns: u64) -> i32 = "front_pace";
     fn say(text: [u8]) = "front_say";
     /// The file, already open, of the disc to change to.
@@ -36,7 +35,7 @@ extern service Front {
 @export("gekko_run")
 pub fn run(path: [u8], saves: [u8], name: [u8]) -> i32 {
     provide { std.Unsafe } {
-        provide { gekko.Host, gekko.Code, gekko.Sym, gekko.Pool, gekko.PoolSym, Front } {
+        provide { gekko.Host, gekko.Code, gekko.Sym, gekko.Pool, gekko.PoolSym, Front, AuDevice, AuSym } {
             return play(std.text.from_utf8_lossy(path), std.text.from_utf8_lossy(saves), std.text.from_utf8_lossy(name))
         }
     }
@@ -87,21 +86,7 @@ fn game_text(path: str) -> str needs { std.Unsafe, gekko.Host } {
     gekko.pg_text(id, if playing.starts_with(id) { (std.num.parse_u64(playing[6..]) ?? 0).to_u32() } else { 0 })
 }
 
-struct Heard { count: u32 }
-
-/// Hands over the frames a sound ring gained.
-@overflow(wrap)
-fn feed(mut h: Heard, source: u32, ring: u64, total: u32, rate: u32) needs { std.Unsafe, Front } {
-    let n = total - h.count
-    let from = h.count % gekko.A_CAP
-    h.count = total
-    if n == 0 || n > gekko.A_CAP { return }
-    let first = std.num.min(n, gekko.A_CAP - from)
-    Front.sound(source, ring + from.to_u64() * 4, first, rate)
-    if n > first { Front.sound(source, ring, n - first, rate) }
-}
-
-fn play(path: str, saves: str, name: str) -> i32 needs { std.Unsafe, gekko.Host, gekko.Code, gekko.Sym, gekko.Pool, gekko.PoolSym, Front } {
+fn play(path: str, saves: str, name: str) -> i32 needs { std.Unsafe, gekko.Host, gekko.Code, gekko.Sym, gekko.Pool, gekko.PoolSym, Front, AuDevice, AuSym } {
     let cf = gekko.in_open(saves, "", "")
     let j = try {
         let c = gekko.power_on(gekko.in_number(cf, "Core.FallbackRegion") == 2)?
@@ -143,11 +128,12 @@ fn play(path: str, saves: str, name: str) -> i32 needs { std.Unsafe, gekko.Host,
         } else if !ready { Front.say(std.bytes.of_str("This device's GPU can't be used, so drawing without it")) }
         gekko.ub_start(c, gekko.in_number(cf, "Video_Settings.ShaderCompilationMode").to_u32(), 0, std.bytes.of_str(programs))
     }
+    gekko.gl_folders(c, "$saves/Load/Textures", "$saves/Dump/Textures", name)
     gekko.gl_apply(c, cf)
     if !gekko.gl_alone(c) { gekko.gpu_threads(c, 0) }
     let pads = gekko.Host.zeroed(4096)
-    let speaker = Heard { count: 0 }
-    let disc = Heard { count: 0 }
+    let sound = au_begin()
+    gekko.au_apply(sound.mixer, g.cf)
     let skipped: u32 = 0
     // The loading screen, as on the desktop: the machine starts under it and waits once it has a picture.
     gekko.in_resume(mut g, c)
@@ -157,7 +143,7 @@ fn play(path: str, saves: str, name: str) -> i32 needs { std.Unsafe, gekko.Host,
     let left: u32 = 20
     let early: u64 = 0 // what was asked for meanwhile
     while cover != 0 && left > 0 && !gekko.stopped(c) {
-        early = early | Front.poll(pads)
+        early = early | au_poll(mut sound, pads)
         if (early & gekko.IN_ASK_QUIT) != 0 { break }
         // A menu may be open, but this is soon over.
         early &= ~gekko.IN_ASK_WAIT
@@ -166,7 +152,10 @@ fn play(path: str, saves: str, name: str) -> i32 needs { std.Unsafe, gekko.Host,
             let _ = gekko.app_cheats_run(c, mut cheats)
             gekko.run_jit(mut j, gekko.get(c, gekko.H_FRAMES) + 1)
             ready = gekko.gl_showing(c)
+            au_play(mut sound, c)
         }
+        // The machine waits from then on.
+        if ready { gekko.au_set(sound.mixer, gekko.AU_RUNNING, 0) }
         let n = ((gekko.Host.millis() - from) * 60 / 1000).to_u32()
         if ready && n >= gekko.SPLASH_FRAMES - 20 || n > 600 { left -= 1 }
         gekko.splash_draw(cover, n, left.to_f32() / 20.0f32)
@@ -175,12 +164,13 @@ fn play(path: str, saves: str, name: str) -> i32 needs { std.Unsafe, gekko.Host,
         let _ = Front.pace(16_666_667)
     }
     while !gekko.stopped(c) {
-        let ask = Front.poll(pads) | early
+        let ask = au_poll(mut sound, pads) | early
         early = 0
         if (ask & gekko.IN_ASK_QUIT) != 0 { break }
         if (ask & gekko.IN_ASK_SETTINGS) != 0 {
             g.cf = gekko.in_open(saves, id, "")
             gekko.gl_apply(c, g.cf)
+            gekko.au_apply(sound.mixer, g.cf)
         }
         // States have a picture, which is drawn where the window is.
         let drawn = gekko.gl_alone(c) && (ask & ~gekko.IN_ASK_WAIT) != 0
@@ -202,7 +192,9 @@ fn play(path: str, saves: str, name: str) -> i32 needs { std.Unsafe, gekko.Host,
             unsaved(gekko.pe_cards_close(c))
             continue
         }
-        if !gekko.in_play_runs(mut g) {
+        let runs = gekko.in_play_runs(mut g)
+        gekko.au_follow(sound.mixer, g, runs)
+        if !runs {
             let _ = Front.pace(16_666_667)
             continue
         }
@@ -220,8 +212,7 @@ fn play(path: str, saves: str, name: str) -> i32 needs { std.Unsafe, gekko.Host,
         gekko.log_field(c)
         unsaved(gekko.pe_cards_sync(c))
         if gekko.app_disc_due(c, mut wait) { Front.want_disc(gekko.app_disc_number(c)) }
-        feed(mut speaker, 0, c.st + gekko.A_RING, gekko.get(c, gekko.A_FRAMES), gekko.speaker_rate(c))
-        feed(mut disc, 1, c.st + gekko.D_RING, gekko.get(c, gekko.D_FRAMES), gekko.stream_rate(c))
+        au_play(mut sound, c)
         Front.shape(gekko.gl_shape(c))
         // Pacing says when the machine is behind; a few pictures are then not shown.
         let late = Front.pace(gekko.in_play_pace(g, c)) != 0
@@ -246,6 +237,7 @@ fn play(path: str, saves: str, name: str) -> i32 needs { std.Unsafe, gekko.Host,
     unsaved(gekko.pe_cards_close(c))
     let _ = Front.listen(0, pads, 0)
     let _ = gekko.Host.file_write(std.bytes.of_str("$saves/sram.raw"), gekko.save_sram(c))
+    if sound.stream != 0 { let _ = AuDevice.close(sound.stream) }
     let _ = gekko.vk_close(c)
     0
 }

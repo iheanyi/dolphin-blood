@@ -5,7 +5,7 @@ Package {
     entry: "droid"
     deps: [Dep { name: "gekko", source: .Path { path: "../core" }, allow_ffi: true }]
     ffi: Ffi {
-        symbols: ["front_*", "gekko_*", "JNI_OnLoad", "@indirect"]
+        symbols: ["front_*", "gekko_*", "JNI_OnLoad", "AAudio_*", "AAudioStream*", "au_on_android", "@indirect"]
         common: Link { libs: ["android", "aaudio", "log"], c_sources: ["csrc/front.c"], c_flags: ["-std=gnu11", "-O3"] }
     }
 }

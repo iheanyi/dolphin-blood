@@ -27,3 +27,5 @@ states: raise `SAVE_VERSION` when it changes, and list host addresses in `HOST_P
 
 Sound is high level unless `--dsp lle` is given. References made with the DSP interpreter need that option; `check.py` passes it by default. `guest/hlebuild.sh` builds the high-level sound tests.
 - Start `out/desktop` in tests with `SDL_AUDIO_DRIVER=dummy`, or the owner hears every run.
+
+`guest/speakers.py` checks the mixer without playing anything; `guest/mixer/build.sh` builds Dolphin's own to record its reference.

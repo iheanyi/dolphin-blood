@@ -1,0 +1,380 @@
+/// Texture packs: pictures from files, drawn instead of the game's own, and the game's written to files for whoever
+/// makes such a pack. The names of the files are Dolphin's, and so is where they are looked for, from
+/// HiresTextures.cpp and TextureInfo.cpp. A thread of its own finds, reads and writes the files; until a picture
+/// is with the GPU the game's own is drawn. With GEKKO_TEXTURES=wait drawing waits for them instead, for tests,
+/// and with GEKKO_TEXTURES=unpack the GPU isn't asked to know any blocks.
+namespace gekko
+
+const GL_PACK: u64 = 0x338 // u64 in the hardware renderer's block: address of the one below, or 0
+const GL_BLOCKS: u64 = 0x334 // u32: what blocks this GPU knows, 1 BC1 to BC3 and 2 BC7, and the largest picture << 8
+const GLP_IMAGE: u32 = 4608 // the GPU's number of the first picture, past all others
+const GLP_PICTURES: u32 = 2048
+const GLP_IMAGES: u64 = 6656 // so many numbers there are
+
+const GLP_ASKED: u64 = 0 // u64 questions for the thread, each on a line of its own
+const GLP_DONE: u64 = 0x80 // u64 of those it has dealt with
+const GLP_SAID: u64 = 0x100 // u64 answers of the thread
+const GLP_READ: u64 = 0x180 // u64 of those that were used
+const GLP_HELD: u64 = 0x200 // u64 bytes of pictures read, and of those let go of again
+const GLP_FREED: u64 = 0x280
+const GLP_WANT: u64 = 0x300 // u64: 1 draw pictures from files, 2 write the game's, 4 read all of them early
+const GLP_CAN: u64 = 0x308 // u32: as GL_BLOCKS
+const GLP_WAITS: u64 = 0x30C // u32: drawing waits
+const GLP_FIELD: u64 = 0x310 // u32: copies to the screen
+const GLP_LEVEL: u64 = 0x314 // u32: how much of the answer being used is with the GPU: levels, and rows of the next
+const GLP_ROW: u64 = 0x318
+const GLP_NOW: u64 = 0x31C // u32: the picture it goes to + 1
+const GLP_COUNT: u64 = 0x320 // u32: names
+const GLP_USED: u64 = 0x328 // u64 bytes of the pictures the GPU has, and how many it may
+const GLP_ROOM: u64 = 0x330
+const GLP_SET: u64 = 0x338 // u64: what the settings last said, as GLP_WANT, and 8
+const GLP_FROM: u64 = 0x400 // the folder with the packs, one for what is written, and the game; each ends with a 0
+const GLP_TO: u64 = 0x800
+const GLP_GAME: u64 = 0xC00
+const GLP_LINK: u64 = 0x1000 // u32 for each place of the texture cache: its name + 1
+const GLP_LIST: u64 = 0x5000 // pictures of 32 bytes: name + 1, width, height, further levels | kind << 8, bytes u64, field last used, and unused
+const GLP_ASK: u64 = 0x2_0000 // questions of 64 bytes: as a name, but for the last three: 1 find it and 2 write it, texels, and their bytes
+const GLP_SAY: u64 = 0x3_0000 // answers of 64 bytes: name, key u64 at 8, as a picture from 16, texels u64 at 40, whether levels differ; no texels if there is no file
+const GLP_NAMES: u64 = 0x4_0000 // of 64 bytes, see GLN_
+const GLP_SIZE: u64 = 0x24_0000
+const GLP_RING: u64 = 1024
+const GLP_MOST: u32 = 32768 // names
+const GLP_PIECE: u64 = 0x40_0000 // bytes handed to the GPU at once, and in one field
+const GLP_SHARE: u64 = 0x100_0000
+
+const GLN_KEY: u64 = 0 // u64 hash of the next four
+const GLN_TEXELS: u64 = 8 // u64 hash of the texels, and of the colours they use
+const GLN_COLORS: u64 = 16
+const GLN_SHAPE: u64 = 24 // u32 width | height << 16
+const GLN_SORT: u64 = 28 // u32 format | mipmaps << 8 | has colours << 9
+const GLN_STATE: u64 = 32 // u32: 0 unknown, 1 asked for, 2 no file, 3 the GPU has it
+const GLN_PICTURE: u64 = 36 // u32
+const GLN_OWN: u64 = 40 // u32: its levels are different pictures
+const GLN_WROTE: u64 = 44 // u32: was given to be written
+const GLN_WHAT: u64 = 40 // in a question
+const GLN_AT: u64 = 48
+const GLN_BYTES: u64 = 56
+
+// ---- Asking ---------------------------------------------------------------------------------------
+
+/// Where files are looked for and written: folders as Dolphin's Load/Textures and Dump/Textures. `file` is what runs,
+/// whose name stands in for a program's missing ID. Before `gl_apply`.
+pub fn gl_folders(c: Cpu, from: str, to: str, file: str) needs { std.Unsafe, Host } {
+    let g = get64(c, GL_AT)
+    // When comparing, everything has to be the console's.
+    if g == 0 || ld32(g + GL_CHECK) != 0 || from.len > 1000 || to.len > 1000 || file.len > 1000 { return }
+    let o = Host.zeroed(GLP_SIZE)
+    if o == 0 { return }
+    Host.copy_in(o + GLP_FROM, std.bytes.of_str(from))
+    Host.copy_in(o + GLP_TO, std.bytes.of_str(to))
+    Host.copy_in(o + GLP_GAME, std.bytes.of_str(if has_disc(c) { rt_game_id(c) } else { "ID-${glp_base(file)}" }))
+    st64(g + GL_PACK, o)
+}
+
+/// Does what the settings now say. Packs are on unless switched off, unlike in Dolphin, so a game without one must not
+/// have its textures looked at: files are looked for here, each time the setting changes.
+@overflow(wrap)
+fn glp_set(c: Cpu, set: u64) needs { std.Unsafe, Host, Pool, PoolSym } {
+    let g = get64(c, GL_AT)
+    let o = if g == 0 { 0 } else { ld64(g + GL_PACK) }
+    if o == 0 || ld64(o + GLP_SET) == set | 8 { return }
+    st64(o + GLP_SET, set | 8)
+    let none = (set & 1) == 0 || glp_dirs(glx_text(o + GLP_FROM), glx_text(o + GLP_GAME), true).len() == 0
+    let want = if none { set & 2 } else { set }
+    if ld64(o + GLP_WANT) == want { return }
+    if ld64(o + GLP_ROOM) == 0 {
+        // A quarter of the memory there is, but phones soon end large apps.
+        let mac = std.os.target() is .MacOs
+        st64(o + GLP_ROOM, std.num.clamp(Pool.glp_system(if mac { 200 } else { 98 }) * Pool.glp_system(if mac { 29 } else { 39 }) / 4, 0x1000_0000, if mac { 0xC000_0000 } else { 0x2000_0000 }).to_u64())
+        let how = glx_env(c"GEKKO_TEXTURES") ?? ""
+        st32(o + GLP_CAN, if how == "unpack" { ld32(g + GL_BLOCKS) & ~255u32 } else { ld32(g + GL_BLOCKS) })
+        st32(o + GLP_WAITS, if how != "" { 1 } else { 0 })
+        if Pool.start(std.ffi.CFn.raw(PoolSym.glp_work()), o, 0, 1) == 0 {
+            st64(g + GL_PACK, 0)
+            return
+        }
+    }
+    let new = want & ~ld64(o + GLP_WANT)
+    Pool.store(o + GLP_WANT, want)
+    if (want & 1) == 0 { for k in 0..GLP_PICTURES { glp_drop(g, o, k) } }
+    if (new & 3) != 0 {
+        // The images the cache has never got a name.
+        gpu_wait(c)
+        let cache = get64(c, G_CACHE)
+        for k in 0..C_WAYS { st64(cache + C_SETS + k * 64 + 40, 0) }
+        st64(cache + C_NEXT, C_DATA)
+        put(c, R_DIRTY, 1)
+        if glp_ask(o) is .Some(_) { glp_asked(o) }
+    }
+    gx_dirty(c)
+}
+
+/// Room for a question, if there is any.
+@overflow(wrap)
+fn glp_ask(o: u64) -> Option<u64> needs { std.Unsafe, Pool } {
+    let n = ld64(o + GLP_ASKED)
+    if n - Pool.load(o + GLP_DONE) == GLP_RING { return .None }
+    let q = o + GLP_ASK + n % GLP_RING * 64
+    for k in 0..8u64 { st64(q + k * 8, 0) }
+    .Some(q)
+}
+fn glp_asked(o: u64) needs { std.Unsafe, Pool } { Pool.post(o + GLP_ASKED, ld64(o + GLP_ASKED) + 1) }
+
+/// The `n` bytes at `p`.
+fn glp_bytes(p: u64, n: u64) -> Vec<u8> needs { std.Unsafe, Pool } {
+    let v: Vec<u8> = Vec.filled(n, 0u8)
+    let _ = Pool.glp_copy_out(mut v, p, n)
+    v
+}
+
+/// Finds the name of the image unit `u` describes, which was just decoded to `at`. From
+/// `TextureInfo::CalculateTextureName`.
+@overflow(wrap)
+fn glp_seen(c: Cpu, g: u64, u: u64, at: u64) needs { std.Unsafe, Pool } {
+    let o = ld64(g + GL_PACK)
+    if o == 0 { return }
+    let want = ld64(o + GLP_WANT)
+    if (want & 3) == 0 { return }
+    let link = o + GLP_LINK + ld32(u + T_IMAGE).to_u64() * 4
+    st32(link, 0)
+    let f = ld32(u + T_FMT)
+    let w = ld32(u + T_W)
+    let h = ld32(u + T_H)
+    let n = image_bytes(f, w, h, 0).to_u64()
+    let src = ld64(u + T_SRC)
+    let tmem = c.st + G_TMEM
+    if src + n > (if src >= tmem && src < tmem + 0x10_0000 { tmem + 0x10_0000 } else { c.mem + RAM_SIZE.to_u64() }) { return }
+    let texels = glp_bytes(src, n)
+    let colors: u64 = 0
+    let paletted = f == 8 || f == 9 || f == 10
+    if paletted {
+        let least: u32 = 0xFFFF
+        let most: u32 = 0
+        let i: u64 = 0
+        while i < n {
+            let v = texels[i].to_u32()
+            // Of a colour's number in two bytes Dolphin only sees the first, so with those it can't tell all apart.
+            let (a, b) = if f == 8 { (v & 15, v >> 4) } else if f == 9 { (v, v) } else { ((v & 63) << 8, (v & 63) << 8) }
+            least = std.num.min(least, std.num.min(a, b))
+            most = std.num.max(most, std.num.max(a, b))
+            i += if f == 10 { 2 } else { 1 }
+        }
+        let lut = ld64(u + T_LUT) + (least * 2).to_u64()
+        let size = ((most + 1 - least) * 2).to_u64()
+        if lut + size > tmem + 0x10_0000 { return }
+        colors = std.hash.xxh64(glp_bytes(lut, size), 0)
+    }
+    let hash = std.hash.xxh64(texels, 0)
+    let mips = (ld32(u + T_MODE) >> 5 & 3) != 0
+    let shape = w + 1 | (h + 1) << 16
+    let sort = f | (if mips { 1 << 8 } else { 0 }) | (if paletted { 1 << 9 } else { 0 })
+    let key = stir(stir(stir(hash, colors), shape.to_u64()), sort.to_u64()) | 1
+    let e = o + GLP_NAMES + key % GLP_MOST.to_u64() * 64
+    while ld64(e) != 0 && ld64(e) != key { e = if e + 64 == o + GLP_SIZE { o + GLP_NAMES } else { e + 64 } }
+    if ld64(e) == 0 {
+        if ld32(o + GLP_COUNT) == GLP_MOST / 4 * 3 {
+            // Full: forget them all. Images in the cache go without until they are decoded again.
+            for k in 0..GLP_PICTURES { glp_drop(g, o, k) }
+            for k in 0..C_WAYS { st32(o + GLP_LINK + k * 4, 0) }
+            for k in 0..GLP_MOST.to_u64() * 8 { st64(o + GLP_NAMES + k * 8, 0) }
+            st32(o + GLP_COUNT, 0)
+            e = o + GLP_NAMES + key % GLP_MOST.to_u64() * 64
+        }
+        st32(o + GLP_COUNT, ld32(o + GLP_COUNT) + 1)
+        st64(e, key)
+        st64(e + GLN_TEXELS, hash)
+        st64(e + GLN_COLORS, colors)
+        st32(e + GLN_SHAPE, shape)
+        st32(e + GLN_SORT, sort)
+    }
+    st32(link, ((e - o - GLP_NAMES) / 64).to_u32() + 1)
+    let write = (want & 2) != 0 && ld32(e + GLN_WROTE) == 0 && ld32(e + GLN_STATE) != 3
+    glp_find(g, o, e, if write { at } else { 0 }, if mips { std.num.min(31 - std.num.max(w + 1, h + 1).leading_zeros(), (ld32(u + T_LODS) >> 8 & 255) + 15 >> 4) } else { 0 }, ld32(at + PG_OWN_MIPS) != 0)
+}
+
+/// Asks for the file of name `e` if that wasn't done, and to write the image decoded to `at` with `more` levels if
+/// that isn't 0.
+@overflow(wrap)
+fn glp_find(g: u64, o: u64, e: u64, at: u64, more: u32, own: bool) needs { std.Unsafe, Pool } {
+    let look = (ld64(o + GLP_WANT) & 1) != 0 && ld32(e + GLN_STATE) == 0
+    if !look && at == 0 { return }
+    let q = match glp_ask(o) {
+        .Some(q) => q,
+        .None => return,
+    }
+    blit(q, e, 32)
+    st32(q + GLN_STATE, ((e - o - GLP_NAMES) / 64).to_u32())
+    st32(q + GLN_WHAT, (if look { 1 } else { 0 }) | (if at != 0 { 2 } else { 0 }) | (if own { 4 } else { 0 }) | more << 8)
+    if at != 0 {
+        let w = ld32(e + GLN_SHAPE) & 0xFFFF
+        let h = ld32(e + GLN_SHAPE) >> 16
+        let n: u64 = 0
+        for l in 0..more + 1 { n += (((w - 1 >> l) + 1) * ((h - 1 >> l) + 1) * 4).to_u64() }
+        let p = Pool.glp_zeroed(n)
+        if p != 0 { let _ = Pool.glx_copy(p, at + ld32(at).to_u64() * 4, n) }
+        st64(q + GLN_AT, p)
+        st64(q + GLN_BYTES, n)
+        st32(e + GLN_WROTE, 1)
+    }
+    if look { st32(e + GLN_STATE, 1) }
+    glp_asked(o)
+    while look && ld32(o + GLP_WAITS) != 0 && ld32(e + GLN_STATE) == 1 {
+        let n = ld64(o + GLP_READ)
+        if Pool.load(o + GLP_SAID) == n { Pool.wait(o + GLP_SAID, n) } else { let _ = glp_use(g, o, 0xFFFF_FFFF_FFFF_FFFF) }
+    }
+}
+
+// ---- Drawing --------------------------------------------------------------------------------------
+
+/// The picture that unit `u` draws instead of the game's, or 0.
+@overflow(wrap)
+fn glp_of(g: u64, u: u64) -> u64 needs { std.Unsafe, Pool } {
+    let o = ld64(g + GL_PACK)
+    if o == 0 || (ld64(o + GLP_WANT) & 1) == 0 || ld32(u + T_IMAGE) >= C_WAYS.to_u32() { return 0 }
+    let n = ld32(o + GLP_LINK + ld32(u + T_IMAGE).to_u64() * 4)
+    if n == 0 { return 0 }
+    let e = o + GLP_NAMES + (n - 1).to_u64() * 64
+    // It may have had to go for others.
+    if ld32(e + GLN_STATE) == 0 { glp_find(g, o, e, 0, 0, false) }
+    if ld32(e + GLN_STATE) != 3 { return 0 }
+    let p = o + GLP_LIST + ld32(e + GLN_PICTURE).to_u64() * 32
+    st32(p + 24, ld32(o + GLP_FIELD))
+    p
+}
+/// The GPU's number of picture `p`.
+@inline(always) @overflow(wrap)
+fn glp_image(g: u64, p: u64) -> u32 needs { std.Unsafe } { GLP_IMAGE + ((p - ld64(g + GL_PACK) - GLP_LIST) / 32).to_u32() }
+@inline(always) fn glp_more(p: u64) -> u32 needs { std.Unsafe } { ld32(p + 12) & 255 }
+/// Whether the levels of picture `p` are different ones, which its file's name says.
+fn glp_owns_mips(g: u64, p: u64) -> bool needs { std.Unsafe } { ld32(ld64(g + GL_PACK) + GLP_NAMES + (ld32(p) - 1).to_u64() * 64 + GLN_OWN) != 0 }
+/// What to add to the level of detail of a unit that draws picture `p` instead of an image of `w` by `h`, in
+/// sixteenths. Levels that are different pictures change where the console's do.
+fn glp_lod(g: u64, p: u64, w: u32, h: u32, mips: bool) -> u32 needs { std.Unsafe } {
+    let times = if mips && glp_owns_mips(g, p) { ld32(g + GL_SCALE).to_f32() } else { std.num.max(ld32(p + 4).to_f32() / w.to_f32(), ld32(p + 8).to_f32() / h.to_f32()) }
+    std.f32.round(std.f32.log2(times) * 16.0f32).to_i32().to_u32()
+}
+
+// ---- Handing pictures to the GPU ------------------------------------------------------------------
+
+/// Goes on with it, once a field.
+@overflow(wrap)
+fn glp_field(c: Cpu, g: u64) needs { std.Unsafe, Pool } {
+    let o = ld64(g + GL_PACK)
+    if o == 0 { return }
+    st32(o + GLP_FIELD, ld32(o + GLP_FIELD) + 1)
+    let left = GLP_SHARE
+    let new = false
+    while left != 0 && Pool.load(o + GLP_SAID) != ld64(o + GLP_READ) {
+        let n = glp_use(g, o, left)
+        new = new || n != 0
+        left -= std.num.min(n, left)
+    }
+    if new { gx_dirty(c) }
+}
+
+/// Uses the next answer: hands up to about `most` bytes to the GPU, and returns how many.
+@overflow(wrap)
+fn glp_use(g: u64, o: u64, most: u64) -> u64 needs { std.Unsafe, Pool } {
+    let q = o + GLP_SAY + ld64(o + GLP_READ) % GLP_RING * 64
+    let e = o + GLP_NAMES + ld32(q).to_u64() * 64
+    let from = ld64(q + 40)
+    // The names may have been forgotten meanwhile, or packs are no longer wanted.
+    let waits = ld64(e) == ld64(q + 8) && ld32(e + GLN_STATE) == 1
+    let on = (ld64(o + GLP_WANT) & 1) != 0
+    if !waits || !on || from == 0 {
+        if waits { st32(e + GLN_STATE, if on { 2 } else { 0 }) }
+        let k = ld32(o + GLP_NOW)
+        st32(o + GLP_NOW, 0)
+        if k != 0 { glp_drop(g, o, k - 1) }
+        glp_used(o, q)
+        return 0
+    }
+    let w = ld32(q + 20)
+    let h = ld32(q + 24)
+    let more = ld32(q + 28) & 255
+    let kind = ld32(q + 28) >> 8
+    if ld32(o + GLP_NOW) == 0 {
+        let p = glp_place(g, o, ld64(q + 32))
+        if p == NONE || !vk_or_picture(g, GLP_IMAGE + p, w, h, more, kind) {
+            st32(e + GLN_STATE, 2)
+            glp_used(o, q)
+            return 0
+        }
+        let to = o + GLP_LIST + p.to_u64() * 32
+        blit(to, q + 16, 24)
+        st32(to, ld32(q) + 1)
+        st32(to + 24, ld32(o + GLP_FIELD))
+        st64(o + GLP_USED, ld64(o + GLP_USED) + ld64(to + 16))
+        st32(o + GLP_NOW, p + 1)
+        st32(o + GLP_LEVEL, 0)
+        st32(o + GLP_ROW, 0)
+    }
+    let n = GLP_IMAGE + ld32(o + GLP_NOW) - 1
+    let at: u64 = 0
+    let sent: u64 = 0
+    for l in 0..more + 1 {
+        let lw = std.num.max(w >> l, 1)
+        let lh = std.num.max(h >> l, 1)
+        let row = glp_row(kind, lw)
+        let rows = glp_rows(kind, lh)
+        while l == ld32(o + GLP_LEVEL) && sent < most {
+            let y = ld32(o + GLP_ROW)
+            let count = if vk_or_whole(g) { rows } else { std.num.min(rows - y, std.num.max(GLP_PIECE / row, 1).to_u32()) }
+            vk_or_piece(g, n, l, lw, lh, kind, y, count, from + at + y.to_u64() * row, l == more && y + count == rows)
+            sent += count.to_u64() * row
+            st32(o + GLP_ROW, y + count)
+            if y + count == rows {
+                st32(o + GLP_LEVEL, l + 1)
+                st32(o + GLP_ROW, 0)
+            }
+        }
+        at += rows.to_u64() * row
+    }
+    if ld32(o + GLP_LEVEL) > more {
+        st32(e + GLN_PICTURE, ld32(o + GLP_NOW) - 1)
+        st32(e + GLN_OWN, ld32(q + 48))
+        st32(e + GLN_STATE, 3)
+        st32(o + GLP_NOW, 0)
+        glp_used(o, q)
+    }
+    sent
+}
+/// Done with answer `q`.
+fn glp_used(o: u64, q: u64) needs { std.Unsafe, Pool } {
+    if ld64(q + 40) != 0 {
+        let _ = Pool.glx_unmap(ld64(q + 40), ld64(q + 32))
+        Pool.post(o + GLP_FREED, ld64(o + GLP_FREED) + ld64(q + 32))
+    }
+    Pool.post(o + GLP_READ, ld64(o + GLP_READ) + 1)
+}
+
+/// A free picture, once those longest unused went if there would be too many. The ones in use may stay, whatever
+/// they take.
+@overflow(wrap)
+fn glp_place(g: u64, o: u64, bytes: u64) -> u32 needs { std.Unsafe, Pool } {
+    let now = ld32(o + GLP_FIELD)
+    while true {
+        let free = NONE
+        let last = NONE
+        let age: u32 = 0
+        for k in 0..GLP_PICTURES {
+            let p = o + GLP_LIST + k.to_u64() * 32
+            if ld32(p) == 0 { if free == NONE { free = k } } else if last == NONE || now - ld32(p + 24) > age {
+                last = k
+                age = now - ld32(p + 24)
+            }
+        }
+        if free != NONE && ld64(o + GLP_USED) + bytes <= ld64(o + GLP_ROOM) || last == NONE || age < 3 { return free }
+        glp_drop(g, o, last)
+    }
+    NONE
+}
+fn glp_drop(g: u64, o: u64, k: u32) needs { std.Unsafe, Pool } {
+    let p = o + GLP_LIST + k.to_u64() * 32
+    if ld32(p) == 0 || k + 1 == ld32(o + GLP_NOW) { return }
+    let e = o + GLP_NAMES + (ld32(p) - 1).to_u64() * 64
+    if ld32(e + GLN_STATE) == 3 && ld32(e + GLN_PICTURE) == k { st32(e + GLN_STATE, 0) }
+    st32(p, 0)
+    st64(o + GLP_USED, ld64(o + GLP_USED) - ld64(p + 16))
+    let _ = vk_or_picture(g, GLP_IMAGE + k, 0, 0, 0, 0)
+}

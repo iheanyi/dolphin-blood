@@ -1,0 +1,111 @@
+/// What is done to the finished picture on its way to the window, ported from Dolphin's `PostProcessing.cpp` and
+/// `Data/Sys/Shaders`: correcting its colours and gamma, and a few effects. One program does all of it for every
+/// graphics interface. It keeps to the part of the language that `vkspv.blood` knows.
+///
+/// FXAA is by mudlord, 2013, who lets everybody do with it what they want. The tube is `crt-pi` with the options
+/// it starts with, copyright 2015-2016 davej, under the GNU General Public License, version 2 or later.
+namespace gekko
+
+pub const GLS_POST: u32 = 6 // the effect, by its place in GLQ_NAMES
+pub const GLS_SPACE: u32 = 7 // colours are 1 American, 2 Japanese or 3 European ones, to become those of monitors
+pub const GLS_GAMMA: u32 = 8 // the window wants 1 sRGB or 2 GLS_TO instead of the game's own gamma
+pub const GLS_FROM: u32 = 9 // the game's gamma, in thousandths
+pub const GLS_TO: u32 = 10
+
+const GLQ_NAMES: [str; 5] = ["None", "FXAA", "crt_pi", "grayscale", "sepia"]
+
+/// Functions for the program: `nice` gives the colour at `q`, from 0 to 1 with the top row first. a.x has 1 if the
+/// window's bottom row comes first, 2 if the picture is YUYV, and above that how many of its lines are one of the
+/// console's; a.y is the effect and a.zw the picture's size. b is the colours, gamma, and from and to which.
+///
+/// `tint` has Dolphin's matrices as Dolphin applies them, which looks like a mistake there: it multiplies the colour
+/// from the left with matrices it has transposed, so what was written as a row for one result is spread over all three.
+/// The written American and European rows add up to 1, which would keep white white; this way American white becomes
+/// (250, 255, 255).
+const GLQ_TEXT: str = r#"float lum(vec3 v){return v.r*0.299+v.g*0.587+v.b*0.114;}
+vec3 tint(vec3 v){
+if(b.x==1)return v.r*vec3(0.939497225737661,0.0502268452914346,0.0102759289709032)+v.g*vec3(0.0177558637510127,0.965824605885027,0.0164195303639603)+v.b*vec3(-0.0016216320996701,-0.00437400622653655,1.00599563832621);
+if(b.x==2)return v.r*vec3(0.768497526,-0.210804164,0.000297427177)+v.g*vec3(0.0397904068,1.04825413,0.0055580954)+v.b*vec3(0.00147510506,0.0328789241,1.36515128);
+if(b.x==3)return v.r*vec3(1.04408168421813,-0.0440816842181253,0.0)+v.g*vec3(0.0,1.0,0.0)+v.b*vec3(0.0,0.0118044782106489,0.988195521789351);
+return v;}
+vec3 bent(vec3 v,float g){return pow(max(v,vec3(0.0)),vec3(g));}
+vec3 done(vec3 v){v=tint(v);
+if(b.y==1)return mix(v*12.92,1.055*bent(v,1.0/2.4)-0.055,step(vec3(0.0031308),v));
+return bent(v,1000.0/float(b.y==2?b.w:b.z));}
+vec3 texel(ivec2 p){p=clamp(p,ivec2(0),a.zw-1);if((a.x&2)==0)return texelFetch(s0,p,0).rgb;
+vec4 v=texelFetch(s0,ivec2(p.x>>1,p.y),0)*255.0;float y=1.164*((p.x&1)==0?v.r-16.0:v.b-16.0);float u=v.g-128.0;float w=v.a-128.0;
+return clamp(vec3(y+1.596*w,y-0.391*u-0.813*w,y+2.018*u)/255.0,0.0,1.0);}
+vec3 even(ivec2 p){return bent(texel(p),float(b.z)/1000.0);}
+vec3 fixd(ivec2 p,int k){if(k==0)return texel(p);return done(even(p));}
+vec3 four(vec2 q,int k){q=q*vec2(a.zw)-0.5;ivec2 f=ivec2(floor(q));q=q-vec2(f);
+return mix(mix(fixd(f,k),fixd(f+ivec2(1,0),k),q.x),mix(fixd(f+ivec2(0,1),k),fixd(f+ivec2(1,1),k),q.x),q.y);}
+vec3 soft(vec2 q){if((a.x&2)!=0)return four(q,0);return textureLod(s0,q,0.0).rgb;}
+vec3 tap(vec2 q){if(b.x!=0||b.y!=0)return four(q,1);return soft(q);}
+float seen(vec3 v){v=tint(v);return v.r*0.2126+v.g*0.7152+v.b*0.0722;}
+float glow(vec3 v){return pow(max(seen(v),0.0),1000.0/float(b.z));}
+vec3 fair(vec2 q){q=q*vec2(a.zw)-0.5;ivec2 f=ivec2(floor(q));q=q-vec2(f);
+vec3 e=even(f);vec3 g=even(f+ivec2(1,0));vec3 h=even(f+ivec2(0,1));vec3 i=even(f+ivec2(1,1));
+vec3 v=mix(mix(e,g,q.x),mix(h,i,q.x),q.y);float l=seen(v);
+float w=mix(mix(glow(e),glow(g),q.x),mix(glow(h),glow(i),q.x),q.y);
+if(l!=0.0)v=v*(pow(max(w,0.0),float(b.z)/1000.0)/l);return v;}
+vec3 fxaa(vec2 q){vec2 r=vec2(1.0)/vec2(a.zw);
+float nw=lum(tap(q-r));float ne=lum(tap(q+vec2(r.x,-r.y)));float sw=lum(tap(q+vec2(-r.x,r.y)));float se=lum(tap(q+r));float m=lum(tap(q));
+float lo=min(m,min(min(nw,ne),min(sw,se)));float hi=max(m,max(max(nw,ne),max(sw,se)));
+vec2 d=vec2((sw+se)-(nw+ne),(nw+sw)-(ne+se));
+float k=max((nw+ne+sw+se)*0.03125,0.0078125);float j=1.0/(min(abs(d.x),abs(d.y))+k);
+d=clamp(d*j,vec2(-8.0),vec2(8.0))*r;
+vec3 v=0.5*(tap(q+d*(1.0/3.0-0.5))+tap(q+d*(2.0/3.0-0.5)));
+vec3 w=v*0.5+0.25*(tap(q-d*0.5)+tap(q+d*0.5));float l=lum(w);
+if(l<lo||l>hi)return v;return w;}
+float line(float d){return max(1.0-d*d*6.0,0.12);}
+vec3 tube(vec2 q){float h=float(a.w);float y=q.y*h;float n=y/float(a.x>>2);float d=n-(floor(n)+0.5);float s=h/c.w*0.333333333;
+float w=(line(d)+line(d-s)+line(d+s))*0.3333333*1.5;
+float t=floor(y)+0.5;float e=y-t;float g=sign(e);e=abs(e)*2.0;e=e*e*e*0.5/h*g;
+vec3 v=bent(bent(tap(vec2(q.x,t/h+e)),2.4)*w,1.0/2.2);
+float m=q.x*c.z*0.3333333;m=m-floor(m);
+if(m<0.3333333)return v*vec3(1.0,0.7,0.7);if(m<0.6666666)return v*vec3(0.7,1.0,0.7);return v*vec3(0.7,0.7,1.0);}
+vec3 nice(vec2 q){
+if(a.y==1)return fxaa(q);
+if(a.y==2)return tube(q);
+if(a.y==3){vec3 v=tap(q);return vec3((v.r+v.g+v.b)/3.0);}
+if(a.y==4){vec3 v=tap(q);float l=0.222*v.r+0.707*v.g+0.071*v.b;return vec3(l,l*0.75,l*0.5);}
+if(b.y!=0&&(float(a.z)!=c.z||float(a.w)!=c.w))return done(fair(q));
+return done(bent(soft(q),float(b.z)/1000.0));}
+"#
+
+/// Whether the picture is to be changed at all.
+@inline(always) @overflow(wrap)
+fn gl_nice(g: u64) -> bool needs { std.Unsafe } { (gl_setting(g, GLS_POST) | gl_setting(g, GLS_SPACE) | gl_setting(g, GLS_GAMMA)) != 0 }
+/// What to show a picture with: `a` and `b` for the program, or neither if it stays as it is.
+struct GlNice { on: bool, a: [u32; 4], b: [u32; 4] }
+const GLQ_NEVER: u32 = 1 << 31 // in `flags`: this is no picture of a game
+/// For a part of a picture that is `w` by `h` and lines `top` to `bottom` of `of`. `flags` go into a.x.
+@overflow(wrap)
+fn gl_nice_for(g: u64, w: u32, h: u32, top: i32, bottom: i32, of: i32, flags: u32) -> GlNice needs { std.Unsafe } {
+    if !gl_nice(g) || flags == GLQ_NEVER { return GlNice { on: false, a: [0; 4], b: [0; 4] } }
+    let all = h * of.to_u32() / std.num.max(bottom - top, 1).to_u32()
+    GlNice {
+        on: true,
+        a: [flags | gl_nice_lines(all) << 2, gl_setting(g, GLS_POST), w, h],
+        b: [gl_setting(g, GLS_SPACE), gl_setting(g, GLS_GAMMA), std.num.max(gl_setting(g, GLS_FROM), 1), std.num.max(gl_setting(g, GLS_TO), 1)],
+    }
+}
+/// How many of a picture's `all` lines are one of the console's, which Dolphin guesses, too.
+fn gl_nice_lines(all: u32) -> u32 { std.num.max((all + 499) / 500, 1) }
+/// Reads those settings.
+fn gl_nice_apply(c: Cpu, cf: InConfig) needs { std.Unsafe } {
+    let effect = in_text(cf, "Video_Enhancements.PostProcessingShader")
+    for k in 0..GLQ_NAMES.len() { if GLQ_NAMES[k] == effect { gl_set(c, GLS_POST, k.to_u32()) } }
+    gl_set(c, GLS_SPACE, if in_on(cf, "Graphics.ColorCorrection.CorrectColorSpace") { in_number(cf, "Graphics.ColorCorrection.GameColorSpace").to_u32() + 1 } else { 0 })
+    gl_set(c, GLS_GAMMA, if !in_on(cf, "Graphics.ColorCorrection.CorrectGamma") { 0 } else if in_on(cf, "Graphics.ColorCorrection.SDRDisplayGammaSRGB") { 1 } else { 2 })
+    gl_set(c, GLS_FROM, gl_thousandths(in_text(cf, "Graphics.ColorCorrection.GameGamma")))
+    gl_set(c, GLS_TO, gl_thousandths(in_text(cf, "Graphics.ColorCorrection.SDRDisplayCustomGamma")))
+}
+/// A number such as 2.35 in thousandths.
+fn gl_thousandths(s: str) -> u32 {
+    let parts = s.split(".")
+    let whole = (std.num.parse_u64(parts[0]) ?? 0).to_u32() * 1000
+    if parts.len() < 2 { return whole }
+    let rest = "${parts[1]}000"
+    whole + (std.num.parse_u64(rest[..3]) ?? 0).to_u32()
+}

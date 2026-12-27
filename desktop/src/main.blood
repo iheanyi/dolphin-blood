@@ -54,12 +54,12 @@ const RGBA: u32 = 0x1676_2004
 const STREAMING: i32 = 1
 const QUIT: u32 = 0x100
 
-struct Options { path: str, shot: str, shot_at: u32, pal: bool, threads: Option<u32>, saves: str, splash: bool, renderer: str, scale: u32, slow: u32, film: str, press: (u32, u32), keys: Vec<(u32, u32)>, run: str, imports: Vec<str>, exports: str, makers: u32 }
+struct Options { path: str, shot: str, shot_at: u32, pal: bool, threads: Option<u32>, saves: str, splash: bool, renderer: str, scale: u32, slow: u32, film: str, press: (u32, u32), keys: Vec<(u32, u32)>, run: str, imports: Vec<str>, exports: str, heard: str, makers: u32 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let args = std.os.args()
     let home = std.sys.Env.var("HOME") ?? "."
-    let o = Options { path: "", shot: "", shot_at: 0, pal: false, threads: .None, saves: "$home/.dolphin-blood", splash: true, renderer: "", scale: 0, slow: 0, film: "", press: (0, 0), keys: [], run: "", imports: [], exports: "", makers: 0 }
+    let o = Options { path: "", shot: "", shot_at: 0, pal: false, threads: .None, saves: "$home/.dolphin-blood", splash: true, renderer: "", scale: 0, slow: 0, film: "", press: (0, 0), keys: [], run: "", imports: [], exports: "", heard: "", makers: 0 }
     let k: u64 = 0
     while k < args.len() {
         let a = args[k].clone()
@@ -120,6 +120,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         } else if a == "--set" && more {
             tell(mut o, args[k])
             k += 1
+        } else if a == "--heard" && more {
+            // What is played, as bare samples. For trying the sound without ears.
+            o.heard = args[k].clone()
+            k += 1
         } else if a == "--import-save" && more {
             o.imports.push(args[k].clone())
             k += 1
@@ -140,7 +144,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         return 2
     }
     provide { std.Unsafe } {
-        provide { gekko.Host, gekko.Code, gekko.Sym, gekko.Pool, gekko.PoolSym, Sdl, AppSym, Audio, Pads } {
+        provide { gekko.Host, gekko.Code, gekko.Sym, gekko.Pool, gekko.PoolSym, Sdl, AppSym, AuSdl, AuSym, Pads } {
             if moves {
                 let good = move_saves(o)
                 if o.path == "" { return if good { 0 } else { 1 } }
@@ -247,7 +251,7 @@ fn film(o: Options, c: gekko.Cpu, w: i32, h: i32) needs { std.Unsafe, gekko.Host
 
 /// Shows the loading screen while the game starts. The machine stops when it has something to show, until
 /// the loading screen is over; any key ends it. False if the window was closed.
-fn splash(mut j: gekko.Jit, s: Screen, o: Options, cf: gekko.InConfig, mut m: Menu, mut sound: Sound, mut cheats: gekko.RtCheats) -> bool needs { std.sys.Stdio, std.sys.Fs, std.Unsafe, gekko.Host, gekko.Code, gekko.Pool, Sdl, Audio, Pads } {
+fn splash(mut j: gekko.Jit, s: Screen, o: Options, cf: gekko.InConfig, mut m: Menu, mut sound: AuOut, mut cheats: gekko.RtCheats) -> bool needs { std.sys.Stdio, std.sys.Fs, std.Unsafe, gekko.Host, gekko.Code, gekko.Pool, Sdl, AuSdl, Pads } {
     let c = j.machine()
     let p = gekko.splash_open()
     let ren = s.ren
@@ -267,8 +271,10 @@ fn splash(mut j: gekko.Jit, s: Screen, o: Options, cf: gekko.InConfig, mut m: Me
         if !ready && gekko.ub_ready(c, gekko.in_on(cf, "Video_Settings.WaitForShadersBeforeStarting")) {
             let _ = gekko.app_cheats_run(c, mut cheats)
             gekko.run_jit(mut j, gekko.get(c, gekko.H_FRAMES) + 1)
-            play(mut sound, c)
+            au_play(mut sound, c)
             ready = if ren != 0 { gekko.showing(c) } else { gekko.gl_showing(c) }
+            // The machine waits from then on.
+            if ready { gekko.au_set(sound.mixer, gekko.AU_RUNNING, 0) }
         }
         let n = ((std.perf.now_ns() - from) * 60 / 1_000_000_000).to_u32()
         if ready && n >= gekko.SPLASH_FRAMES - 20 || n > 600 { left -= 1 }
@@ -293,7 +299,7 @@ fn splash(mut j: gekko.Jit, s: Screen, o: Options, cf: gekko.InConfig, mut m: Me
     true
 }
 
-fn show(mut j: gekko.Jit, o: Options, cf: gekko.InConfig) -> u8 needs { std.Unsafe, gekko.Host, gekko.Code, gekko.Pool, gekko.PoolSym, Sdl, AppSym, Audio, Pads, std.sys.Stdio, std.sys.Fs } {
+fn show(mut j: gekko.Jit, o: Options, cf: gekko.InConfig) -> u8 needs { std.Unsafe, gekko.Host, gekko.Code, gekko.Pool, gekko.PoolSym, Sdl, AppSym, AuSdl, AuSym, Pads, std.sys.Stdio, std.sys.Fs } {
     let c = j.machine()
     if !Sdl.SDL_Init(0x2020) {
         std.sys.Stdio.eprintln("SDL could not open a display")
@@ -301,6 +307,7 @@ fn show(mut j: gekko.Jit, o: Options, cf: gekko.InConfig) -> u8 needs { std.Unsa
     }
     gekko.log_start(c, "${o.saves}/log.txt", "${o.path}, on macOS")
     let screen = open_screen(c, o)
+    gekko.gl_folders(c, "${o.saves}/Load/Textures", "${o.saves}/Dump/Textures", o.path)
     gekko.gl_apply(c, cf)
     gekko.ub_start(c, gekko.in_number(cf, "Video_Settings.ShaderCompilationMode").to_u32(), o.makers, std.bytes.of_str(o.saves))
     defer gekko.ub_stop(c)
@@ -310,10 +317,11 @@ fn show(mut j: gekko.Jit, o: Options, cf: gekko.InConfig) -> u8 needs { std.Unsa
     let tex: u64 = 0
     let size = (0u32, 0u32)
     let full = false
-    let sound = open_sound()
+    let sound = au_begin(o.heard)
     let mic = Mic { stream: 0, rate: 0, room: gekko.Host.zeroed(4096) }
     let cheats = gekko.pg_codes(gekko.pg_game_text(c), read_cheats(c, o))
     let g = gekko.in_play(c, cf, file_name(o.path))
+    gekko.au_apply(sound.mixer, g.cf)
     let over = open_menu(screen)
     let event = over.event
     pads_read(mut over.pads, g.cf)
@@ -351,8 +359,10 @@ fn show(mut j: gekko.Jit, o: Options, cf: gekko.InConfig) -> u8 needs { std.Unsa
         if (pressed >> gekko.IN_SHOT & 1) != 0 { gekko.in_shot(mut g, c, 640 * o.scale, 480 * o.scale) }
         gekko.in_play_keys(mut g, c, pressed, did.held)
         if (pressed >> gekko.IN_MENU & 1) != 0 {
+            gekko.au_set(sound.mixer, gekko.AU_RUNNING, 0)
             if !menu(c, screen, mut over, o, mut g, mut cheats, false) { break }
             gekko.gl_apply(c, g.cf)
+            gekko.au_apply(sound.mixer, g.cf)
             due = std.perf.now_ns()
         }
         for t in g.says {
@@ -364,7 +374,9 @@ fn show(mut j: gekko.Jit, o: Options, cf: gekko.InConfig) -> u8 needs { std.Unsa
             told -= 1
             if told == 0 { say(screen, "") }
         }
-        if !gekko.in_play_runs(mut g) {
+        let runs = gekko.in_play_runs(mut g)
+        gekko.au_follow(sound.mixer, g, runs)
+        if !runs {
             Sdl.SDL_DelayPrecise(16_000_000)
             due = std.perf.now_ns()
             // Keys that --key has still to press come by themselves while nothing runs.
@@ -383,8 +395,12 @@ fn show(mut j: gekko.Jit, o: Options, cf: gekko.InConfig) -> u8 needs { std.Unsa
         gekko.log_field(c)
         let unsaved = gekko.pe_cards_sync(c)
         if unsaved != "" { std.sys.Stdio.eprintln(unsaved) }
-        if gekko.app_disc_due(c, mut ask) && !disc_beside(c, o) && o.shot_at == 0 { let _ = menu(c, screen, mut over, o, mut g, mut cheats, true) }
-        play(mut sound, c)
+        if gekko.app_disc_due(c, mut ask) && !disc_beside(c, o) && o.shot_at == 0 {
+            gekko.au_set(sound.mixer, gekko.AU_RUNNING, 0)
+            let _ = menu(c, screen, mut over, o, mut g, mut cheats, true)
+            gekko.au_apply(sound.mixer, g.cf)
+        }
+        au_play(mut sound, c)
         let pace = gekko.in_play_pace(g, c)
         due += pace
         let now = std.perf.now_ns()

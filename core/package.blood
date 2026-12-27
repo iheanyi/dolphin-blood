@@ -8,14 +8,14 @@ Package {
             // What the OpenGL renderer calls.
             "dlopen", "dlsym", "getenv", "write", "opendir", "readdir", "closedir", "rename", "access",
             "socket", "bind", "listen", "accept", "send", "recv", "poll", "close", "setsockopt",
-            "getsockopt", "connect", "sendto", "recvfrom", "getsockname", "memcpy", "munmap",
+            "getsockopt", "connect", "sendto", "recvfrom", "getsockname", "memcpy", "munmap", "sysconf",
             // What the Metal renderer calls: functions, then methods.
             "MTLCreateSystemDefaultDevice", "objc_autoreleasePoolPush", "objc_autoreleasePoolPop", "objc_retain",
             "objc_release", "objc_getClass", "CFStringCreateWithBytes", "malloc", "free",
             "fopen", "fread", "fwrite", "fflush", "rewind", "fclose", "supportsFamily:", "newCommandQueue",
             "newBufferWithLength:options:", "contents", "new",
             "UTF8String", "localizedDescription", "colorAttachments", "objectAtIndexedSubscript:", "depthAttachment",
-            "setResolveTexture:", "setDepthResolveFilter:", "supportsTextureSampleCount:", "setTextureType:",
+            "setResolveTexture:", "setDepthResolveFilter:", "supportsTextureSampleCount:", "supportsBCTextureCompression", "setTextureType:",
             "setSampleCount:", "setRasterSampleCount:", "setTexture:", "setStoreAction:", "setLoadAction:", "setClearColor:", "setClearDepth:",
             "setVisibilityResultBuffer:", "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
             "setMipmapLevelCount:", "setUsage:", "setStorageMode:", "newTextureWithDescriptor:",

@@ -1,0 +1,297 @@
+/// The thread of `glpack.blood`: finds the files of texture packs, reads them and writes the game's own pictures.
+/// From Dolphin's HiresTextures.cpp, TextureAssetUtils.cpp, TextureInfo.cpp and TextureCacheBase.cpp.
+namespace gekko
+
+const GLP_AHEAD: u64 = 0x1000_0000 // bytes read that the GPU may still have to get
+
+/// Where a picture is, and whether its levels are different ones.
+struct GlFile { path: str, own: bool }
+
+@c_fn("gekko_glp_work") @overflow(wrap)
+fn on_glp_work(o: u64, none: u64, index: u32, count: u32) {
+    provide { std.Unsafe } { provide { Host, Pool } {
+        let files: Map<str, GlFile> = Map.new()
+        // Those read already, with the setting that keeps them: where, the bytes, and as in an answer.
+        let kept: Map<str, [u64; 4]> = Map.new()
+        let early: Vec<str> = [] // still to be read early
+        let room = ld64(o + GLP_ROOM)
+        let known = false
+        let done: u64 = 0
+        while true {
+            if Pool.load(o + GLP_ASKED) == done {
+                // Nothing else to do.
+                if early.len() != 0 {
+                    let name = early.pop() ?? ""
+                    if !kept.contains_str(name) && glp_keep(o, files, mut kept, name, room) is .None { early = [] }
+                } else { Pool.wait(o + GLP_ASKED, done) }
+                continue
+            }
+            let want = Pool.load(o + GLP_WANT)
+            if known && (want & 1) == 0 {
+                files = Map.new()
+                for k in kept.values() { let _ = Pool.glx_unmap(k[0], k[1]) }
+                kept = Map.new()
+                early = []
+                known = false
+            }
+            if !known && (want & 1) != 0 {
+                files = glp_files(glx_text(o + GLP_FROM), glx_text(o + GLP_GAME))
+                known = true
+                log_line("texture packs: ${files.len()} pictures for ${glx_text(o + GLP_GAME)} in ${glx_text(o + GLP_FROM)}")
+                if (want & 4) != 0 { early = files.keys() }
+            }
+            let q = o + GLP_ASK + done % GLP_RING * 64
+            let what = ld32(q + GLN_WHAT)
+            let name = if (what & 3) != 0 { glp_choose(files, q) } else { "" }
+            if (what & 2) != 0 {
+                // What a pack has already needs no writing.
+                if name == "" { glp_write(o, q, what) }
+                let _ = Pool.glx_unmap(ld64(q + GLN_AT), ld64(q + GLN_BYTES))
+            }
+            if (what & 1) != 0 {
+                let s = Pool.load(o + GLP_SAID)
+                while true {
+                    let read = Pool.load(o + GLP_READ)
+                    if s - read < GLP_RING { break }
+                    Pool.wait(o + GLP_READ, read)
+                }
+                while true {
+                    let freed = Pool.load(o + GLP_FREED)
+                    if ld64(o + GLP_HELD) - freed <= GLP_AHEAD { break }
+                    Pool.wait(o + GLP_FREED, freed)
+                }
+                let a = o + GLP_SAY + s % GLP_RING * 64
+                for k in 0..8u64 { st64(a + k * 8, 0) }
+                st32(a, ld32(q + GLN_STATE))
+                st64(a + 8, ld64(q))
+                if name != "" && (want & 1) != 0 { glp_answer(o, files, mut kept, name, a, (want & 4) != 0, room) }
+                Pool.post(o + GLP_SAID, s + 1)
+            }
+            done += 1
+            Pool.post(o + GLP_DONE, done)
+        }
+    } }
+}
+
+/// Fills in answer `a` with the picture called `name`.
+@overflow(wrap)
+fn glp_answer(o: u64, files: Map<str, GlFile>, mut kept: Map<str, [u64; 4]>, name: str, a: u64, keep: bool, room: u64) needs { std.Unsafe, Host, Pool } {
+    if keep && !kept.contains_str(name) { let _ = glp_keep(o, files, mut kept, name, room) }
+    let p: [u64; 4] = [0; 4]
+    if kept.get_cloned_str(name) is .Some(k) {
+        p = k
+        if k[0] != 0 {
+            p[0] = Pool.glp_zeroed(k[1])
+            if p[0] != 0 { let _ = Pool.glx_copy(p[0], k[0], k[1]) }
+        }
+    } else { p = glp_load(o, files, name) }
+    if p[0] == 0 { return }
+    st64(a + 20, p[2])
+    st32(a + 28, p[3].to_u32())
+    st64(a + 32, p[1])
+    st64(a + 40, p[0])
+    if files.get_view_str(name) is .Some(f) { st32(a + 48, if f.own { 1 } else { 0 }) }
+    st64(o + GLP_HELD, ld64(o + GLP_HELD) + p[1])
+}
+/// Reads the picture called `name` and keeps it, unless that would be too much. Also remembers one that is no good.
+@overflow(wrap)
+fn glp_keep(o: u64, files: Map<str, GlFile>, mut kept: Map<str, [u64; 4]>, name: str, room: u64) -> Option<bool> needs { std.Unsafe, Host, Pool } {
+    let used: u64 = 0
+    for k in kept.values() { used += k[1] }
+    if used >= room { return .None }
+    kept.insert(name.clone(), glp_load(o, files, name))
+    .Some(true)
+}
+
+// ---- Finding --------------------------------------------------------------------------------------
+
+/// The files and folders in a folder, or .None if there isn't one.
+fn glp_list(dir: str) -> Option<Vec<str>> needs { std.Unsafe, Host } {
+    let d = Host.pe_opendir(pe_c_path(dir))
+    if d == 0 { return .None }
+    let at: u64 = if std.os.macos() { 21 } else { 19 }
+    let out: Vec<str> = []
+    while true {
+        let e = Host.pe_readdir(d)
+        if e == 0 { break }
+        let name = glx_text(e + at)
+        if name != "." && name != ".." { out.push(name) }
+    }
+    let _ = Host.pe_closedir(d)
+    .Some(out)
+}
+/// Adds the files whose name ends in one of `ends`, in `dir` and all folders in there.
+fn glp_search(dir: str, ends: [str], depth: u32, mut out: Vec<str>) needs { std.Unsafe, Host } {
+    if glp_list(dir) is .Some(names) {
+        for n in names {
+            let path = "$dir/$n"
+            let low = std.text.ascii_lower_str(n)
+            let hit = false
+            for e in ends { if std.text.ends_with(low, e) { hit = true } }
+            // Whatever has another ending could be a folder.
+            if hit { out.push(path) } else if depth < 16 { glp_search(path, ends, depth + 1, mut out) }
+        }
+    }
+}
+/// A file's name without its folder and its last ending.
+fn glp_base(path: str) -> str {
+    let from = (std.text.rfind(path, "/") catch { _ => return glp_stem(path) }) + 1
+    glp_stem(path[from..path.len()].clone())
+}
+fn glp_stem(name: str) -> str {
+    let end = std.text.rfind(name, ".") catch { _ => name.len() }
+    name[0..end].clone()
+}
+
+/// The folders for `game`, or with `any` perhaps only the first.
+fn glp_dirs(from: str, game: str, any: bool) -> Vec<str> needs { std.Unsafe, Host } {
+    let dirs: Vec<str> = []
+    if from == "" || game.len() < 3 { return dirs }
+    let short = game[0..3].clone()
+    if glp_list("$from/$game") is .Some(_) { dirs.push("$from/$game") } else if glp_list("$from/$short") is .Some(_) { dirs.push("$from/$short") }
+    if any && dirs.len() != 0 { return dirs }
+    // A folder can also say which games it is for, by a file with that name somewhere in it.
+    let notes: Vec<str> = []
+    glp_search(from, [".txt"], 0, mut notes)
+    for n in notes {
+        let base = glp_base(n)
+        if base != game && base != short && base != "all" { continue }
+        let rest = n[from.len() + 1..n.len()].clone()
+        let top = std.text.find(rest, "/") catch { _ => continue }
+        dirs.push("$from/${rest[0..top]}")
+    }
+    dirs.sort()
+    dirs
+}
+/// The pictures there are for a game, by their names in Dolphin.
+fn glp_files(from: str, game: str) -> Map<str, GlFile> needs { std.Unsafe, Host } {
+    let out: Map<str, GlFile> = Map.new()
+    let last = ""
+    for d in glp_dirs(from, game, false) {
+        if d == last { continue }
+        last = d.clone()
+        let paths: Vec<str> = []
+        glp_search(d, [".png", ".dds"], 0, mut paths)
+        paths.sort()
+        for p in paths {
+            let name = glp_base(p)
+            if !std.text.starts_with(name, "tex1_") { continue }
+            let own = false
+            let at = std.text.rfind(name, "_arb") catch { _ => name.len() }
+            if at != name.len() {
+                own = true
+                name = "${name[0..at]}${name[at + 4..name.len()]}"
+            }
+            if !out.contains_str(name) { out.insert(name, GlFile { path: p.clone(), own }) }
+        }
+    }
+    out
+}
+
+/// The parts of the name of question `q`: size, texels, colours and format.
+@overflow(wrap)
+fn glp_parts(q: u64) -> (str, str, str, str) needs { std.Unsafe } {
+    let shape = ld32(q + GLN_SHAPE)
+    let sort = ld32(q + GLN_SORT)
+    let mips = if (sort >> 8 & 1) != 0 { "_m" } else { "" }
+    let colors = if (sort >> 9 & 1) != 0 { "_${std.text.fmt_hex_u64(ld64(q + GLN_COLORS), 16)}" } else { "" }
+    ("tex1_${shape & 0xFFFF}x${shape >> 16}$mips", "_${std.text.fmt_hex_u64(ld64(q + GLN_TEXELS), 16)}", colors, "_${sort & 255}")
+}
+/// Which file is for it: one with just its name, or one that leaves the colours or the texels open.
+fn glp_choose(files: Map<str, GlFile>, q: u64) -> str needs { std.Unsafe } {
+    if files.len() == 0 { return "" }
+    let p = glp_parts(q)
+    for name in ["${p.0}${p.1}${p.2}${p.3}", "${p.0}${p.1}_$$${p.3}", "${p.0}_$$${p.2}${p.3}"] { if files.contains_str(name) { return name.clone() } }
+    ""
+}
+
+// ---- Reading and writing --------------------------------------------------------------------------
+
+/// The pictures in a file, or none.
+fn glp_open(path: str, mip: bool) -> Vec<GlPicture> needs { std.Unsafe, Host, Pool } {
+    let p = Host.file_map(std.bytes.of_str(path))
+    if p == 0 { return [] }
+    let n = Host.file_size()
+    let b = glp_bytes(p, n)
+    Host.unmap(p, n)
+    if std.text.ends_with(std.text.ascii_lower_str(path), ".dds") { return glp_dds(b, mip) }
+    match glp_png(b) {
+        .Some(q) => [move q],
+        .None => [],
+    }
+}
+
+/// Reads the picture called `name` with its smaller versions, as this GPU can have it. Returns where it is, how many
+/// bytes, width | height << 32 and further levels | kind << 8; zeros if it is no good.
+@overflow(wrap)
+fn glp_load(o: u64, files: Map<str, GlFile>, name: str) -> [u64; 4] needs { std.Unsafe, Host, Pool } {
+    let path = match files.get_view_str(name) {
+        .Some(f) => f.path.clone(),
+        .None => return [0; 4],
+    }
+    let all = glp_open(path, false)
+    let most = ld32(o + GLP_CAN) >> 8
+    let wrong = if all.len() == 0 { "it can't be read" } else { "" }
+    let stem = path[0..path.len() - 4].clone()
+    let end = path[path.len() - 4..path.len()].clone()
+    while wrong == "" {
+        let file = "${stem}_mip${all.len()}$end"
+        if Host.pe_access(pe_c_path(file), 0) != 0 { break }
+        let more = glp_open(file, true)
+        all.push(more.swap_remove(0) catch {
+            _ => {
+                wrong = "its level ${all.len()} can't be read"
+                break
+            }
+        })
+    }
+    if wrong == "" && (all[0].w > most || all[0].h > most) { wrong = "this GPU's textures end at $most" }
+    // Only levels of the right size, and none after those of one texel.
+    let good: u64 = 1
+    if wrong == "" {
+        while good < all.len() && all[good].w == std.num.max(all[good - 1].w / 2, 1) && all[good].h == std.num.max(all[good - 1].h / 2, 1) && all[good - 1].w * all[good - 1].h != 1 { good += 1 }
+        if good != all.len() { log_line("texture packs: $path: levels from $good on have the wrong size") }
+        for k in 0..good { if all[k].kind != all[0].kind { wrong = "its levels differ in format" } }
+    }
+    if wrong != "" {
+        log_line("texture packs: $path: $wrong")
+        return [0; 4]
+    }
+    let kind = all[0].kind
+    let can = ld32(o + GLP_CAN)
+    if kind != GLP_RGBA && (can & (if kind == GLP_BC7 { 2 } else { 1 })) == 0 {
+        for k in 0..good { all[k] = glp_unpack(all[k]) }
+        kind = GLP_RGBA
+    }
+    let n: u64 = 0
+    for k in 0..good { n += all[k].bytes.len() }
+    let to = Pool.glp_zeroed(n)
+    if to == 0 { return [0; 4] }
+    let at = to
+    for k in 0..good {
+        Pool.glx_put(at, all[k].bytes)
+        at += all[k].bytes.len()
+    }
+    [to, n, all[0].w.to_u64() | all[0].h.to_u64() << 32, good - 1 | kind.to_u64() << 8]
+}
+
+/// Writes the pictures of question `q` to files, unless they are there.
+@overflow(wrap)
+fn glp_write(o: u64, q: u64, what: u32) needs { std.Unsafe, Host, Pool } {
+    if ld64(q + GLN_AT) == 0 { return }
+    let dir = "${glx_text(o + GLP_TO)}/${glx_text(o + GLP_GAME)}"
+    let p = glp_parts(q)
+    let own = if (what & 4) != 0 { "_arb" } else { "" }
+    let w = ld32(q + GLN_SHAPE) & 0xFFFF
+    let h = ld32(q + GLN_SHAPE) >> 16
+    let at = ld64(q + GLN_AT)
+    if Host.make_dir(std.bytes.of_str(dir)) == 0 { return }
+    for l in 0..(what >> 8) + 1 {
+        let lw = (w - 1 >> l) + 1
+        let lh = (h - 1 >> l) + 1
+        let path = "$dir/${p.0}${p.1}${p.2}${p.3}$own${if l != 0 { "_mip$l" } else { "" }}.png"
+        let n = (lw * lh * 4).to_u64()
+        if Host.pe_access(pe_c_path(path), 0) != 0 { let _ = Host.file_write(std.bytes.of_str(path), glp_to_png(lw, lh, glp_bytes(at, n))) }
+        at += n
+    }
+}

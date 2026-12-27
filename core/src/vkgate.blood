@@ -262,6 +262,35 @@ fn vk_or_image(g: u64, n: u32, w: u32, h: u32, more: u32, pixels: u64) needs { s
     for l in 0..levels.to_u64() + 1 { st32(o + 104 + l * 4, (ld32(pixels + l * 4) - from) * 4) }
 }
 
+/// Makes image `n` one of `w` by `h` with `more` smaller versions, of a kind as in `glfile.blood`, that `vk_or_piece`
+/// fills, one image after the other. Without a size it goes.
+fn vk_or_picture(g: u64, n: u32, w: u32, h: u32, more: u32, kind: u32) -> bool needs { std.Unsafe, Pool } {
+    let v = ld64(g + GL_VK)
+    if v == 0 { return mtl_via_picture(g, n, w, h, more, kind) }
+    let o = vk_note(vk_slot(v, 256, 0), VKC_OWN, [n, w, h, more, kind, 0, 0, 0, 0, 0], 26)
+    // Without a size nobody else writes the entry, and what an earlier list left there is no image.
+    for k in 0..8u64 { st64(o + 40 + k * 8, 0) }
+    true
+}
+/// Whether `vk_or_piece` wants whole levels.
+fn vk_or_whole(g: u64) -> bool needs { std.Unsafe } { ld64(g + GL_VK) == 0 && ld64(g + GL_METAL) == 0 }
+/// Fills `rows` rows of texels or blocks of level `l`, which is `w` by `h`, from row `y` on. After the last piece the
+/// image can be drawn.
+@overflow(wrap)
+fn vk_or_piece(g: u64, n: u32, l: u32, w: u32, h: u32, kind: u32, y: u32, rows: u32, from: u64, last: bool) needs { std.Unsafe, Pool } {
+    let v = ld64(g + GL_VK)
+    if v == 0 {
+        mtl_via_piece(g, n, l, w, h, kind, y, rows, from)
+        return
+    }
+    let bytes = rows.to_u64() * glp_row(kind, w)
+    let s = vk_slot(v, 256, bytes)
+    let at = vk_stream(s, bytes, 16)
+    let _ = Pool.glx_copy(ld64(s + VKS_BYTES) + at.to_u64(), from, bytes)
+    let tall = if kind == GLP_RGBA { 1 } else { 4 }
+    let _ = vk_note(s, VKC_PIECE, [l, w, std.num.min(rows * tall, h - y * tall), y * tall, at, if last { 1 } else { 0 }], 0)
+}
+
 @overflow(wrap)
 fn vk_or_fetch(g: u64, color: u64, depth: u64, six: u32, x: i32, y: i32, w: i32, h: i32) needs { std.Unsafe, Pool } {
     let v = ld64(g + GL_VK)
@@ -469,7 +498,7 @@ fn vk_or_show_start(g: u64, w: i32, h: i32) -> i32 needs { std.Unsafe, Pool } {
 }
 fn vk_or_show(g: u64, n: u32, top: i32, bottom: i32, of: i32) needs { std.Unsafe, Pool } {
     let v = ld64(g + GL_VK)
-    if v == 0 { mtl_via_show(g, n, top, bottom, of) } else { vk_do_note(v, VKC_SHOW, [n, top.to_u32(), bottom.to_u32(), of.to_u32(), 0, 0]) }
+    if v == 0 { mtl_via_show(g, n, top, bottom, of) } else { vk_show_how(g, v, [n, top.to_u32(), bottom.to_u32(), of.to_u32(), 0, 0], 0) }
 }
 @overflow(wrap)
 fn vk_or_show_memory(g: u64, at: u64, w: u32, h: u32, stride: u32, rgba: u32) needs { std.Unsafe, Pool } {
@@ -481,7 +510,16 @@ fn vk_or_show_memory(g: u64, at: u64, w: u32, h: u32, stride: u32, rgba: u32) ne
     let texels = if rgba != 0 { w } else { w / 2 }
     let to = vk_upload(v, VKI_RAM, texels, h, 0, texels, h, stride / 4, (stride * h).to_u64())
     blit(to, at, stride * h)
-    vk_do_note(v, VKC_SHOW, [VKI_RAM.to_u32(), 0, 1, 1, if rgba != 0 { 0 } else { h }, texels * 2])
+    vk_show_how(g, v, [VKI_RAM.to_u32(), 0, 1, 1, if rgba != 0 { 0 } else { h }, texels * 2], if rgba != 0 { GLQ_NEVER } else { 2 })
+}
+/// Notes the picture together with what `glpost.blood` shall do to it.
+@overflow(wrap)
+fn vk_show_how(g: u64, v: u64, o: [u32; 6], flags: u32) needs { std.Unsafe, Pool } {
+    let pipe: u32 = 0
+    // The size is only known when the note is played.
+    let how = gl_nice_for(g, 0, 0, 0, 1, 1, flags)
+    if how.on { pipe = vk_pipe(v, VKP_FLAT_NICE | (if ld64(v + VKO_SURFACE) != 0 { VKD_WINDOW } else { VKD_PLAIN }) << 16, 0xF00, 0, 0) + 1 }
+    vk_do_note(v, VKC_SHOW, [o[0], o[1], o[2], o[3], o[4], o[5], pipe, how.a[1], how.b[0], how.b[1], how.b[2], how.b[3]])
 }
 fn vk_or_show_end(g: u64) needs { std.Unsafe, Pool } {
     let v = ld64(g + GL_VK)
@@ -545,7 +583,7 @@ fn vk_shut(v: u64) needs { std.Unsafe, Host, Pool } {
         vk_no_chain(v)
         if ld64(v + VKO_SURFACE) != 0 { let _ = vk_run(v, VKF_DESTROY_SURFACE, ld64(v + VKO_INSTANCE), ld64(v + VKO_SURFACE), 0, 0, 0, 0, 0, 0) }
         for k in 0..ld32(v + VKO_PIPES).to_u64() { vk_drop(v, VKF_DESTROY_PIPELINE, ld64(v + VKO_PIPE + k * VK_PIPE_SIZE + VKJ_HANDLE)) }
-        for k in 0..VKI_ALL { vk_lose(v, vk_image_at(v, k)) }
+        for k in 0..GLP_IMAGES { vk_lose(v, vk_image_at(v, k)) }
         for k in 0..ld32(r + VKR_FREE).to_u64() { vk_lose(v, v + VKO_FREE + k * VKE_SIZE) }
         for k in 0..ld32(r + VKR_BLOCKS).to_u64() { vk_drop(v, VKF_FREE, ld64(v + VKO_BLOCKS + k * 32)) }
         for k in 0..3u64 { vk_drop(v, VKF_DESTROY_TARGET, ld64(r + VKR_FB + k * 8)) }

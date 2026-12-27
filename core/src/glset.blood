@@ -60,6 +60,13 @@ pub fn gl_option(name: str, value: str) -> Option<(u32, u32)> {
             _ => 0,
         })),
         "--ssaa" => .Some((GLS_SSAA, if value == "on" { 1 } else { 0 })),
+        "--effect" => .Some((GLS_POST, match value {
+            "fxaa" => 1u32,
+            "tv" => 2,
+            "grey" => 3,
+            "sepia" => 4,
+            _ => 0,
+        })),
         _ => .None,
     }
 }
@@ -71,36 +78,42 @@ pub fn gl_told(s: (u32, u32)) -> str {
         GLS_ASPECT => "Video_Settings.AspectRatio=${[2u32, 0, 1, 3][s.1.to_u64()]}",
         GLS_WIDE => "Video_Settings.wideScreenHack=${s.1}",
         GLS_MSAA => "Video_Settings.MSAA=${1u32 << s.1}",
+        GLS_POST => "Video_Enhancements.PostProcessingShader=${GLQ_NAMES[s.1.to_u64()]}",
         _ => "Video_Settings.SSAA=${s.1}",
     }
 }
 /// Hands on what the player set; before the game runs, and whenever that changed.
-pub fn gl_apply(c: Cpu, cf: InConfig) needs { std.Unsafe } {
+pub fn gl_apply(c: Cpu, cf: InConfig) needs { std.Unsafe, Host, Pool, PoolSym } {
     gl_set(c, GLS_FILTER, in_number(cf, "Video_Enhancements.ForceTextureFiltering").to_u32())
     gl_set(c, GLS_SHARP, in_number(cf, "Video_Enhancements.MaxAnisotropy").to_u32())
     // Dolphin counts the shapes otherwise.
     gl_set(c, GLS_ASPECT, [1u32, 2, 0, 3][in_number(cf, "Video_Settings.AspectRatio").to_u64()])
     gl_set(c, GLS_WIDE, if in_on(cf, "Video_Settings.wideScreenHack") { 1 } else { 0 })
+    gl_nice_apply(c, cf)
+    glp_set(c, (if in_on(cf, "Video_Settings.HiresTextures") { 1 } else { 0 }) | (if in_on(cf, "Video_Settings.DumpTextures") { 2 } else { 0 }) | (if in_on(cf, "Video_Settings.CacheHiresTextures") { 4 } else { 0 }))
 }
 pub const GL_OPTIONS: str = "[--filter game|nearest|linear] [--anisotropy 1|2|4|8|16] [--aspect 4:3|auto|16:9|stretch] [--widescreen-hack on|off] [--msaa 1|2|4|8] [--ssaa on|off]"
 
 /// How unit `u` filters, as in the key: as the game says, changed by the settings where the game bears it. `can`
 /// is whether the hardware does the filtering. From `GetSamplerState` in Dolphin's TextureCacheBase.cpp.
 @overflow(wrap)
-fn gl_filter(c: Cpu, g: u64, u: u64, can: bool) -> u32 needs { std.Unsafe } {
+fn gl_filter(c: Cpu, g: u64, u: u64, can: bool) -> u32 needs { std.Unsafe, Pool } {
     let mode = ld32(u + T_MODE)
     let near = mode >> 4 & 1
     let far = mode >> 7 & 1
     let mip = mode >> 5 & 3
+    let own = glp_of(g, u)
     // What the game never filters is mostly text and signs, which would end up beside their pixels.
     // Nor may levels that are different pictures be taken from farther away.
-    let sharp = can && (near | far) != 0 && gl_sharp(g) != 0 && !(mip != 0 && pg_owns_mips(u))
+    let sharp = can && (near | far) != 0 && gl_sharp(g) != 0 && !(mip != 0 && if own != 0 { glp_owns_mips(g, own) } else { pg_owns_mips(u) })
     let way = if sharp { 2 } else if pg_on(c, PG_FILTER) { gl_setting(g, GLS_FILTER) } else { 0 }
     if way != 0 {
         near = way - 1
         far = near
         if mip != 0 { mip = way }
     }
+    // Dolphin uses the levels of a picture from a file even where the game's has none.
+    if own != 0 && mip == 0 && glp_more(own) != 0 { mip = 1 }
     let flat = if sharp || mip != 0 || near != far { 0 } else { 1 + near }
     near << 4 | far << 5 | mip << 6 | flat << 10 | (if sharp { 0x2000 } else { 0 })
 }

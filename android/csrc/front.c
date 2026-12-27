@@ -145,30 +145,6 @@ int32_t front_window_moved(void) {
 void front_window_done(void) { pthread_mutex_unlock(&drawing); }
 
 struct source { AAudioStream *s; uint32_t rate; };
-static struct source sources[2];
-void front_sound(uint32_t k, uint64_t frames, uint32_t n, uint32_t rate) {
-  struct source *o = &sources[k & 1];
-  if (o->s && (o->rate != rate || AAudioStream_getState(o->s) == AAUDIO_STREAM_STATE_DISCONNECTED)) {
-    AAudioStream_close(o->s);
-    o->s = 0;
-  }
-  if (!o->s) {
-    AAudioStreamBuilder *b;
-    if (AAudio_createStreamBuilder(&b) != AAUDIO_OK) return;
-    AAudioStreamBuilder_setFormat(b, AAUDIO_FORMAT_PCM_I16);
-    AAudioStreamBuilder_setChannelCount(b, 2);
-    AAudioStreamBuilder_setSampleRate(b, (int32_t)rate);
-    AAudioStreamBuilder_setBufferCapacityInFrames(b, 6000);
-    aaudio_result_t r = AAudioStreamBuilder_openStream(b, &o->s);
-    AAudioStreamBuilder_delete(b);
-    if (r != AAUDIO_OK) { o->s = 0; return; }
-    o->rate = rate;
-    AAudioStream_setBufferSizeInFrames(o->s, 4000);
-    AAudioStream_requestStart(o->s);
-  }
-  // What doesn't fit is dropped, so sound never falls behind the picture.
-  AAudioStream_write(o->s, (const void *)frames, (int32_t)n, 0);
-}
 
 uint64_t front_keys(void) { return (uint64_t)keys; }
 

@@ -72,6 +72,15 @@ namespace gekko
     glx_show_read(g, to, w, h)
 }
 
+@inline(always) fn mtl_via_picture(g: u64, n: u32, w: u32, h: u32, more: u32, kind: u32) -> bool needs { std.Unsafe, Pool } {
+    if std.os.target() is .MacOs { if mtl_on(g) { return mtl_picture(g, n, w, h, more, kind) } }
+    glx_own(g, n, w, more)
+}
+@inline(always) fn mtl_via_piece(g: u64, n: u32, l: u32, w: u32, h: u32, kind: u32, y: u32, rows: u32, from: u64) needs { std.Unsafe, Pool } {
+    if std.os.target() is .MacOs { if mtl_on(g) { return mtl_piece(g, n, l, w, h, kind, y, rows, from) } }
+    glx_level(g, n, l, w, h, kind, from)
+}
+
 /// The program for key `k`.
 fn mtl_via_program(g: u64, k: u64) -> u32 needs { std.Unsafe, Pool } {
     if std.os.target() is .MacOs { if mtl_on(g) { return mtl_program(g, k) } }

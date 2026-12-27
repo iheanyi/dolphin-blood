@@ -7,7 +7,7 @@ first of runs whose samples were compared with Dolphin's, the second only to not
 import collections, gzip, hashlib, os, random, re, struct, subprocess, sys, tempfile, zlib
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, here)
-import check_pe, mkwia
+import check_pe, mkwia, speakers
 gekko = os.path.join(here, '..', 'out', 'gekko')
 # Sample programs of devkitPro and others, which aren't in the repository.
 samples = [n + '.dol' for n in ('snd_mp3player', 'snd_oggplayer', 'snd_modplay', 'acube', 'lesson06', 'texturetest', 'triangle', 'gxSprites')]
@@ -376,8 +376,8 @@ else:
 # filtering should make it, and the fourth is a floor that anisotropic filtering makes sharper. The fifth is made for
 # 4:3 and the sixth is the same for 16:9, so showing more of the one's world has to give the other. The seventh is a
 # slanted square in one colour on another, and the ninth shows its depths.
-def scene(r, k, *how):
-    run('--renderer', r, *how, '--shot', os.path.join(tmp, 'nice'), 40 * k + 30, '--fields', 40 * k + 30, dol('nicetest.dol'))
+def scene(r, k, *how, **env):
+    run('--renderer', r, *how, '--shot', os.path.join(tmp, 'nice'), 40 * k + 30, '--fields', 40 * k + 30, dol('nicetest.dol'), **env)
     p = os.path.join(tmp, f'nice{40 * k + 30}.bmp')
     if not os.path.exists(p): return None
     b = open(p, 'rb').read()
@@ -406,6 +406,80 @@ for r in ['gl'] + ['metal'] * (sys.platform == 'darwin') + ['vulkan'] * (scene('
     deep = colours(scene(r + '-fast', 8, '--msaa', 4))
     report('antialiasing, ' + r, len(flat) == 2 and set(mixed) == quarters and each == mixed and len(deep) == 2, 'the edge is mixed from 4 samples, the depths are not')
 
+# What is done to the finished picture. The seventh scene has two flat colours, for which it is known what each
+# correction and effect makes of them; the numbers are those of Dolphin's shaders. Smoothing may only touch the edge.
+def corrected(c, space, gamma, to):
+    c = [(v / 255) ** 2.35 for v in c]
+    if space: c = [sum(v * row[k] for v, row in zip(c, space)) for k in range(3)]
+    c = [max(v, 0) for v in c]
+    return [(v * 12.92 if v <= .0031308 else 1.055 * v ** (1 / 2.4) - .055) if to == 'srgb' else v ** (1 / to) for v in c]
+def television(c, column):
+    # Pixels as large as the console's all are in the middle of a line.
+    return [((v / 255) ** 2.4 * (1 + 2 / 3) / 3 * 1.5) ** (1 / 2.2) * (1 if column % 3 == k else .7) for k, v in enumerate(c)]
+american = [[.939497, .050227, .010276], [.017756, .965825, .016420], [-.001622, -.004374, 1.005996]]
+japanese = [[.768498, -.210804, .000297], [.039790, 1.048254, .005558], [.001475, .032879, 1.365151]]
+def alike(got, want): return all(abs(g - min(max(w, 0), 1) * 255) <= 1.01 for g, w in zip(got, want))
+for r in ['gl'] + ['metal'] * (sys.platform == 'darwin') + ['vulkan'] * (scene('vulkan', 0) is not None):
+    own = scene(r + '-fast', 6)
+    pixel = lambda b, x, y: tuple(b[54 + (y * 640 + x) * 4 + k] for k in (2, 1, 0))
+    spots = [(x, y) for y in (100, 240, 380) for x in (100, 101, 102, 320, 321, 322, 500, 501, 502)] if own else []
+    flat = {pixel(own, *q) for q in spots}
+    def right(want, *how):
+        got = scene(r + '-fast', 6, *how)
+        return got is not None and all(alike(pixel(got, *q), want(pixel(own, *q), q[0])) for q in spots)
+    fix = lambda **v: [w for k, x in v.items() for w in ('--set', f'Graphics.ColorCorrection.{k}={x}')]
+    report('corrected colours, ' + r, len(flat) == 2 and right(lambda c, x: corrected(c, american, 0, 2.35), *fix(CorrectColorSpace=True))
+           and right(lambda c, x: corrected(c, None, 1, 'srgb'), *fix(CorrectGamma=True)) and right(lambda c, x: corrected(c, japanese, 1, 2.4), *fix(CorrectColorSpace=True, GameColorSpace=1, CorrectGamma=True, SDRDisplayGammaSRGB=False, SDRDisplayCustomGamma=2.4)), 'as Dolphin does')
+    smooth = scene(r + '-fast', 6, '--effect', 'fxaa')
+    changed = sum(own[k:k + 3] != smooth[k:k + 3] for k in range(54, len(own), 4)) if own and smooth else 0
+    grey = lambda c, x: [sum(c) / 765] * 3
+    brown = lambda c, x: [(.222 * c[0] + .707 * c[1] + .071 * c[2]) / 255 * k for k in (1, .75, .5)]
+    report('effects, ' + r, len(flat) == 2 and right(grey, '--effect', 'grey') and right(brown, '--effect', 'sepia') and right(television, '--effect', 'tv') and 0 < changed < 9000, f'as Dolphin\'s; smoothing changes {changed} pixels')
+
+# Textures from files. What is dumped has to be what Dolphin dumps: names and texels. Put back as it is, that changes
+# nothing; packs of one colour show that PNG and the compressed kinds are read alike, by the GPU and by us.
+def png(w, h, texels):
+    part = lambda kind, b: struct.pack('>I', len(b)) + kind + b + struct.pack('>I', zlib.crc32(kind + b))
+    rows = b''.join(b'\0' + texels[y * w * 4:(y + 1) * w * 4] for y in range(h))
+    return b'\x89PNG\r\n\x1a\n' + part(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 6, 0, 0, 0)) + part(b'IDAT', zlib.compress(rows)) + part(b'IEND', b'')
+def texels(b):
+    # Of the PNGs we write, whose rows are never filtered.
+    w, h = struct.unpack_from('>II', b, 16)
+    at, rows = 8, b''
+    while at < len(b):
+        n, kind = struct.unpack_from('>I4s', b, at)
+        if kind == b'IDAT': rows += b[at + 8:at + 8 + n]
+        at += n + 12
+    rows = zlib.decompress(rows)
+    return w, h, b''.join(rows[y * (w * 4 + 1) + 1:(y + 1) * (w * 4 + 1)] for y in range(h))
+def dds(w, h, code, block):
+    head = struct.pack('<7I44x2I4s20x5I', 124, 0x81007, h, w, 0, 0, 1, 32, 4, b'DX10' if code else b'DXT1', 0x1000, 0, 0, 0, 0)
+    return b'DDS ' + head + (struct.pack('<5I', code, 3, 0, 1, 0) if code else b'') + block * (((w + 3) // 4) * ((h + 3) // 4))
+def pack(name, make):
+    for f, (w, h, t) in dumped.items():
+        ending, b = make(w, h, t)
+        p = os.path.join(tmp, name, 'ID-nicetest', f[:-4] + ending)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        open(p, 'wb').write(b)
+    return '--textures', os.path.join(tmp, name)
+for r in ['gl'] + ['metal'] * (sys.platform == 'darwin') + ['vulkan'] * (scene('vulkan', 0) is not None):
+    to = os.path.join(tmp, 'dump-' + r)
+    run('--renderer', r + '-fast', '--dump-textures', to, '--fields', 400, dol('nicetest.dol'))
+    to = os.path.join(to, 'ID-nicetest')
+    dumped = {f: texels(open(os.path.join(to, f), 'rb').read()) for f in sorted(os.listdir(to))} if os.path.isdir(to) else {}
+    report('dumped textures, ' + r, ''.join(f'{f} {hashlib.sha256(t[2]).hexdigest()}\n' for f, t in dumped.items()) == open(dol('ref/textures.txt')).read(), f'{len(dumped)} files as Dolphin writes them')
+    same = pack('same', lambda w, h, t: ('.png', png(w, h, t)))
+    red = pack('red', lambda w, h, t: ('.png', png(w, h, b'\xff\0\0\xff' * (w * h))))
+    bc1 = pack('bc1', lambda w, h, t: ('.dds', dds(w, h, 0, struct.pack('<HHI', 0xF800, 0xF800, 0))))
+    # The seventh kind keeps the lowest bit of a colour for all four parts at once, so red comes with a trace of the rest.
+    near = pack('near', lambda w, h, t: ('.png', png(w, h, b'\xff\1\1\xff' * (w * h))))
+    bc7 = pack('bc7', lambda w, h, t: ('.dds', dds(w, h, 98, (0x40 | 0x3FFF << 7 | 0x3FFF << 49 | 3 << 63).to_bytes(16, 'little'))))
+    bad = pack('bad', lambda w, h, t: ('.png', png(w, h, t)[:60]))
+    own = scene(r + '-fast', 3)
+    show = lambda p, how='wait': scene(r + '-fast', 3, *p, GEKKO_TEXTURES=how)
+    a, b = show(red), show(near)
+    report('texture packs, ' + r, own is not None and show(same) == show(bad) == own != a != b and show(bc1) == show(bc1, 'unpack') == a and show(bc7) == show(bc7, 'unpack') == b, 'PNG and compressed ones, unpacked by the GPU or by us')
+
 for n in 'mp3player', 'oggplayer', 'modplay':
     wav = os.path.join(tmp, n + '.wav')
     run('--fields', 480, '--wav', wav, dol(f'snd_{n}.dol'))
@@ -424,6 +498,8 @@ for n in 'mp3player', 'oggplayer', 'modplay':
     wav = os.path.join(tmp, n + '.wav')
     run('--pal', '--fields', 480, '--wav', wav, dol(f'snd_{n}.dol'), dsp='hle')
     report('high-level sound ' + n, stored('sound.txt', 'dolphin_hle_' + n, heard(wav), False), "Dolphin's samples")
+
+speakers.check(report)
 
 for n in 'acube', 'lesson06', 'texturetest', 'triangle', 'gxSprites':
     for how in [], ['--threads', 0]:

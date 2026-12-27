@@ -145,6 +145,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         }, null);
         if (microphone() && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, 0);
+        share();
         start("fd:" + file, Core.folder(this), name);
     }
 
@@ -294,6 +295,17 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             }
         };
         show(new AlertDialog.Builder(this).setTitle(title).setAdapter(list, (d, i) -> pick.accept(i)));
+    }
+
+    /** Texture packs and dumps belong where a computer can reach them, so `saves/Load` and `saves/Dump` lead there. */
+    private void share() {
+        File out = getExternalFilesDir(null);
+        if (out == null) return;
+        new File(Core.folder(this)).mkdirs();
+        for (String s : new String[] { "Load", "Dump" }) {
+            new File(out, s + "/Textures").mkdirs();
+            try { android.system.Os.symlink(out + "/" + s, Core.folder(this) + "/" + s); } catch (android.system.ErrnoException e) { /* It is there already. */ }
+        }
     }
 
     // ---- Pictures ----

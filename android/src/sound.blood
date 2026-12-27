@@ -1,0 +1,102 @@
+/// Plays the machine's sound through `gekko`'s mixer, which AAudio's own thread empties at the speakers' pace.
+namespace droid
+
+extern service AuDevice {
+    fn create(builder: u64) -> i32 = "AAudio_createStreamBuilder";
+    fn set_format(b: u64, format: i32) = "AAudioStreamBuilder_setFormat";
+    fn set_channels(b: u64, n: i32) = "AAudioStreamBuilder_setChannelCount";
+    fn set_rate(b: u64, rate: i32) = "AAudioStreamBuilder_setSampleRate";
+    fn set_performance(b: u64, mode: i32) = "AAudioStreamBuilder_setPerformanceMode";
+    fn set_usage(b: u64, usage: i32) = "AAudioStreamBuilder_setUsage";
+    fn set_callback(b: u64, f: u64, data: u64) = "AAudioStreamBuilder_setDataCallback";
+    fn open(b: u64, stream: u64) -> i32 = "AAudioStreamBuilder_openStream";
+    fn delete(b: u64) -> i32 = "AAudioStreamBuilder_delete";
+    fn start(s: u64) -> i32 = "AAudioStream_requestStart";
+    fn pause(s: u64) -> i32 = "AAudioStream_requestPause";
+    fn close(s: u64) -> i32 = "AAudioStream_close";
+    fn state(s: u64) -> i32 = "AAudioStream_getState";
+    fn rate(s: u64) -> i32 = "AAudioStream_getSampleRate";
+    fn burst(s: u64) -> i32 = "AAudioStream_getFramesPerBurst";
+    fn late(s: u64) -> i32 = "AAudioStream_getXRunCount";
+    fn set_size(s: u64, frames: i32) -> i32 = "AAudioStream_setBufferSizeInFrames";
+}
+extern service AuSym { @c_symbol("au_on_android") fn au_on_sound() -> std.ffi.CFn<fn(u64, u64, u64, i32) -> i32>; }
+
+// States of a stream.
+const AU_PAUSED: i32 = 6
+const AU_GONE: i32 = 13
+
+/// `size` is how many frames AAudio itself keeps waiting, and `late` how often that was too few.
+struct AuOut { mixer: gekko.Au, stream: u64, size: i32, late: i32, fields: u32, resting: bool }
+
+@c_fn("au_on_android")
+fn au_on_sound(stream: u64, mixer: u64, out: u64, frames: i32) -> i32 {
+    provide { std.Unsafe } { provide { gekko.Pool } { gekko.au_mix(gekko.Au { at: mixer }, out, std.num.max(frames, 0).to_u32()) } }
+    0
+}
+
+/// Opens the current output for a game, as quick to respond as the device can. Without one there is no sound.
+fn au_connect(mut s: AuOut) needs { std.Unsafe, gekko.Host, AuDevice, AuSym } {
+    s.stream = 0
+    let p = gekko.Host.zeroed(4096)
+    if s.mixer.at == 0 || p == 0 { return }
+    if AuDevice.create(p) == 0 {
+        let b = gekko.ld64(p)
+        AuDevice.set_format(b, 1) // 16 bits
+        AuDevice.set_channels(b, 2)
+        AuDevice.set_rate(b, 48000)
+        AuDevice.set_performance(b, 12) // low latency
+        AuDevice.set_usage(b, 14) // a game
+        AuDevice.set_callback(b, std.ffi.CFn.raw(AuSym.au_on_sound()), s.mixer.at)
+        if AuDevice.open(b, p + 8) == 0 { s.stream = gekko.ld64(p + 8) }
+        let _ = AuDevice.delete(b)
+    }
+    gekko.Host.unmap(p, 4096)
+    if s.stream == 0 { return }
+    gekko.au_rate(s.mixer, std.num.max(AuDevice.rate(s.stream), 0).to_u32())
+    s.size = AuDevice.set_size(s.stream, AuDevice.burst(s.stream) * 2)
+    s.late = 0
+    let _ = AuDevice.start(s.stream)
+}
+fn au_begin() -> AuOut needs { std.Unsafe, gekko.Host, AuDevice, AuSym } {
+    let s = AuOut { mixer: gekko.au_open(48000), stream: 0, size: 0, late: 0, fields: 0, resting: false }
+    au_connect(mut s)
+    s
+}
+
+/// Asks the app what to do, as `Front.poll`. With IN_ASK_WAIT the next call waits for something to do, so the output rests
+/// until that is gone.
+fn au_poll(mut s: AuOut, pads: u64) -> u64 needs { std.Unsafe, AuDevice, Front } {
+    let ask = Front.poll(pads)
+    let rest = (ask & gekko.IN_ASK_WAIT) != 0
+    if rest != s.resting {
+        s.resting = rest
+        gekko.au_set(s.mixer, gekko.AU_RUNNING, if rest { 0 } else { 1 })
+        if s.stream != 0 { let _ = if rest { AuDevice.pause(s.stream) } else { AuDevice.start(s.stream) } }
+    }
+    ask
+}
+
+/// Call after each field.
+@overflow(wrap)
+fn au_play(mut s: AuOut, c: gekko.Cpu) needs { std.Unsafe, gekko.Host, gekko.Pool, AuDevice, AuSym } {
+    gekko.au_hear(s.mixer, c)
+    gekko.au_log(s.mixer, c)
+    // Headphones came or went: there is a new output.
+    if s.stream != 0 && AuDevice.state(s.stream) == AU_GONE {
+        let _ = AuDevice.close(s.stream)
+        au_connect(mut s)
+    }
+    s.fields += 1
+    if s.fields % 60 != 0 { return }
+    if s.stream == 0 {
+        au_connect(mut s)
+        return
+    }
+    // It may have been told to go on before it had come to rest.
+    if AuDevice.state(s.stream) == AU_PAUSED { let _ = AuDevice.start(s.stream) }
+    // AAudio ran dry: let it keep a little more. It never goes beyond what the device has room for.
+    let late = AuDevice.late(s.stream)
+    if late > s.late { s.size = AuDevice.set_size(s.stream, s.size + AuDevice.burst(s.stream)) }
+    s.late = late
+}

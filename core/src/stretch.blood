@@ -1,0 +1,403 @@
+/// What the speakers play, ported from Dolphin's mixer (AudioCommon/Mixer.cpp). The game's sound is cut into
+/// overlapping grains of 256 frames that fade in and out, in a queue between the machine's thread and the sound
+/// device's. The device's clock empties it. If the machine is too slow and the queue runs dry, the last half of
+/// it is played again; if the queue grows too long, its oldest part is skipped. Grains overlap, so neither clicks,
+/// and the pitch stays. The same evens out small differences between the two clocks.
+///
+/// Nothing here is part of the machine: it reads the rings that `audio.blood` and `disc.blood` fill, and is in no
+/// save state. The functions called by the sound device's thread neither allocate nor wait.
+namespace gekko
+
+/// A mixer, at a host address.
+@derive(Copy) pub struct Au { at: u64 }
+
+const AU_GRAIN: u32 = 256
+const AU_GRAINS: u64 = 256 // most in a queue
+/// Dolphin's rates are this over a divisor: 3372 for 32 kHz and 2248 for 48 kHz, as a GameCube really runs.
+const AU_DIVIDEND: f64 = 108000000.0
+
+// Settings, u32 each, for `au_set`; what the player can choose is in `in_settings`.
+pub const AU_VOLUME: u64 = 0 // 0 to 100
+pub const AU_MUTED: u64 = 4
+/// Milliseconds of sound to keep waiting, 16 to 512. The apps hand over a field at a time, so less than 40 crackles.
+pub const AU_BUFFER: u64 = 8
+pub const AU_FILL: u64 = 12 // whether to repeat sound when the machine is too slow
+pub const AU_PITCH: u64 = 16 // whether to keep the pitch when a speed limit other than 100% is set
+pub const AU_HUSH: u64 = 20 // whether to be silent while AU_FAST is on
+// What the app is doing.
+pub const AU_LIMIT: u64 = 24 // the speed limit in percent
+pub const AU_FAST: u64 = 28 // running without a limit
+pub const AU_RUNNING: u64 = 32 // 0 while paused: silence, instead of repeating
+
+const AU_RATE: u64 = 36 // u32 output rate in Hz
+const AU_GAIN: u64 = 40 // f32 volume reached; it moves gradually
+const AU_TAP: u64 = 48 // u64 ring of the last A_CAP frames played, or 0
+const AU_PLAYED: u64 = 56 // u64 frames played
+const AU_WINDOW: u64 = 0x400 // f32 x 256
+const AU_SIDE: u64 = 0x1000 // the speaker DMA's side, then the disc's
+const AU_SIDE_SIZE: u64 = 0x8_2000
+
+// Each side. The machine's thread writes the first group, the device's thread the second, and both the third.
+const AU_HEAD: u64 = 0 // u64 next grain to fill
+const AU_DIVISOR: u64 = 8 // u32
+const AU_SEEN: u64 = 12 // u32 frames taken from the ring
+const AU_NEXT: u64 = 16 // u32 position in the grain being filled
+const AU_DROPS: u64 = 20 // u32 grains there was no room for
+const AU_TAIL: u64 = 128 // u64 next grain to play
+const AU_INDEX: u64 = 136 // u32 position in the front grain, 8.24 bits
+const AU_FADE: u64 = 140 // f32
+const AU_ERROR: u64 = 144 // f32 x 2 rounding carried to the next frame
+const AU_FILLS: u64 = 152 // u32 times the queue ran dry
+const AU_SKIPS: u64 = 156 // u32 times it was too long
+const AU_FADING: u64 = 256 // u64
+const AU_LOOPING: u64 = 264 // u64
+const AU_FILLING: u64 = 0x800 // f32 x 2 x 256
+const AU_FRONT: u64 = 0x1000
+const AU_BACK: u64 = 0x1800
+const AU_QUEUE: u64 = 0x2000
+
+/// The rising half of the grains' shape; the other half mirrors it, and the two add up to 1.
+const AU_RISE: [f32; 128] = [
+    0.0000016272, 0.0000050749, 0.0000113187, 0.0000216492, 0.0000377350, 0.0000616906, 0.0000961509, 0.0001443499,
+    0.0002102045, 0.0002984010, 0.0004144844, 0.0005649486, 0.0007573262, 0.0010002765, 0.0013036694, 0.0016786636,
+    0.0021377783, 0.0026949534, 0.0033656000, 0.0041666352, 0.0051165029, 0.0062351752, 0.0075441359, 0.0090663409,
+    0.0108261579, 0.0128492811, 0.0151626215, 0.0177941726, 0.0207728499, 0.0241283062, 0.0278907219, 0.0320905724,
+    0.0367583739, 0.0419244083, 0.0476184323, 0.0538693708, 0.0607049996, 0.0681516192, 0.0762337261, 0.0849736833,
+    0.0943913952, 0.1045039915, 0.1153255250, 0.1268666867, 0.1391345431, 0.1521323012, 0.1658591025, 0.1803098534,
+    0.1954750915, 0.2113408944, 0.2278888303, 0.2450959552, 0.2629348550, 0.2813737361, 0.3003765625, 0.3199032396,
+    0.3399098438, 0.3603488941, 0.3811696664, 0.4023185434, 0.4237393998, 0.4453740162, 0.4671625177, 0.4890438330,
+    0.5109561670, 0.5328374823, 0.5546259838, 0.5762606002, 0.5976814566, 0.6188303336, 0.6396511059, 0.6600901562,
+    0.6800967604, 0.6996234375, 0.7186262639, 0.7370651450, 0.7549040448, 0.7721111697, 0.7886591056, 0.8045249085,
+    0.8196901466, 0.8341408975, 0.8478676988, 0.8608654569, 0.8731333133, 0.8846744750, 0.8954960085, 0.9056086048,
+    0.9150263167, 0.9237662739, 0.9318483808, 0.9392950004, 0.9461306292, 0.9523815677, 0.9580755917, 0.9632416261,
+    0.9679094276, 0.9721092781, 0.9758716938, 0.9792271501, 0.9822058274, 0.9848373785, 0.9871507189, 0.9891738421,
+    0.9909336591, 0.9924558641, 0.9937648248, 0.9948834971, 0.9958333648, 0.9966344000, 0.9973050466, 0.9978622217,
+    0.9983213364, 0.9986963306, 0.9989997235, 0.9992426738, 0.9994350514, 0.9995855156, 0.9997015990, 0.9997897955,
+    0.9998556501, 0.9999038491, 0.9999383094, 0.9999622650, 0.9999783508, 0.9999886813, 0.9999949251, 0.9999983728,
+]
+
+/// A mixer for a device that plays `rate` frames a second. `at` is 0 if there is no memory.
+@overflow(wrap)
+pub fn au_open(rate: u32) -> Au needs { std.Unsafe, Host } {
+    let a = Au { at: Host.zeroed(AU_SIDE + AU_SIDE_SIZE * 2) }
+    if a.at == 0 { return a }
+    for q in [(AU_VOLUME, 100u32), (AU_BUFFER, 80), (AU_FILL, 1), (AU_LIMIT, 100), (AU_RUNNING, 1), (AU_RATE, rate)] { st32(a.at + q.0, q.1) }
+    au_stf(a.at + AU_GAIN, 1.0f32)
+    for k in 0..128u64 {
+        au_stf(a.at + AU_WINDOW + k * 4, AU_RISE[k])
+        au_stf(a.at + AU_WINDOW + (255 - k) * 4, AU_RISE[k])
+    }
+    for k in 0..2u64 {
+        let f = a.at + AU_SIDE + k * AU_SIDE_SIZE
+        st32(f + AU_DIVISOR, if k == 0 { 3372 } else { 2248 })
+        au_stf(f + AU_FADE, 1.0f32)
+    }
+    a
+}
+/// The device's real rate, where it only shows once it is open.
+pub fn au_rate(a: Au, rate: u32) needs { std.Unsafe } { if a.at != 0 && rate != 0 { st32(a.at + AU_RATE, rate) } }
+
+/// Changes a setting, at any time.
+pub fn au_set(a: Au, what: u64, v: u32) needs { std.Unsafe } {
+    if a.at == 0 { return }
+    st32(a.at + what, match what {
+        AU_VOLUME => std.num.min(v, 100),
+        AU_BUFFER => std.num.min(std.num.max(v, 16), 512),
+        AU_LIMIT => v,
+        _ => if v != 0 { 1 } else { 0 },
+    })
+}
+/// Passes on what the player chose. Call at the start and after a change.
+pub fn au_apply(a: Au, cf: InConfig) needs { std.Unsafe } {
+    for q in [(AU_VOLUME, "DSP.Volume"), (AU_BUFFER, "Core.AudioBufferSize")] { au_set(a, q.0, in_number(cf, q.1).to_u32()) }
+    for q in [(AU_MUTED, "DSP.Muted"), (AU_FILL, "Core.AudioFillGaps"), (AU_PITCH, "Core.AudioPreservePitch"), (AU_HUSH, "DSP.MuteOnDisabledSpeedLimit")] {
+        au_set(a, q.0, if in_on(cf, q.1) { 1 } else { 0 })
+    }
+}
+/// Passes on how the game is played. Call before each field, or in place of it with `runs` false.
+pub fn au_follow(a: Au, g: InPlay, runs: bool) needs { std.Unsafe } {
+    au_set(a, AU_LIMIT, std.num.max(in_play_speed(g), 0).to_u32())
+    au_set(a, AU_FAST, if g.fast || g.faster { 1 } else { 0 })
+    au_set(a, AU_RUNNING, if runs { 1 } else { 0 })
+}
+/// The same as `au_set` from text, as in "volume=50". False if there is no such setting.
+pub fn au_option(a: Au, text: str) -> bool needs { std.Unsafe } {
+    let p = text.split("=")
+    if p.len() != 2 { return false }
+    let what = match p[0] {
+        "volume" => AU_VOLUME,
+        "muted" => AU_MUTED,
+        "buffer" => AU_BUFFER,
+        "fill" => AU_FILL,
+        "pitch" => AU_PITCH,
+        "hush" => AU_HUSH,
+        "limit" => AU_LIMIT,
+        "fast" => AU_FAST,
+        "running" => AU_RUNNING,
+        _ => return false,
+    }
+    au_set(a, what, std.num.min(std.num.parse_u64(p[1]) catch { _ => return false }, 0xFFFF).to_u32())
+    true
+}
+
+@inline(always) fn au_ldf(p: u64) -> f32 needs { std.Unsafe } { std.f32.from_bits(ld32(p)) }
+@inline(always) fn au_stf(p: u64, v: f32) needs { std.Unsafe } { st32(p, v.to_bits()) }
+
+// ---- The machine's thread ------------------------------------------------------------------------------
+
+/// Takes the sound the machine made since the last call. Call after each field.
+pub fn au_hear(a: Au, c: Cpu) needs { std.Unsafe, Pool } {
+    if a.at == 0 { return }
+    let f = a.at + AU_SIDE
+    au_push(a, f, c.st + A_RING, get(c, A_FRAMES), if speaker_rate(c) == 32000 { 3372 } else { 2248 })
+    au_push(a, f + AU_SIDE_SIZE, c.st + D_RING, get(c, D_FRAMES), if stream_rate(c) == 32000 { 3372 } else { 2248 })
+}
+
+@overflow(wrap)
+fn au_push(a: Au, f: u64, ring: u64, total: u32, divisor: u32) needs { std.Unsafe, Pool } {
+    let from = ld32(f + AU_SEEN)
+    st32(f + AU_SEEN, total)
+    st32(f + AU_DIVISOR, divisor)
+    // More than several fields' worth means that a state was loaded, and not that this was played.
+    if total - from > 0x2000 { return }
+    let at = ld32(f + AU_NEXT)
+    for k in 0..total - from {
+        let w = ld32(ring + ((from + k) % A_CAP).to_u64() * 4)
+        let p = f + AU_FILLING + at.to_u64() * 8
+        au_stf(p, ((w << 16).to_i32() >> 16).to_f32())
+        au_stf(p + 4, (w.to_i32() >> 16).to_f32())
+        at = at + 1 & AU_GRAIN - 1
+        // Each grain starts halfway into the one before.
+        if (at & AU_GRAIN / 2 - 1) == 0 { au_enqueue(a, f, at) }
+    }
+    st32(f + AU_NEXT, at)
+}
+
+@overflow(wrap)
+fn au_enqueue(a: Au, f: u64, start: u32) needs { std.Unsafe, Pool } {
+    let head = ld64(f + AU_HEAD)
+    let next = (head + 1) % AU_GRAINS
+    if next == Pool.load(f + AU_TAIL) {
+        st32(f + AU_DROPS, ld32(f + AU_DROPS) + 1)
+        return
+    }
+    let to = f + AU_QUEUE + head * 2048
+    for k in 0..AU_GRAIN {
+        let p = f + AU_FILLING + (k + start & AU_GRAIN - 1).to_u64() * 8
+        let w = au_ldf(a.at + AU_WINDOW + k.to_u64() * 4)
+        au_stf(to + k.to_u64() * 8, au_ldf(p) * w)
+        au_stf(to + k.to_u64() * 8 + 4, au_ldf(p + 4) * w)
+    }
+    Pool.store(f + AU_HEAD, next)
+    Pool.store(f + AU_FADING, 0)
+    Pool.store(f + AU_LOOPING, 0)
+}
+
+// ---- The sound device's thread -------------------------------------------------------------------------
+
+/// Copies the next grain to `to`, keeping the queue about `want` grains long. True if the sound should fade out,
+/// because nothing new has come since it was last repeated.
+@overflow(wrap)
+fn au_dequeue(a: Au, f: u64, to: u64, want: u64) -> bool needs { std.Unsafe, Pool } {
+    let head = Pool.load(f + AU_HEAD)
+    let tail = ld64(f + AU_TAIL)
+    if want < (head - tail) % AU_GRAINS {
+        tail = (head - (want / 2 + 1)) % AU_GRAINS
+        st32(f + AU_SKIPS, ld32(f + AU_SKIPS) + 1)
+    }
+    let next = (tail + 1) % AU_GRAINS
+    if next == head {
+        if ld32(a.at + AU_FILL) == 0 || ld32(a.at + AU_RUNNING) == 0 {
+            for k in 0..AU_GRAIN.to_u64() { st64(to + k * 8, 0) }
+            Pool.store(f + AU_FADING, 0)
+            Pool.store(f + AU_LOOPING, 0)
+            return false
+        }
+        next = (head - (std.num.max(want / 2, 2) - 1)) % AU_GRAINS
+        Pool.store(f + AU_FADING, Pool.load(f + AU_LOOPING))
+        Pool.store(f + AU_LOOPING, 1)
+        st32(f + AU_FILLS, ld32(f + AU_FILLS) + 1)
+    }
+    for k in 0..AU_GRAIN.to_u64() { st64(to + k * 8, ld64(f + AU_QUEUE + tail * 2048 + k * 8)) }
+    Pool.store(f + AU_TAIL, next)
+    Pool.load(f + AU_FADING) != 0
+}
+
+/// To the nearest whole number, halves away from 0, within 16 bits.
+@inline(always) @overflow(wrap)
+fn au_round(x: f32) -> i32 {
+    let v = x.to_f64()
+    let n = if v < 0.0 { 0 - std.f64.floor(0.5 - v).to_i32() } else { std.f64.floor(v + 0.5).to_i32() }
+    std.num.min(std.num.max(n, -0x8000), 0x7FFF)
+}
+
+/// Adds one side to the `n` frames at `out`.
+@overflow(wrap)
+fn au_mix_side(a: Au, f: u64, out: u64, n: u32) needs { std.Unsafe, Pool } {
+    let to_rate = ld32(a.at + AU_RATE).to_f64()
+    let rate = AU_DIVIDEND / ld32(f + AU_DIVISOR).to_f64()
+    let limit = ld32(a.at + AU_LIMIT)
+    if ld32(a.at + AU_PITCH) == 0 && limit != 0 && limit != 100 { rate = rate * (limit.to_f32() / 100.0f32).to_f64() }
+    let step = std.f64.floor(16777216.0 * rate / to_rate + 0.5).to_u32()
+    // Fading takes the same time at any rate.
+    let rise = (0.0 - std.f64.expm1(-1.0 / (to_rate * 0.008))).to_f32()
+    let fall = (0.0 - std.f64.expm1(-1.0 / (to_rate * 0.064))).to_f32()
+    let waiting = std.f64.floor(ld32(a.at + AU_BUFFER).to_f64() * rate / 1000.0 + 0.5).to_u64()
+    let want = std.num.min(std.num.max(waiting / 128, 4), AU_GRAINS)
+    let fading = Pool.load(f + AU_FADING) != 0
+    let index = ld32(f + AU_INDEX)
+    let fade = au_ldf(f + AU_FADE)
+    let front = f + AU_FRONT
+    let back = f + AU_BACK
+    for i in 0..n {
+        index += step
+        // The two grains are half a grain apart. One that has just wrapped around is used up.
+        if index < step { fading = au_dequeue(a, f, front, want) } else if index + 0x8000_0000 < step { fading = au_dequeue(a, f, back, want) }
+        let x = index >> 24
+        // Six points, third order Hermite, from "Polynomial Interpolators for High-Quality Resampling of Over
+        // Sampled Audio" by Olli Niemitalo.
+        let t = (index & 0xFF_FFFF).to_f32() / 16777216.0f32
+        let t2 = t * t
+        let t3 = t2 * t
+        let c0 = (t - 2.0f32 * t2 + t3) / 12.0f32
+        let c1 = (0.0f32 - 8.0f32 * t + 15.0f32 * t2 - 7.0f32 * t3) / 12.0f32
+        let c2 = (3.0f32 - 7.0f32 * t2 + 4.0f32 * t3) / 3.0f32
+        let c3 = (2.0f32 * t + 5.0f32 * t2 - 4.0f32 * t3) / 3.0f32
+        let c4 = (0.0f32 - t - 6.0f32 * t2 + 7.0f32 * t3) / 12.0f32
+        let c5 = (t2 - t3) / 12.0f32
+        fade += if fading { fall * (0.0f32 - fade) } else { rise * (1.0f32 - fade) }
+        for side in 0..2u64 {
+            let v = au_point(front, back, x - 2, side) * c0 + au_point(front, back, x - 1, side) * c1 + au_point(front, back, x, side) * c2 + au_point(front, back, x + 1, side) * c3 + au_point(front, back, x + 2, side) * c4 + au_point(front, back, x + 3, side) * c5
+            let p = out + i.to_u64() * 4 + side * 2
+            let e = f + AU_ERROR + side * 4
+            v = v * fade + (((ld16(p).to_u32() << 16).to_i32() >> 16).to_f32() - au_ldf(e))
+            let s = au_round(v)
+            au_stf(e, std.f32.min(std.f32.max(s.to_f32() - v, -1.0f32), 1.0f32))
+            st16(p, s.to_u32().to_u16())
+        }
+    }
+    st32(f + AU_INDEX, index)
+    au_stf(f + AU_FADE, fade)
+}
+@inline(always) @overflow(wrap)
+fn au_point(front: u64, back: u64, x: u32, side: u64) -> f32 needs { std.Unsafe } {
+    au_ldf(front + (x & 255).to_u64() * 8 + side * 4) + au_ldf(back + (x + 128 & 255).to_u64() * 8 + side * 4)
+}
+
+/// Writes the next `n` frames, 16-bit left and right, to `out`. For the sound device's thread.
+@overflow(wrap)
+pub fn au_mix(a: Au, out: u64, n: u32) needs { std.Unsafe, Pool } {
+    for k in 0..n.to_u64() { st32(out + k * 4, 0) }
+    au_mix_side(a, a.at + AU_SIDE, out, n)
+    au_mix_side(a, a.at + AU_SIDE + AU_SIDE_SIZE, out, n)
+    // The volume takes 10 ms from one end to the other, so that changing it doesn't click.
+    let silent = ld32(a.at + AU_MUTED) != 0 || ld32(a.at + AU_HUSH) != 0 && ld32(a.at + AU_FAST) != 0
+    let goal = if silent { 0.0f32 } else { ld32(a.at + AU_VOLUME).to_f32() / 100.0f32 }
+    let gain = au_ldf(a.at + AU_GAIN)
+    let pace = 100.0f32 / ld32(a.at + AU_RATE).to_f32()
+    if gain != 1.0f32 || goal != 1.0f32 {
+        for k in 0..n.to_u64() {
+            gain = if gain < goal { std.f32.min(gain + pace, goal) } else { std.f32.max(gain - pace, goal) }
+            for side in 0..2u64 {
+                let p = out + k * 4 + side * 2
+                st16(p, au_round(((ld16(p).to_u32() << 16).to_i32() >> 16).to_f32() * gain).to_u32().to_u16())
+            }
+        }
+        au_stf(a.at + AU_GAIN, gain)
+    }
+    let tap = ld64(a.at + AU_TAP)
+    let played = ld64(a.at + AU_PLAYED)
+    if tap != 0 { for k in 0..n.to_u64() { st32(tap + (played + k) % A_CAP.to_u64() * 4, ld32(out + k * 4)) } }
+    Pool.store(a.at + AU_PLAYED, played + n.to_u64())
+}
+
+// ---- Looking at it -------------------------------------------------------------------------------------
+
+/// How often sound was repeated, skipped and lost, on the side that has the most of it.
+@overflow(wrap)
+pub fn au_report(a: Au) -> str needs { std.Unsafe } {
+    if a.at == 0 { return "no sound" }
+    let n = [0u32; 3]
+    for k in 0..2u64 {
+        let f = a.at + AU_SIDE + k * AU_SIDE_SIZE
+        for q in [(0u64, AU_FILLS), (1, AU_SKIPS), (2, AU_DROPS)] { n[q.0] = std.num.max(n[q.0], ld32(f + q.1)) }
+    }
+    "sound: ${n[0]} gaps filled, ${n[1]} skips, ${n[2]} grains lost in ${ld64(a.at + AU_PLAYED) * 1000 / ld32(a.at + AU_RATE).to_u64()} ms played"
+}
+
+/// Writes that to the log now and then. Call after each field.
+pub fn au_log(a: Au, c: Cpu) needs { std.Unsafe, Host } { if get(c, H_FRAMES) % 300 == 0 { log_line(au_report(a)) } }
+
+/// Keeps what is played, for `au_taken`.
+pub fn au_record(a: Au) needs { std.Unsafe, Host } { if a.at != 0 { st64(a.at + AU_TAP, Host.zeroed(A_CAP.to_u64() * 4)) } }
+/// Appends what was played since frame `from`; returns the new position. Call at least once a second.
+@overflow(wrap)
+pub fn au_taken(a: Au, from: u64, mut out: Vec<u8>) -> u64 needs { std.Unsafe, Pool } {
+    let to = Pool.load(a.at + AU_PLAYED)
+    for k in from..to {
+        let w = ld32(ld64(a.at + AU_TAP) + k % A_CAP.to_u64() * 4)
+        for b in 0..4u32 { out.push((w >> (b * 8)).to_u8()) }
+    }
+    to
+}
+
+/// A sound device without one: it plays as much as a machine running at `speeds` percent leaves time for, each for
+/// a second in turn. For `gekko --heard`.
+pub struct AuStage { a: Au, speeds: Vec<u64>, owed: u64, out: u64, taken: u64, sound: Vec<u8> }
+
+pub fn au_stage(cf: InConfig, options: Vec<str>, speeds: str) -> Option<AuStage> needs { std.Unsafe, Host } {
+    let s = AuStage { a: au_open(48000), speeds: [], owed: 0, out: Host.zeroed(0x1000), taken: 0, sound: [] }
+    if s.a.at == 0 || s.out == 0 { return .None }
+    au_record(s.a)
+    au_apply(s.a, cf)
+    for o in options { if !au_option(s.a, o) { return .None } }
+    for v in speeds.split(",") { s.speeds.push(std.num.max(std.num.parse_u64(v) ?? 100, 1)) }
+    .Some(s)
+}
+/// Plays while the machine runs `cycles`, in the device's usual 512 frames at a time.
+@overflow(wrap)
+pub fn au_perform(mut s: AuStage, cycles: u64) needs { std.Unsafe, Pool } {
+    let speed = s.speeds[s.taken / 48000 % s.speeds.len()]
+    s.owed += cycles * 100 * 48000 / speed
+    while s.owed >= 512 * 486_000_000 {
+        s.owed -= 512 * 486_000_000
+        au_mix(s.a, s.out, 512)
+        s.taken = au_taken(s.a, s.taken, mut s.sound)
+    }
+}
+pub fn au_performed(s: AuStage) -> Vec<u8> { wav_file(48000, s.sound) }
+
+/// Performs a sound file as if a game had made it, and another as if it came from its disc. The first is at
+/// 32 or 48 kHz, the second at 48.
+@overflow(wrap)
+pub fn au_perform_file(mut s: AuStage, speaker: [u8], disc: [u8]) needs { std.Unsafe, Host, Pool } {
+    if speaker.len() < 44 { return }
+    let ring = Host.zeroed(A_CAP.to_u64() * 4)
+    if ring == 0 { return }
+    let slow = speaker[24].to_u32() | speaker[25].to_u32() << 8 != 48000
+    let field: u64 = 8_108_100
+    let n: u64 = 0
+    while true {
+        n += 1
+        for q in [(0u64, if slow { 15174u64 } else { 10116 }), (1, 10116)] {
+            let f = s.a.at + AU_SIDE + q.0 * AU_SIDE_SIZE
+            let to = n * field / q.1
+            for k in (n - 1) * field / q.1..to {
+                let at = 44 + k * 4
+                let w: u32 = 0
+                if q.0 == 0 {
+                    if at + 4 > speaker.len() {
+                        Host.unmap(ring, A_CAP.to_u64() * 4)
+                        return
+                    }
+                    for b in 0..4u64 { w |= speaker[at + b].to_u32() << (b * 8).to_u32() }
+                } else if at + 4 <= disc.len() {
+                    for b in 0..4u64 { w |= disc[at + b].to_u32() << (b * 8).to_u32() }
+                }
+                st32(ring + k % A_CAP.to_u64() * 4, w)
+            }
+            au_push(s.a, f, ring, to.to_u32(), if q.1 == 15174 { 3372 } else { 2248 })
+        }
+        au_perform(mut s, field)
+    }
+}

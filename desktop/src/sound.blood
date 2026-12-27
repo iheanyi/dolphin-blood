@@ -1,66 +1,68 @@
-/// Plays the machine's two sound sources: the speaker DMA and audio streamed from the disc.
+/// Plays the machine's sound through `gekko`'s mixer, which SDL's own thread empties at the speakers' pace.
 namespace desktop
 
-priv extern service Audio {
+priv extern service AuSdl {
     fn SDL_InitSubSystem(flags: u32) -> bool = "SDL_InitSubSystem";
+    fn SDL_SetHint(name: std.ffi.CStr, value: std.ffi.CStr) -> bool = "SDL_SetHint";
     fn SDL_OpenAudioDeviceStream(device: u32, spec: u64, callback: u64, data: u64) -> u64 = "SDL_OpenAudioDeviceStream";
-    fn SDL_SetAudioStreamFormat(stream: u64, src: u64, dst: u64) -> bool = "SDL_SetAudioStreamFormat";
     fn SDL_PutAudioStreamData(stream: u64, data: u64, len: i32) -> bool = "SDL_PutAudioStreamData";
-    fn SDL_GetAudioStreamQueued(stream: u64) -> i32 = "SDL_GetAudioStreamQueued";
     fn SDL_GetAudioStreamData(stream: u64, data: u64, len: i32) -> i32 = "SDL_GetAudioStreamData";
     fn SDL_DestroyAudioStream(stream: u64) = "SDL_DestroyAudioStream";
     fn SDL_ResumeAudioStreamDevice(stream: u64) -> bool = "SDL_ResumeAudioStreamDevice";
 }
+extern service AuSym { @c_symbol("au_on_mac") fn au_on_sound() -> std.ffi.CFn<fn(u64, u64, i32, i32)>; }
 
-/// Most sound to keep waiting, in frames. More would lag behind the picture.
-const LAG: u32 = 6000
+/// Frames mixed at a time.
+const AU_ONCE: u32 = 512
 
-struct Source { stream: u64, heard: u32, rate: u32 }
-struct Sound { spec: u64, speaker: Source, disc: Source }
+/// `heard` is a file for what is played, or "".
+struct AuOut { mixer: gekko.Au, heard: str, taken: u64, kept: Vec<u8> }
 
+/// SDL wants `more` bytes. `data` holds the mixer's address and, from byte 16, room for the frames.
+@c_fn("au_on_mac") @overflow(wrap)
+fn au_on_sound(data: u64, stream: u64, more: i32, total: i32) {
+    provide { std.Unsafe } { provide { gekko.Pool, AuSdl } {
+        let left = std.num.max(more, 0).to_u32() + 3 >> 2
+        while left != 0 {
+            let n = std.num.min(left, AU_ONCE)
+            gekko.au_mix(gekko.Au { at: gekko.ld64(data) }, data + 16, n)
+            if !AuSdl.SDL_PutAudioStreamData(stream, data + 16, (n * 4).to_i32()) { return }
+            left -= n
+        }
+    } }
+}
+
+/// Writes SDL's description of signed 16-bit little-endian sound to `p`.
 @overflow(wrap)
-fn set_spec(p: u64, rate: u32) needs { std.Unsafe } {
-    gekko.st32(p, 0x8010) // signed 16-bit little-endian
-    gekko.st32(p + 4, 2)
+fn au_format(p: u64, channels: u32, rate: u32) needs { std.Unsafe } {
+    gekko.st32(p, 0x8010)
+    gekko.st32(p + 4, channels)
     gekko.st32(p + 8, rate)
 }
 
-fn open_source(spec: u64) -> Source needs { std.Unsafe, Audio } {
-    let stream = Audio.SDL_OpenAudioDeviceStream(0xFFFF_FFFF, spec, 0, 0)
-    if stream != 0 { let _ = Audio.SDL_ResumeAudioStreamDevice(stream) }
-    Source { stream, heard: 0, rate: 48000 }
-}
-
 /// Opens the default output. Without one, the machine just runs silently.
-fn open_sound() -> Sound needs { std.Unsafe, gekko.Host, Audio } {
-    let spec = gekko.Host.zeroed(4096)
-    set_spec(spec, 48000)
-    if !Audio.SDL_InitSubSystem(0x10) { return Sound { spec, speaker: silent(), disc: silent() } }
-    Sound { spec, speaker: open_source(spec), disc: open_source(spec) }
-}
-fn silent() -> Source { Source { stream: 0, heard: 0, rate: 48000 } }
-
-/// Queues the frames a ring gained since the last call.
-@overflow(wrap)
-fn feed(mut s: Source, spec: u64, ring: u64, total: u32, rate: u32) needs { std.Unsafe, Audio } {
-    let n = total - s.heard
-    let from = s.heard % gekko.A_CAP
-    s.heard = total
-    if s.stream == 0 || n == 0 || n > gekko.A_CAP { return }
-    if rate != s.rate {
-        s.rate = rate
-        set_spec(spec, rate)
-        let _ = Audio.SDL_SetAudioStreamFormat(s.stream, spec, 0)
+fn au_begin(heard: str) -> AuOut needs { std.Unsafe, gekko.Host, AuSdl, AuSym } {
+    let s = AuOut { mixer: gekko.au_open(48000), heard: heard.clone(), taken: 0, kept: [] }
+    let data = gekko.Host.zeroed(4096)
+    if s.mixer.at == 0 || data == 0 { return s }
+    if heard != "" { gekko.au_record(s.mixer) }
+    gekko.st64(data, s.mixer.at)
+    au_format(data + 16, 2, 48000)
+    let _ = AuSdl.SDL_SetHint(c"SDL_AUDIO_DEVICE_SAMPLE_FRAMES", c"512")
+    if AuSdl.SDL_InitSubSystem(0x10) {
+        let stream = AuSdl.SDL_OpenAudioDeviceStream(0xFFFF_FFFF, data + 16, std.ffi.CFn.raw(AuSym.au_on_sound()), data)
+        if stream != 0 { let _ = AuSdl.SDL_ResumeAudioStreamDevice(stream) }
     }
-    if Audio.SDL_GetAudioStreamQueued(s.stream) > (LAG * 4).to_i32() { return }
-    let first = std.num.min(n, gekko.A_CAP - from)
-    let _ = Audio.SDL_PutAudioStreamData(s.stream, ring + from.to_u64() * 4, (first * 4).to_i32())
-    if n > first { let _ = Audio.SDL_PutAudioStreamData(s.stream, ring, ((n - first) * 4).to_i32()) }
+    s
 }
 
-fn play(mut s: Sound, c: gekko.Cpu) needs { std.Unsafe, Audio } {
-    feed(mut s.speaker, s.spec, c.st + gekko.A_RING, gekko.get(c, gekko.A_FRAMES), gekko.speaker_rate(c))
-    feed(mut s.disc, s.spec, c.st + gekko.D_RING, gekko.get(c, gekko.D_FRAMES), gekko.stream_rate(c))
+/// Call after each field.
+fn au_play(mut s: AuOut, c: gekko.Cpu) needs { std.Unsafe, gekko.Host, gekko.Pool, std.sys.Fs } {
+    gekko.au_hear(s.mixer, c)
+    gekko.au_log(s.mixer, c)
+    if s.heard == "" || s.mixer.at == 0 { return }
+    s.taken = gekko.au_taken(s.mixer, s.taken, mut s.kept)
+    if gekko.get(c, gekko.H_FRAMES) % 60 == 0 { std.sys.Fs.write(s.heard, s.kept) catch { _ => () } }
 }
 
 /// The computer's microphone, while `rate` isn't 0. `room` is for 4 KiB of its sound.
@@ -68,19 +70,18 @@ struct Mic { stream: u64, rate: u32, room: u64 }
 
 /// Gives the game's microphones what the computer's heard, which is on only while a game listens.
 @overflow(wrap)
-fn listen(mut s: Mic, c: gekko.Cpu) needs { std.Unsafe, Audio } {
+fn listen(mut s: Mic, c: gekko.Cpu) needs { std.Unsafe, AuSdl } {
     let rate = std.num.max(gekko.pe_mic_rate(c, 0), gekko.pe_mic_rate(c, 1))
     if rate != s.rate {
-        if s.stream != 0 { Audio.SDL_DestroyAudioStream(s.stream) }
+        if s.stream != 0 { AuSdl.SDL_DestroyAudioStream(s.stream) }
         s.stream = 0
         s.rate = rate
         if rate == 0 { return }
-        set_spec(s.room, rate)
-        gekko.st32(s.room + 4, 1)
-        s.stream = Audio.SDL_OpenAudioDeviceStream(0xFFFF_FFFE, s.room, 0, 0)
-        if s.stream != 0 { let _ = Audio.SDL_ResumeAudioStreamDevice(s.stream) }
+        au_format(s.room, 1, rate)
+        s.stream = AuSdl.SDL_OpenAudioDeviceStream(0xFFFF_FFFE, s.room, 0, 0)
+        if s.stream != 0 { let _ = AuSdl.SDL_ResumeAudioStreamDevice(s.stream) }
     }
     if s.stream == 0 { return }
-    let n = Audio.SDL_GetAudioStreamData(s.stream, s.room, 4096)
+    let n = AuSdl.SDL_GetAudioStreamData(s.stream, s.room, 4096)
     if n > 1 { for k in 0..2u32 { gekko.pe_mic_hear(c, k, s.room, (n / 2).to_u32()) } }
 }

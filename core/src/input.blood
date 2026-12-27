@@ -31,11 +31,27 @@ pub fn in_settings() -> Vec<InSetting> { [
     in_row("Graphics", "Video_Enhancements.ForceTextureFiltering", "0=As the game says|1=Nearest|2=Linear", "0", IN_NOW, IN_BOTH, "Texture filtering", "Nearest shows every texel, linear blurs them all"),
     in_row("Graphics", "Video_Settings.MSAA", "1=Off|2=2 samples|4=4 samples|8=8 samples", "1", IN_START, IN_BOTH, "Antialiasing", "Smooth edges, or as smooth as this GPU can. Not while drawing is exact"),
     in_row("Graphics", "Video_Settings.SSAA", "switch", "False", IN_START, IN_BOTH, "Antialiasing within textures too", "Works out the colour of every sample, which is much slower"),
+    in_row("Graphics", "Video_Settings.HiresTextures", "switch", "True", IN_NOW, IN_BOTH, "Texture packs", "Draws the pictures in the folder Load/Textures instead of the game's own, if there are any for it. Not with the software renderer"),
+    in_row("Graphics", "Video_Settings.CacheHiresTextures", "switch", "False", IN_NOW, IN_BOTH, "Read all of a texture pack early", "So that none comes late, which takes much memory"),
+    in_row("Graphics", "Video_Settings.DumpTextures", "switch", "False", IN_NOW, IN_BOTH, "Write the game's textures to files", "Into the folder Dump/Textures, for making a pack"),
+    in_row("Graphics", "Video_Enhancements.PostProcessingShader", "None=None|FXAA=Smooth edges (FXAA)|crt_pi=Old television|grayscale=Grey|sepia=Sepia", "None", IN_NOW, IN_BOTH, "Effect", "Changes the finished picture. Not with the software renderer"),
+    in_row("Graphics", "Graphics.ColorCorrection.CorrectColorSpace", "switch", "False", IN_NOW, IN_BOTH, "Correct the colours", "Televisions showed them a little differently than monitors do"),
+    in_row("Graphics", "Graphics.ColorCorrection.GameColorSpace", "0=American|1=Japanese|2=European", "0", IN_NOW, IN_BOTH, "Colours the game was made for", "When they are corrected"),
+    in_row("Graphics", "Graphics.ColorCorrection.CorrectGamma", "switch", "False", IN_NOW, IN_BOTH, "Correct the gamma", "How bright what lies between black and white is"),
+    in_row("Graphics", "Graphics.ColorCorrection.GameGamma", "2.2|2.25|2.3|2.35|2.4|2.5|2.6|2.7|2.8", "2.35", IN_NOW, IN_BOTH, "Gamma the game was made for", "More is darker. Only when something is corrected"),
+    in_row("Graphics", "Graphics.ColorCorrection.SDRDisplayGammaSRGB", "switch", "True", IN_NOW, IN_BOTH, "This screen is sRGB", "As nearly all are"),
+    in_row("Graphics", "Graphics.ColorCorrection.SDRDisplayCustomGamma", "2.2|2.25|2.3|2.35|2.4", "2.2", IN_NOW, IN_BOTH, "This screen's gamma", "If it isn't sRGB"),
     in_row("Graphics", "App.CpuVertices", "False=GPU|True=Processor", "False", IN_START, IN_BOTH, "Vertices", "Who moves them, unless drawing is exact"),
     // Phones may be slow with the general programs. Neither counts with Vulkan, which has its own way, or with antialiasing.
     in_row("Graphics", "Video_Settings.ShaderCompilationMode", "0=Wait for it|1=Always use a general one|2=Use a general one meanwhile|3=Leave out what needs it", if std.os.target() is .MacOs { "2" } else { "0" }, IN_START, IN_BOTH, "When a new shader is needed", "Waiting makes games stop for a moment. Not with Vulkan or antialiasing"),
     in_row("Graphics", "Video_Settings.WaitForShadersBeforeStarting", "switch", "False", IN_START, IN_BOTH, "Make known shaders first", "Those of earlier times are ready before the game starts. Not with Vulkan or antialiasing"),
     in_row("Sound", "Core.DSPHLE", "True=High level, fast|False=Interpreted, exact but slow", "True", IN_START, IN_BOTH, "Sound processor", ""),
+    in_row("Sound", "DSP.Volume", "0..100/5 %", "100", IN_NOW, IN_BOTH, "Volume", ""),
+    in_row("Sound", "DSP.Muted", "switch", "False", IN_NOW, IN_BOTH, "Mute", ""),
+    in_row("Sound", "DSP.MuteOnDisabledSpeedLimit", "switch", "False", IN_NOW, IN_BOTH, "Mute fast forward", ""),
+    in_row("Sound", "Core.AudioFillGaps", "switch", "True", IN_NOW, IN_BOTH, "Fill gaps", "Repeats a little sound when the game runs too slowly, instead of breaking up"),
+    in_row("Sound", "Core.AudioPreservePitch", "switch", "False", IN_NOW, IN_BOTH, "Keep the pitch", "When the speed is set to other than 100%"),
+    in_row("Sound", "Core.AudioBufferSize", "40..500/20 ms", "80", IN_NOW, IN_BOTH, "Sound kept waiting", "Less follows the game sooner, more evens out a game that stutters"),
     in_row("System", "Core.SelectedLanguage", "0=English|1=German|2=French|3=Spanish|4=Italian|5=Dutch", "0", IN_START, IN_BOTH, "Language", "Only European games ask for it"),
     in_row("System", "Display.ProgressiveScan", "switch", "False", IN_START, IN_BOTH, "Component cable", "Lets games offer progressive scan"),
     in_row("System", "Core.FallbackRegion", "1=America|2=Europe", "1", IN_START, IN_BOTH, "Region of programs", "Discs say their own"),
@@ -133,7 +149,7 @@ pub fn in_ini_set(text: str, section: str, key: str, value: Option<str>) -> str 
 
 fn in_split(name: str) -> (str, str) {
     let b = std.bytes.of_str(name)
-    for k in 0..b.len() { if b[k] == 46 { return (name[..k].clone(), name[k + 1..].clone()) } }
+    for k in 0..b.len() { if b[b.len() - 1 - k] == 46 { return (name[..b.len() - 1 - k].clone(), name[b.len() - k..].clone()) } }
     ("App", name.clone())
 }
 
