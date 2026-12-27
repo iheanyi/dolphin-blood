@@ -195,8 +195,21 @@ files = sorted(os.listdir(out))
 report('saves in and out of the Mac app', move.count('added') == 2 and 'already' in move and 'not a .gci' in move and files == ['GPXJ01-a save-2.gci', 'GZZE01-a save-1.gci']
        and same(open(os.path.join(out, files[1]), 'rb').read(), gci) and same(open(os.path.join(out, files[0]), 'rb').read(), open(japan, 'rb').read())
        and sorted(f for f in os.listdir(cards_dir) if 'card' in f) == ['card-a.jp.59.raw', 'card-a.raw'], str(files))
-t = subprocess.run(['blood', 'test', 'core/src/app_tests.blood'], cwd=os.path.join(here, '..'), capture_output=True, text=True, env={**os.environ, 'PATH': os.path.expanduser('~/.blood/bin') + ':' + os.environ['PATH']})
-report('lists of cheats and games', t.returncode == 0, (t.stdout + t.stderr).strip().splitlines()[-1][:120])
+t = subprocess.run(['blood', 'test', 'core/src/app_tests.blood', 'core/src/input_tests.blood'], cwd=os.path.join(here, '..'), capture_output=True, text=True, env={**os.environ, 'PATH': os.path.expanduser('~/.blood/bin') + ':' + os.environ['PATH']})
+report('lists of cheats and games, settings, controls and slots', t.returncode == 0, (t.stdout + t.stderr).strip().splitlines()[-1][:120])
+# Dead zones, gates, calibration and thresholds against Dolphin's own code: see padref.sh. A diagonal exactly between two
+# bytes may come out as the other one, because of the last bit of a sine.
+want = ref('pad.txt.gz').splitlines()
+cases = os.path.join(tmp, 'pad.txt'); open(cases, 'w').write('\n'.join(l.split(' -> ')[0] for l in want))
+got = run('--try-pads', cases).splitlines()
+def pad(l): return bytes.fromhex(l.split(' -> ')[1].replace(' ', ''))
+bad = [max(abs(x - y) for x, y in zip(pad(a), pad(b))) for a, b in zip(want, got) if a != b]
+report("sticks and triggers as Dolphin's", len(want) == len(got) == 20000 and len(bad) <= 9 and max(bad, default=0) <= 1, f'{len(got)} cases, {len(bad)} differ, by {max(bad, default=0)} at most')
+p = subprocess.run([sys.executable, os.path.join(here, 'playcheck.py')], capture_output=True, text=True)
+report('hotkeys, slots, settings and controls in the Mac app', p.returncode == 0, (p.stdout + p.stderr).strip()[:300])
+p = subprocess.run([os.path.join(here, 'droidcheck', 'run.sh')], capture_output=True, text=True)
+if p.returncode == 77: print('skipped: the Android app\'s library and controls,', p.stdout.strip())
+else: report("the Android app's library and controls, without Android", p.returncode == 0, (p.stdout if p.stdout.strip() else p.stderr).strip().replace('\n', ', ')[-300:])
 
 # Address translation and exceptions, without and with Dolphin's MMU option. Dolphin's interpreter and its
 # translator disagree here and there; every result has to be what one of them gives. Its translator stops

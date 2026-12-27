@@ -1,21 +1,24 @@
-/// The menu that F1 opens over a stopped game: changing the disc, and which cheats are on. Text is SDL's own
-/// debugging font, drawn to a picture that is shown the way the loading screen is.
+/// The menu that F1 opens over a stopped game: states, controls, settings, the disc, cheats. Everything but choosing a file
+/// works with a gamepad alone. Text is SDL's own debugging font, drawn to a picture that is shown the way the loading
+/// screen is.
 namespace desktop
 
-const APP_W: i32 = 480
+const APP_W: i32 = 640
 const APP_H: i32 = 360
 const APP_ROWS: u64 = 24
 
 extern service AppSym { @c_symbol("app_on_file") fn on_file() -> std.ffi.CFn<fn(u64, u64, i32)>; }
 
-/// `picks` has room for the file that a dialog answers with: u32 done, then the path from byte 8 on.
-struct Menu { pixels: u64, ren: u64, tex: u64, picks: u64 }
+/// `picks` has room for the file that a dialog answers with: u32 done, then the path from byte 8 on. `small` are files of
+/// small pictures, one for each choice, to show beside them. `closed` once the window was.
+struct Menu { pixels: u64, ren: u64, tex: u64, picks: u64, event: u64, pads: Gamepads, small: Vec<str>, closed: bool }
 
 fn open_menu(s: Screen) -> Menu needs { std.Unsafe, gekko.Host, Sdl } {
     let pixels = gekko.Host.zeroed((APP_W * APP_H * 4).to_u64())
     let ren = Sdl.SDL_CreateSoftwareRenderer(Sdl.SDL_CreateSurfaceFrom(APP_W, APP_H, RGBA, pixels, APP_W * 4))
     let tex = if s.ren != 0 { Sdl.SDL_CreateTexture(s.ren, RGBA, STREAMING, APP_W, APP_H) } else { 0 }
-    Menu { pixels, ren, tex, picks: gekko.Host.zeroed(0x4000) }
+    let pads = Gamepads { keys: Sdl.SDL_GetKeyboardState(0), pads: [], names: [], ports: [-1; 4], taps: [], mute: [], map: gekko.in_map(["", "", "", ""], ""), was: gekko.InWas { held: 0, waits: 0, spoilt: 0 } }
+    Menu { pixels, ren, tex, picks: gekko.Host.zeroed(0x4000), event: gekko.Host.zeroed(4096), pads, small: [], closed: false }
 }
 
 fn menu_text(m: Menu, x: i32, y: i32, text: str) needs { std.Unsafe, Sdl } {
@@ -24,9 +27,25 @@ fn menu_text(m: Menu, x: i32, y: i32, text: str) needs { std.Unsafe, Sdl } {
     }
 }
 
+/// Copies a state's picture into the menu's, at the right.
+@overflow(wrap)
+fn menu_small(m: Menu, file: str) needs { std.Unsafe, gekko.Host } {
+    let b = gekko.read_file(file)
+    if b.len() != 54 + 160 * 120 * 4 { return }
+    for y in 0..120u64 { for x in 0..160u64 {
+        let from = 54 + ((119 - y) * 160 + x) * 4
+        let to = m.pixels + ((40 + y) * APP_W.to_u64() + APP_W.to_u64() - 176 + x) * 4
+        gekko.st8(to, b[from + 2])
+        gekko.st8(to + 1, b[from + 1])
+        gekko.st8(to + 2, b[from])
+        gekko.st8(to + 3, 255)
+    } }
+}
+
 /// Shows what was drawn in `m`, whichever renderer has the window.
-fn menu_show(c: gekko.Cpu, s: Screen, m: Menu, o: Options) needs { std.Unsafe, gekko.Host, gekko.Pool, Sdl, std.sys.Stdio, std.sys.Fs } {
+fn menu_show(c: gekko.Cpu, s: Screen, m: Menu, o: Options, small: str) needs { std.Unsafe, gekko.Host, gekko.Pool, Sdl, std.sys.Stdio, std.sys.Fs } {
     let _ = Sdl.SDL_RenderPresent(m.ren)
+    if small != "" { menu_small(m, small) }
     if s.ren != 0 {
         let _ = Sdl.SDL_UpdateTexture(m.tex, 0, m.pixels, APP_W * 4)
         let _ = Sdl.SDL_RenderClear(s.ren)
@@ -45,43 +64,45 @@ fn menu_show(c: gekko.Cpu, s: Screen, m: Menu, o: Options) needs { std.Unsafe, g
     }
 }
 
-/// Lets the player choose one of `items`, starting at number `at`. None if they went back or closed the window,
-/// which is then left for the caller's own events.
-fn menu_pick(c: gekko.Cpu, s: Screen, m: Menu, o: Options, event: u64, title: str, items: [str], at: u64) -> Option<u64> needs { std.Unsafe, gekko.Host, gekko.Pool, Sdl, std.sys.Stdio, std.sys.Fs } {
+/// A page of rows with number `k` marked, and a line about it at the bottom.
+fn menu_draw(c: gekko.Cpu, s: Screen, m: Menu, o: Options, title: str, items: [str], k: u64, foot: str) needs { std.Unsafe, gekko.Host, gekko.Pool, Sdl, std.sys.Stdio, std.sys.Fs } {
+    let _ = Sdl.SDL_SetRenderDrawColor(m.ren, 16, 16, 20, 255)
+    let _ = Sdl.SDL_RenderClear(m.ren)
+    let _ = Sdl.SDL_SetRenderDrawColor(m.ren, 255, 255, 255, 255)
+    menu_text(m, 16, 12, title)
+    // The page that `k` is on.
+    let from = k / APP_ROWS * APP_ROWS
+    for i in from..std.num.min(from + APP_ROWS, items.len()) {
+        let y = 34 + (i - from).to_i32() * 12
+        let red = i == k
+        let _ = Sdl.SDL_SetRenderDrawColor(m.ren, if red { 255 } else { 190 }, if red { 90 } else { 190 }, if red { 90 } else { 190 }, 255)
+        menu_text(m, 16, y, "${if red { "> " } else { "  " }}${items[i]}")
+    }
+    let _ = Sdl.SDL_SetRenderDrawColor(m.ren, 120, 120, 120, 255)
+    menu_text(m, 16, APP_H - 18, foot)
+    menu_show(c, s, m, o, if k < m.small.len() { m.small[k].clone() } else { "" })
+}
+
+/// Lets the player choose one of `items`, starting at number `at`. None if they went back or closed the window.
+fn menu_pick(c: gekko.Cpu, s: Screen, mut m: Menu, o: Options, cf: gekko.InConfig, title: str, items: [str], at: u64) -> Option<u64> needs { std.Unsafe, gekko.Host, gekko.Pool, Sdl, Pads, std.sys.Stdio, std.sys.Fs } {
     let k = std.num.min(at, items.len() - 1)
     let stale = true
-    while true {
-        if stale {
-            let _ = Sdl.SDL_SetRenderDrawColor(m.ren, 16, 16, 20, 255)
-            let _ = Sdl.SDL_RenderClear(m.ren)
-            let _ = Sdl.SDL_SetRenderDrawColor(m.ren, 255, 255, 255, 255)
-            menu_text(m, 16, 12, title)
-            // The page that `k` is on.
-            let from = k / APP_ROWS * APP_ROWS
-            for i in from..std.num.min(from + APP_ROWS, items.len()) {
-                let y = 34 + (i - from).to_i32() * 12
-                let red = i == k
-                let _ = Sdl.SDL_SetRenderDrawColor(m.ren, if red { 255 } else { 190 }, if red { 90 } else { 190 }, if red { 90 } else { 190 }, 255)
-                menu_text(m, 16, y, "${if red { "> " } else { "  " }}${items[i]}")
-            }
-            let _ = Sdl.SDL_SetRenderDrawColor(m.ren, 120, 120, 120, 255)
-            menu_text(m, 16, APP_H - 18, "Up and Down, Return to choose, Esc to go back")
-            stale = false
-            menu_show(c, s, m, o)
-        }
+    while !m.closed {
+        if stale { menu_draw(c, s, m, o, title, items, k, "Up and Down, Return or south button to choose, Esc or east button to go back") }
+        stale = false
         Sdl.SDL_DelayPrecise(10_000_000)
-        while Sdl.SDL_PollEvent(event) {
-            let kind = gekko.ld32(event)
-            if kind == QUIT {
-                let _ = Sdl.SDL_PushEvent(event)
-                return .None
-            }
+        while Sdl.SDL_PollEvent(m.event) {
+            let kind = gekko.ld32(m.event)
+            if kind == QUIT { m.closed = true }
+            pads_event(mut m.pads, cf, m.event)
             // Keys by position, and a gamepad's by the same: 0 is south, 1 east, 4 and 5 back and guide.
-            let key = if kind == KEY_DOWN { gekko.ld32(event + 24) } else if kind == PAD_DOWN { 1000 + gekko.ld8(event + 20).to_u32() } else { 0 }
+            let key = if kind == KEY_DOWN { gekko.ld32(m.event + 24) } else if kind == PAD_DOWN { 1000 + gekko.ld8(m.event + 20).to_u32() } else { 0 }
             stale = true
             match key {
                 82 | 1011 => k = if k == 0 { items.len() - 1 } else { k - 1 },
                 81 | 1012 => k = if k + 1 == items.len() { 0 } else { k + 1 },
+                75 | 1009 => k = if k < APP_ROWS { 0 } else { k - APP_ROWS },
+                78 | 1010 => k = std.num.min(k + APP_ROWS, items.len() - 1),
                 40 | 1000 => return .Some(k),
                 41 | 58 | 1001 | 1004 | 1005 => return .None,
                 _ => (),
@@ -90,6 +111,7 @@ fn menu_pick(c: gekko.Cpu, s: Screen, m: Menu, o: Options, event: u64, title: st
     }
     .None
 }
+fn menu_say(c: gekko.Cpu, s: Screen, mut m: Menu, o: Options, cf: gekko.InConfig, text: str) needs { std.Unsafe, gekko.Host, gekko.Pool, Sdl, Pads, std.sys.Stdio, std.sys.Fs } { let _ = menu_pick(c, s, mut m, o, cf, text, ["Back"], 0) }
 
 @c_fn("app_on_file") @overflow(wrap)
 fn on_file(to: u64, files: u64, filter: i32) {
@@ -105,13 +127,13 @@ fn on_file(to: u64, files: u64, filter: i32) {
     }
 }
 /// Asks for a file; "" if none was chosen.
-fn menu_file(s: Screen, m: Menu, event: u64) -> str needs { std.Unsafe, Sdl, AppSym } {
+fn menu_file(s: Screen, m: Menu) -> str needs { std.Unsafe, Sdl, AppSym } {
     gekko.st32(m.picks, 0)
     Sdl.SDL_ShowOpenFileDialog(std.ffi.CFn.raw(AppSym.on_file()), m.picks, s.window, 0, 0, 0, false)
     while gekko.ld32(m.picks) == 0 {
-        while Sdl.SDL_PollEvent(event) {
-            if gekko.ld32(event) == QUIT {
-                let _ = Sdl.SDL_PushEvent(event)
+        while Sdl.SDL_PollEvent(m.event) {
+            if gekko.ld32(m.event) == QUIT {
+                let _ = Sdl.SDL_PushEvent(m.event)
                 return ""
             }
         }
@@ -137,26 +159,312 @@ fn read_cheats(c: gekko.Cpu, o: Options) -> str needs { std.Unsafe, std.sys.Fs }
     std.text.from_utf8_lossy(std.sys.Fs.read(file) catch { _ => std.bytes.of_str("") })
 }
 
-/// The menu. `asked` if it opens because the game wants another disc.
-fn menu(c: gekko.Cpu, s: Screen, m: Menu, o: Options, event: u64, mut cheats: gekko.RtCheats, asked: bool) needs { std.Unsafe, gekko.Host, gekko.Pool, Sdl, AppSym, std.sys.Stdio, std.sys.Fs } {
+/// The menu. `asked` if it opens because the game wants another disc. False if the player wants to quit.
+fn menu(c: gekko.Cpu, s: Screen, mut m: Menu, o: Options, mut g: gekko.InPlay, mut cheats: gekko.RtCheats, asked: bool) -> bool needs { std.Unsafe, gekko.Host, gekko.Pool, Sdl, AppSym, Pads, std.sys.Stdio, std.sys.Fs } {
+    let stay = true
     if asked {
-        if menu_pick(c, s, m, o, event, "The game asks for another disc", ["Open a disc image", "Not now"], 0) is .Some(0) { menu_disc(c, s, m, o, event) }
-        return
+        if menu_pick(c, s, mut m, o, g.cf, "The game asks for another disc", ["Open a disc image", "Not now"], 0) is .Some(0) { menu_disc(c, s, mut m, o, g.cf) }
+    } else {
+        let at: u64 = 0
+        while true {
+            let items = ["Back to the game", "Save a state", "Load a state", "Controls", "Settings", "Cheats", "Change the disc", "Press reset", "Quit"]
+            let Some(k) = menu_pick(c, s, mut m, o, g.cf, "dolphin-blood", items, at) else { break }
+            at = k
+            let over = k == 0
+            match k {
+                1 | 2 => over = menu_states(c, s, mut m, o, mut g, k == 1),
+                3 => menu_controls(c, s, mut m, o, mut g.cf),
+                4 => menu_settings(c, s, mut m, o, mut g.cf),
+                5 => menu_cheats(c, s, mut m, o, g.cf, mut cheats),
+                6 => menu_disc(c, s, mut m, o, g.cf),
+                7 => {
+                    gekko.press_reset(c)
+                    over = true
+                }
+                8 => {
+                    stay = false
+                    over = true
+                }
+                _ => (),
+            }
+            if over { break }
+        }
     }
-    match menu_pick(c, s, m, o, event, "dolphin-blood", ["Back to the game", "Change the disc", "Cheats"], 0) {
-        .Some(1) => menu_disc(c, s, m, o, event),
-        .Some(2) => menu_cheats(c, s, m, o, event, mut cheats),
-        _ => (),
+    pads_read(mut m.pads, g.cf)
+    pads_mute(mut m.pads)
+    stay && !m.closed
+}
+
+/// The ten slots, and what can be undone. True if something was done, which ends the menu.
+fn menu_states(c: gekko.Cpu, s: Screen, mut m: Menu, o: Options, mut g: gekko.InPlay, save: bool) -> bool needs { std.Unsafe, gekko.Host, gekko.Pool, Sdl, AppSym, Pads, std.sys.Stdio, std.sys.Fs } {
+    let items: Vec<str> = []
+    m.small = []
+    for q in gekko.in_slots(g.base) {
+        items.push("Slot ${q.n}: ${gekko.in_slot_text(q)}")
+        m.small.push("${gekko.in_slot_file(g.base, q.n)}.bmp")
+    }
+    if save { items.push("Load the state that was saved over last") } else {
+        items.push("Undo the last load")
+        items.push("Load the state from before there were slots")
+    }
+    let pick = menu_pick(c, s, mut m, o, g.cf, if save { "Save a state" } else { "Load a state" }, items, (g.slot - 1).to_u64())
+    m.small = []
+    let Some(k) = pick else { return false }
+    if !save && k == 11 { gekko.in_load_old(mut g, c) } else {
+        let bit = if k < 10 { (if save { gekko.IN_SAVE_SLOT } else { gekko.IN_LOAD_SLOT }) + k } else if save { gekko.IN_UNDO_SAVE } else { gekko.IN_UNDO_LOAD }
+        gekko.in_play_keys(mut g, c, 1u64 << bit, 0)
+    }
+    true
+}
+
+fn menu_settings(c: gekko.Cpu, s: Screen, mut m: Menu, o: Options, mut cf: gekko.InConfig) needs { std.Unsafe, gekko.Host, gekko.Pool, Sdl, AppSym, Pads, std.sys.Stdio, std.sys.Fs } {
+    let own = false
+    let at: u64 = 0
+    while !m.closed {
+        let list: Vec<gekko.InSetting> = []
+        let items: Vec<str> = [if own { "These are for ${cf.id} only" } else { "These are for all games" }, "Devices"]
+        for q in gekko.in_settings() {
+            if q.app == gekko.IN_ANDROID || q.when == gekko.IN_HIDDEN { continue }
+            items.push("${q.page}: ${q.title}${if q.when == gekko.IN_START { "*" } else { "" }}: ${gekko.in_label(cf, q)}${if gekko.in_own(cf, q.name) { " (this game)" } else { "" }}")
+            list.push(q.clone())
+        }
+        let Some(k) = menu_pick(c, s, mut m, o, cf, "Settings (* from the next start of a game)", items, at) else { return }
+        at = k
+        if k == 0 {
+            if cf.id != "" { own = !own }
+            continue
+        }
+        if k == 1 {
+            menu_devices(c, s, mut m, o, cf)
+            continue
+        }
+        let q = list[k - 2].clone()
+        let choices = gekko.in_choices(q)
+        let names: Vec<str> = []
+        let now: u64 = 0
+        for i in 0..choices.len() {
+            names.push(choices[i].1.clone())
+            if choices[i].0 == gekko.in_text(cf, q.name) { now = i }
+        }
+        if own { names.push("As for all games") }
+        let Some(n) = menu_pick(c, s, mut m, o, cf, "${q.title}${if q.help == "" { "" } else { ". ${q.help}" }}", names, now) else { continue }
+        if !gekko.in_keep(mut cf, q.name, if n < choices.len() { .Some(choices[n].0.clone()) } else { .None }, own) { menu_say(c, s, mut m, o, cf, "The settings could not be written") }
     }
 }
-fn menu_disc(c: gekko.Cpu, s: Screen, m: Menu, o: Options, event: u64) needs { std.Unsafe, gekko.Host, gekko.Pool, Sdl, AppSym, std.sys.Stdio, std.sys.Fs } {
-    let file = menu_file(s, m, event)
-    if file != "" && !gekko.rt_disc_change(c, file) { let _ = menu_pick(c, s, m, o, event, "This is not a disc image", ["Back to the game"], 0) }
+
+fn menu_devices(c: gekko.Cpu, s: Screen, mut m: Menu, o: Options, cf: gekko.InConfig) needs { std.Unsafe, gekko.Host, gekko.Pool, Sdl, AppSym, Pads, std.sys.Stdio, std.sys.Fs } {
+    let at: u64 = 0
+    while !m.closed {
+        let all = gekko.in_plugs()
+        let items: Vec<str> = []
+        for p in all { items.push("${p.title}: ${gekko.in_plug_label(p, gekko.pe_chosen(o.saves, p.name))}") }
+        let Some(k) = menu_pick(c, s, mut m, o, cf, "Devices, for all games, from the next start of a game", items, at) else { return }
+        at = k
+        let names: Vec<str> = []
+        for q in all[k].choices { names.push(q.1.clone()) }
+        let now = gekko.in_plug_now(all[k], gekko.pe_chosen(o.saves, all[k].name)) ?? 0
+        let Some(n) = menu_pick(c, s, mut m, o, cf, "${all[k].title}${if all[k].help == "" { "" } else { ". ${all[k].help}" }}", names, now) else { continue }
+        let value = all[k].choices[n].0.clone()
+        if value.ends_with(" FILE") {
+            let file = menu_file(s, m)
+            if file == "" { continue }
+            value = "${value[..value.len() - 4]}$file"
+        }
+        if !gekko.pe_choose(o.saves, all[k].name, value) { menu_say(c, s, mut m, o, cf, "The file could not be written") }
+    }
 }
-fn menu_cheats(c: gekko.Cpu, s: Screen, m: Menu, o: Options, event: u64, mut cheats: gekko.RtCheats) needs { std.Unsafe, gekko.Host, gekko.Pool, Sdl, AppSym, std.sys.Stdio, std.sys.Fs } {
+
+// ---- Controls ---------------------------------------------------------------------------------------------
+
+/// Waits for inputs, for `seconds` at most. What `in_catch` says, or nothing.
+fn menu_catch(c: gekko.Cpu, s: Screen, mut m: Menu, o: Options, cf: gekko.InConfig, title: str, many: bool) -> Vec<u32> needs { std.Unsafe, gekko.Host, gekko.Pool, Sdl, AppSym, Pads, std.sys.Stdio, std.sys.Fs } {
+    let moments: Vec<Vec<gekko.InHeld>> = []
+    m.pads.taps = []
+    m.pads.mute = []
+    moments.push(pads_held(mut m.pads))
+    let from = gekko.Host.millis()
+    let left: u64 = 6
+    while !m.closed && left > 0 {
+        let now = 5 - std.num.min((gekko.Host.millis() - from) / 1000, 5)
+        if now != left {
+            left = now
+            menu_draw(c, s, m, o, title, ["Press what to use on the gamepad or keyboard: $left"], 0, "Wait to leave it as it is")
+        }
+        Sdl.SDL_DelayPrecise(10_000_000)
+        while Sdl.SDL_PollEvent(m.event) {
+            if gekko.ld32(m.event) == QUIT { m.closed = true }
+            pads_event(mut m.pads, cf, m.event)
+            if gekko.ld32(m.event) == KEY_DOWN { break }
+        }
+        moments.push(pads_held(mut m.pads))
+        let got = gekko.in_catch(moments, many)
+        if got.len() != 0 { return got }
+    }
+    []
+}
+
+fn menu_controls(c: gekko.Cpu, s: Screen, mut m: Menu, o: Options, mut cf: gekko.InConfig) needs { std.Unsafe, gekko.Host, gekko.Pool, Sdl, AppSym, Pads, std.sys.Stdio, std.sys.Fs } {
+    let at: u64 = 0
+    while true {
+        let items: Vec<str> = []
+        for p in 0..4u64 {
+            let k = m.pads.ports[p]
+            items.push("Port ${p + 1}: ${if k >= 0 { m.pads.names[k.to_u64()].clone() } else { "no gamepad" }}${if p == 0 { ", keyboard" } else { "" }}")
+        }
+        items.push("Hotkeys")
+        let Some(k) = menu_pick(c, s, mut m, o, cf, "Controls", items, at) else { return }
+        at = k
+        menu_port(c, s, mut m, o, mut cf, k.to_u32())
+        pads_read(mut m.pads, cf)
+    }
+}
+
+/// The controls of a port, or the hotkeys for port 4.
+fn menu_port(c: gekko.Cpu, s: Screen, mut m: Menu, o: Options, mut cf: gekko.InConfig, port: u32) needs { std.Unsafe, gekko.Host, gekko.Pool, Sdl, AppSym, Pads, std.sys.Stdio, std.sys.Fs } {
+    let pad = port < gekko.IN_KEYS_PORT
+    let first: u64 = if pad { 6 } else { 1 }
+    let at = first
+    while !m.closed {
+        let profile = if pad { gekko.in_profile_of(cf, port) } else { "" }
+        let items: Vec<str> = ["Back to how it was at first"]
+        if pad {
+            let want = gekko.in_wanted(cf, port)
+            items.push("Gamepad: ${if want == "" { "any that is free" } else { want }}")
+            items.push("Measure the stick")
+            items.push("Measure the C stick")
+            items.push("Profiles")
+            items.push("In this game: ${if profile == "" { "as in all games" } else { "profile $profile" }}")
+        }
+        let rows: Vec<Vec<str>> = []
+        for l in gekko.in_controls(cf, port).trim_end().split("\n") {
+            let q = l.split("\t")
+            items.push("${q[2]}: ${q[3]}")
+            rows.push(move q)
+        }
+        let title = if pad { "Port ${port + 1}${if profile == "" { "" } else { ", profile $profile" }}" } else { "Hotkeys" }
+        let Some(k) = menu_pick(c, s, mut m, o, cf, title, items, at) else { return }
+        at = k
+        let ok = true
+        if k == 0 {
+            if menu_pick(c, s, mut m, o, cf, "Forget all changes to these controls?", ["No", "Yes"], 0) is .Some(1) { ok = gekko.in_unbind(cf, port) }
+        } else if k >= first { ok = menu_bind(c, s, mut m, o, cf, port, rows[k - first]) } else {
+            match k {
+                1 => {
+                    let names: Vec<str> = ["Any that is free", "None"]
+                    let which: Vec<str> = ["", "None"]
+                    for i in 0..m.pads.names.len() { if m.pads.names[i] != "" {
+                        names.push(m.pads.names[i].clone())
+                        which.push(gekko.in_device(m.pads.names, i))
+                    } }
+                    if menu_pick(c, s, mut m, o, cf, "Gamepad for port ${port + 1}", names, 0) is .Some(i) { ok = gekko.in_want(cf, port, which[i]) }
+                    pads_read(mut m.pads, cf)
+                }
+                2 => ok = menu_measure(c, s, mut m, o, cf, port, 0),
+                3 => ok = menu_measure(c, s, mut m, o, cf, port, 1),
+                4 => ok = menu_profiles(c, s, mut m, o, cf, port),
+                _ => {
+                    let names: Vec<str> = ["As in all games"]
+                    for n in profiles(cf) { names.push(n.clone()) }
+                    if cf.id == "" { menu_say(c, s, mut m, o, cf, "Only discs have settings of their own") } else if menu_pick(c, s, mut m, o, cf, "Controls in this game", names, 0) is .Some(i) { ok = gekko.in_profile_use(mut cf, port, if i == 0 { "" } else { names[i].clone() }) }
+                }
+            }
+        }
+        if !ok { menu_say(c, s, mut m, o, cf, "The controls could not be written") }
+    }
+}
+
+/// Changes one control, number or hotkey: a row of `gekko.in_controls`.
+fn menu_bind(c: gekko.Cpu, s: Screen, mut m: Menu, o: Options, cf: gekko.InConfig, port: u32, row: [str]) -> bool needs { std.Unsafe, gekko.Host, gekko.Pool, Sdl, AppSym, Pads, std.sys.Stdio, std.sys.Fs } {
+    if row[0] == "1" {
+        let low = std.text.parse_i64(row[4]) ?? 0
+        let high = std.text.parse_i64(row[5]) ?? 100
+        let names: Vec<str> = []
+        for v in low..=high { names.push("$v") }
+        let now = std.num.clamp(std.text.parse_i64(row[3].split(".")[0]) ?? low, low, high)
+        let Some(k) = menu_pick(c, s, mut m, o, cf, row[2], names, (now - low).to_u64()) else { return true }
+        return gekko.in_bind(cf, port, row[1], names[k])
+    }
+    let names = ["Press what to use", "Press something to use as well", "Nothing"]
+    let Some(k) = menu_pick(c, s, mut m, o, cf, "${row[2]}: ${row[3]}", names, 0) else { return true }
+    if k == 2 { return gekko.in_bind(cf, port, row[1], "") }
+    let got = menu_catch(c, s, mut m, o, cf, row[2], row[0] == "2")
+    if got.len() == 0 { return true }
+    let old = gekko.in_bound_to(cf, port, row[1])
+    gekko.in_bind(cf, port, row[1], if k == 1 && old != "" { "$old | ${gekko.in_write(got)}" } else { gekko.in_write(got) })
+}
+
+/// Dolphin's calibration: the middle of a stick and how far it goes each way. `which` is 0 for the stick and 1 for the C stick.
+fn menu_measure(c: gekko.Cpu, s: Screen, mut m: Menu, o: Options, cf: gekko.InConfig, port: u32, which: u32) -> bool needs { std.Unsafe, gekko.Host, gekko.Pool, Sdl, AppSym, Pads, std.sys.Stdio, std.sys.Fs } {
+    let k = m.pads.ports[port.to_u64()]
+    if k < 0 {
+        menu_say(c, s, mut m, o, cf, "There is no gamepad on this port")
+        return true
+    }
+    let pad = m.pads.pads[k.to_u64()]
+    let points: Vec<(f64, f64)> = []
+    let from = gekko.Host.millis()
+    let shown = 99u64
+    while !m.closed && gekko.Host.millis() - from < 20000 {
+        let done = gekko.in_measure(points)
+        let left = 20 - (gekko.Host.millis() - from) / 1000
+        if left != shown {
+            shown = left
+            let text = if done.sensible { "Now let go of it" } else { "Turn the stick along its edge, a few times: $left" }
+            menu_draw(c, s, m, o, "Measuring", [text], 0, "Wait to leave it as it is")
+        }
+        if done.done {
+            let name = if which == 0 { "Main Stick" } else { "C-Stick" }
+            return gekko.in_bind(cf, port, "$name/Center", done.centre) && gekko.in_bind(cf, port, "$name/Calibration", done.sizes)
+        }
+        Sdl.SDL_DelayPrecise(10_000_000)
+        while Sdl.SDL_PollEvent(m.event) {
+            if gekko.ld32(m.event) == QUIT { m.closed = true }
+            pads_event(mut m.pads, cf, m.event)
+        }
+        let p = (pad_axis(pad, which * 2), -pad_axis(pad, which * 2 + 1))
+        // Only where it has moved: every point is looked at again each time.
+        let n = points.len()
+        if n == 0 || std.f64.abs(points[n - 1].0 - p.0) + std.f64.abs(points[n - 1].1 - p.1) > 0.02 { points.push(p) }
+    }
+    true
+}
+
+/// The names of the profiles there are.
+fn profiles(cf: gekko.InConfig) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list("${cf.dir}/profiles") catch { _ => [] } { if e.name.ends_with(".ini") { out.push(e.name[..e.name.len() - 4].clone()) } }
+    out
+}
+fn menu_profiles(c: gekko.Cpu, s: Screen, mut m: Menu, o: Options, cf: gekko.InConfig, port: u32) -> bool needs { std.Unsafe, gekko.Host, gekko.Pool, Sdl, AppSym, Pads, std.sys.Stdio, std.sys.Fs } {
+    let have = profiles(cf)
+    let items: Vec<str> = ["Save these controls as a new profile"]
+    for n in have { items.push("Load $n") }
+    for n in have { items.push("Save over $n") }
+    let Some(k) = menu_pick(c, s, mut m, o, cf, "Profiles", items, 0) else { return true }
+    if k == 0 {
+        // A gamepad can't type; the files can be renamed.
+        let n: u32 = 1
+        while true {
+            let there = false
+            for h in have { if h == "Profile $n" { there = true } }
+            if !there { break }
+            n += 1
+        }
+        return gekko.in_profile_save(cf, port, "Profile $n")
+    }
+    if k <= have.len() { gekko.in_profile_load(cf, port, have[k - 1]) } else { gekko.in_profile_save(cf, port, have[k - 1 - have.len()]) }
+}
+
+// ---- The disc and cheats ------------------------------------------------------------------------------------
+
+fn menu_disc(c: gekko.Cpu, s: Screen, mut m: Menu, o: Options, cf: gekko.InConfig) needs { std.Unsafe, gekko.Host, gekko.Pool, Sdl, AppSym, Pads, std.sys.Stdio, std.sys.Fs } {
+    let file = menu_file(s, m)
+    if file != "" && !gekko.rt_disc_change(c, file) { menu_say(c, s, mut m, o, cf, "This is not a disc image") }
+}
+fn menu_cheats(c: gekko.Cpu, s: Screen, mut m: Menu, o: Options, cf: gekko.InConfig, mut cheats: gekko.RtCheats) needs { std.Unsafe, gekko.Host, gekko.Pool, Sdl, AppSym, Pads, std.sys.Stdio, std.sys.Fs } {
     let file = cheat_file(c, o)
     if file == "" {
-        let _ = menu_pick(c, s, m, o, event, "Cheats are for discs only", ["Back to the game"], 0)
+        let _ = menu_pick(c, s, mut m, o, cf, "Cheats are for discs only", ["Back to the game"], 0)
         return
     }
     let at: u64 = 0
@@ -167,15 +475,17 @@ fn menu_cheats(c: gekko.Cpu, s: Screen, m: Menu, o: Options, event: u64, mut che
         let items: Vec<str> = ["Open a file of cheats"]
         for x in list.list { items.push("${if x.on { "[x]" } else { "[ ]" }} ${if x.patch { "Patch: " } else { "" }}${x.name}${if x.lines.len() == 0 { " (encrypted or empty)" } else { "" }}") }
         let title = if list.list.len() == 0 { "No cheats for ${gekko.rt_game_id(c)} yet" } else { "Cheats for ${gekko.rt_game_id(c)}" }
-        let Some(k) = menu_pick(c, s, m, o, event, title, items, at) else { return }
+        let Some(k) = menu_pick(c, s, mut m, o, cf, title, items, at) else { return }
         if k == 0 {
-            let from = menu_file(s, m, event)
+            let from = menu_file(s, m)
             if from == "" { continue }
             text = std.text.from_utf8_lossy(std.sys.Fs.read(from) catch { _ => std.bytes.of_str("") })
             if gekko.rt_cheats_read(text).list.len() == 0 {
-                let _ = menu_pick(c, s, m, o, event, "There are no Action Replay or Gecko codes in it", ["Back"], 0)
+                let _ = menu_pick(c, s, mut m, o, cf, "There are no Action Replay or Gecko codes in it", ["Back"], 0)
                 continue
             }
+            // The file has the game's settings, too.
+            text = gekko.in_carry(read_cheats(c, o), text)
         } else {
             text = gekko.app_cheats_switch(game, text, k - 1, !list.list[k - 1].on)
         }

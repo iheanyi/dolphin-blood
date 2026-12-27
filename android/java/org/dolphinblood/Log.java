@@ -3,7 +3,9 @@ package org.dolphinblood;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.hardware.display.DisplayManager;
 import android.os.Build;
+import android.view.Display;
 import java.io.File;
 import java.io.IOException;
 import java.io.RandomAccessFile;
@@ -20,9 +22,21 @@ class Log {
         }
         String chip = Build.VERSION.SDK_INT >= 31 ? Build.SOC_MODEL : Build.HARDWARE;
         String text = "dolphin-blood " + version + " on " + Build.MODEL + " (" + chip + "), Android " + Build.VERSION.RELEASE
-            + "\n\n==== Last run ====\n" + tail(c, "log.txt") + "\n==== Run before ====\n" + tail(c, "log.txt.old");
+            + screens(c) + "\n\n==== Last run ====\n" + tail(c, "log.txt") + "\n==== Run before ====\n" + tail(c, "log.txt.old");
         c.startActivity(Intent.createChooser(new Intent(Intent.ACTION_SEND).setType("text/plain")
             .putExtra(Intent.EXTRA_SUBJECT, "dolphin-blood log").putExtra(Intent.EXTRA_TEXT, text), "Share log"));
+    }
+
+    /** The displays, to learn what handhelds with two of them say about the second. */
+    private static String screens(Context c) {
+        StringBuilder out = new StringBuilder();
+        DisplayManager m = (DisplayManager) c.getSystemService(Context.DISPLAY_SERVICE);
+        for (Display d : m.getDisplays()) {
+            Display.Mode mode = d.getMode();
+            out.append("\nDisplay ").append(d.getDisplayId()).append(": ").append(d.getName()).append(", ").append(mode.getPhysicalWidth()).append("x").append(mode.getPhysicalHeight())
+                .append(" at ").append(mode.getRefreshRate()).append(" Hz, flags ").append(d.getFlags()).append((d.getFlags() & Display.FLAG_PRESENTATION) != 0 ? ", for presentations" : "");
+        }
+        return out.toString();
     }
 
     /** The start and end of a log; an intent has room for about 500 KB. */
