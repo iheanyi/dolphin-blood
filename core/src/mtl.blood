@@ -433,7 +433,7 @@ fn mtl_draw(g: u64, r: u64, vertices: u64, n: u32, bytes: u32) needs { std.Unsaf
     let at = mtl_room(m, size + corners * 2 + 1024 + numbers + bytes.to_u64(), stride)
     let to = (at + size + 255) / 256 * 256
     let ring = ld64(m + MT_RINGP)
-    blit(ring + at, vertices, size.to_u32())
+    gl_send(ring + at, vertices, size)
     let boxed = ld32(g + GL_BOXING) != 0
     let e = mtl_pass(m, boxed)
     let pipe = mtl_pipeline(m, prog, gl_get(r, GLR_MASK) & 3 | ld32(m + MT_BOXED) << 2)
@@ -449,8 +449,8 @@ fn mtl_draw(g: u64, r: u64, vertices: u64, n: u32, bytes: u32) needs { std.Unsaf
     }
     if !same {
         st32(m + MT_SENT, 1)
-        blit(m + MT_UNIFORMS, u, bytes)
-        blit(ring + to, u, bytes)
+        gl_send(m + MT_UNIFORMS, u, bytes.to_u64())
+        gl_send(ring + to, u, bytes.to_u64())
         Pool.mtl_fragment_offset(e, to, 0)
     }
     let index = (to + bytes.to_u64() + 255) / 256 * 256
@@ -459,10 +459,10 @@ fn mtl_draw(g: u64, r: u64, vertices: u64, n: u32, bytes: u32) needs { std.Unsaf
             st32(g + GL_SEND, 0)
             st32(m + MT_NUMBERED, 1)
             let there = (index + corners * 2 + 255) / 256 * 256
-            blit(ring + there, g + GL_VREC, numbers.to_u32())
+            gl_send(ring + there, g + GL_VREC, numbers)
             Pool.mtl_vertex_offset(e, there, 2)
         }
-        blit(ring + index, g + GL_INDEX, (corners * 2).to_u32())
+        gl_send(ring + index, g + GL_INDEX, corners * 2)
     }
     mtl_cull(m, e, gl_get(r, GLR_CULL))
     for k in 0..8u64 {

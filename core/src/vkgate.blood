@@ -185,20 +185,20 @@ fn vk_or_draw(g: u64, r: u64, vertices: u64, n: u32, uniform_bytes: u32) needs {
         st8(s + VKS_GROUP + (q - 1).to_u64(), gl_get(r, GLR_GROUP).to_u8())
     }
     let at = vk_stream(s, (n * stride).to_u64(), 4)
-    blit(ld64(s + VKS_BYTES) + at.to_u64(), vertices, n * stride)
+    gl_send(ld64(s + VKS_BYTES) + at.to_u64(), vertices, (n * stride).to_u64())
     let uni = vk_stream(s, uniform_bytes.to_u64(), std.num.max(ld32(v + VKO_ALIGN), 16))
-    blit(ld64(s + VKS_BYTES) + uni.to_u64(), r + GLR_UNI * 4, uniform_bytes)
+    gl_send(ld64(s + VKS_BYTES) + uni.to_u64(), r + GLR_UNI * 4, uniform_bytes.to_u64())
     let order: u32 = 0
     if hard {
         order = vk_stream(s, indices.to_u64() * 2, 4)
-        blit(ld64(s + VKS_BYTES) + order.to_u64(), g + GL_INDEX, indices * 2)
+        gl_send(ld64(s + VKS_BYTES) + order.to_u64(), g + GL_INDEX, indices.to_u64() * 2)
         // Each slot needs them anew.
         let slot = ld64(v + VKO_POSTED) + 1
         if ld32(g + GL_SEND) != 0 || ld64(v + VKO_NUMBERED) != slot {
             st32(g + GL_SEND, 0)
             let bytes = ld32(g + GL_NUMBERS) * 16
             let to = vk_stream(s, bytes.to_u64(), std.num.max(ld32(v + VKO_ALIGN), 16))
-            blit(ld64(s + VKS_BYTES) + to.to_u64(), g + GL_VREC, bytes)
+            gl_send(ld64(s + VKS_BYTES) + to.to_u64(), g + GL_VREC, bytes.to_u64())
             st64(v + VKO_NUMBERED, slot)
             st32(v + VKO_NUMBERS, to)
         }
