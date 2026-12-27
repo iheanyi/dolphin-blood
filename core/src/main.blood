@@ -172,6 +172,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let language: u32 = 0
     let component = false
     let about = false
+    let resets: u32 = 0
     let imports: Vec<str> = []
     let exports = ""
     let cheats = ""
@@ -298,6 +299,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
             k += 2
             continue
         }
+        if args[k] == "--resets" && k + 1 < args.len() {
+            resets = (std.num.parse_u64(args[k + 1]) ?? 0).to_u32()
+            k += 2
+            continue
+        }
         if args[k] == "--about" {
             about = true
             k += 1
@@ -359,7 +365,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         return 0
     }
     if path == "" {
-        std.sys.Stdio.eprintln("usage: gekko [--interp] [--mmu] [--pal] [--component] [--language 0-5] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--sram FILE] [--import-save FILE.gci]... [--export-saves PREFIX] [--disc2 FILE] [--cheats FILE.ini] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--renderer software|gl|gl-fast|both|metal|metal-fast|metal-both|metal-both-fast] [--scale N] [--programs DIR] [--hash] [--dsp hle|lle] [--about] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
+        std.sys.Stdio.eprintln("usage: gekko [--interp] [--mmu] [--pal] [--component] [--language 0-5] [--pad BUTTONS+STICK C-STICK+TRIGGERS] [--press FIELD COUNT BUTTONS+STICK]... [--shot PREFIX EVERY] [--splash PREFIX] [--fields N] [--wav FILE] [--card-a FILE] [--card-b FILE] [--sram FILE] [--import-save FILE.gci]... [--export-saves PREFIX] [--disc2 FILE] [--cheats FILE.ini] [--save-state FILE FIELD] [--load-state FILE] [--clock SECONDS] [--threads N] [--renderer software|gl|gl-fast|both|metal|metal-fast|metal-both|metal-both-fast] [--scale N] [--programs DIR] [--hash] [--dsp hle|lle] [--resets N] [--about] [--lockstep BLOCKS] [--fuzz ROUNDS SEED] FILE")
         return 2
     }
     if about {
@@ -404,6 +410,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                     return 1
                 }
             }
+            // Test programs end with a software reset; `resets` of them are gone through before that.
+            pe_end_on_reset(c, resets + 1)
             if (threads ?? 1) != 0 && !gl_alone(c) { gpu_threads(c, threads ?? 0) }
             if sram != "" { load_sram(c, std.sys.Fs.read(sram) catch { _ => std.bytes.of_str("") }) }
             if clock != 0 { rt_set_clock(c, clock) }
@@ -448,6 +456,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
                         if mmu { mmu_enable(m, true) }
                         load_file(m, path)?
                         if lle { hle_choose(m, false) }
+                        pe_end_on_reset(m, resets + 1)
                         m
                     } catch { _ => return 1 }
                     if rounds != 0 {

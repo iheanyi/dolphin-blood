@@ -79,7 +79,7 @@ compare('disc', ref('disc.txt.gz'), run(dol('disctest.iso')), slack=20)
 purged = os.path.join(tmp, 'purge.wia')
 open(purged, 'wb').write(mkwia.build(open(dol('disctest.iso'), 'rb').read()))
 compare('disc, purged image', ref('disc.txt.gz'), run(purged), slack=20)
-swap = ['--fields', 6000, '--disc2', dol('swap1.iso')]
+swap = ['--fields', 6000, '--resets', 1, '--disc2', dol('swap1.iso')]
 whole = run(*swap, dol('swap0.iso'))
 compare('two discs', ref('swap.txt.gz'), whole, slack=8)
 state = os.path.join(tmp, 'swap.state')

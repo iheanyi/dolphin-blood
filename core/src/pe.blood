@@ -1,0 +1,46 @@
+/// Devices beyond the usual ones, and what all of them share: where they keep things. What a device needs of the
+/// host (files, sockets, sound) is done by functions that the front end calls between fields, never while a game
+/// reads or writes a register.
+namespace gekko
+
+const PE_S: u64 = O_HW + 0x1_8C00 // up to O_HW + 0x1_9000
+// The first 256 bytes belong to this run of the emulator and aren't loaded from save states.
+const PE_HOST: u64 = 0x100
+const PE_ENDS: u64 = PE_S // software resets until one ends the run; 0 is never
+// The rest is part of the machine; all zero is a machine without any of it.
+const PE_READ_OLD: u64 = PE_S + PE_HOST // the running disc read is of a disc that was taken out: 1 the last one, 2 the one at RT_NEXT
+
+/// Has the `n`-th software reset end the run, for programs that say they are done that way. Dolphin's never does.
+pub fn pe_end_on_reset(c: Cpu, n: u32) needs { std.Unsafe } { put(c, PE_ENDS, n) }
+
+/// A game restarts the console. Dolphin only resets the drive, which is done by now, and so the game waits for a
+/// reset that never comes.
+fn pe_reset(c: Cpu, v: u32) needs { std.Unsafe } {
+    note(c, NOTE_RESET, v, 0)
+    let left = get(c, PE_ENDS)
+    if left == 0 { return }
+    put(c, PE_ENDS, left - 1)
+    if left == 1 {
+        put(c, O_STOP, 1)
+        end_slice(c)
+    }
+}
+
+/// The disc is taken out, or the next one put in after that (`flip`). A read under way goes on with the old one.
+fn pe_read_moved(c: Cpu, flip: bool) needs { std.Unsafe } {
+    let old = get(c, PE_READ_OLD)
+    put(c, PE_READ_OLD, if get(c, D_READN) == 0 { 0 } else if !flip { std.num.max(old, 1) } else if old == 1 { 2 } else { 0 })
+}
+/// Reads for the running disc read, from the disc it began on.
+fn pe_disc_read(c: Cpu, at: u64, n: u64, to: u64) -> bool needs { std.Unsafe, Pool } {
+    let old = get(c, PE_READ_OLD)
+    if old == 0 { return blob_read(c, at, n, to) }
+    rt_reader_idle(c)
+    if old == 2 { rt_disc_flip(c) }
+    let file = get64(c, B_FILE)
+    if file == 0 { put64(c, B_FILE, get64(c, RT_OUT)) }
+    let ok = get64(c, B_FILE) != 0 && blob_read(c, at, n, to)
+    put64(c, B_FILE, file)
+    if old == 2 { rt_disc_flip(c) }
+    ok
+}
