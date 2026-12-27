@@ -137,7 +137,7 @@ fn gl_keep_screen(c: Cpu, v: u32, left: i32, top: i32, right: i32, bottom: i32, 
         1 => 1.0f32 / 1.7f32,
         _ => 1.0f32 / 2.2f32,
     }
-    vk_or_copy_screen(get64(c, GL_AT), C_WAYS.to_u32() + n, left, top, w.to_i32(), h, lines, above | mid << 8 | below << 16, if (v & 1) != 0 { top } else { 0 }, (if (v >> 1 & 1) != 0 { bottom } else { EFB_H }) - 1, h.to_f32() / out.to_f32(), power)
+    vk_or_copy_screen(get64(c, GL_AT), C_WAYS.to_u32() + n, left, top, w.to_i32(), h, lines, above | mid << 8 | below << 16, if (v & 1) != 0 { top } else { 0 }, (if (v >> 1 & 1) != 0 { bottom } else { EFB_H }) - 1, h.to_f32() / out.to_f32(), power, (v >> 11 & 1) != 0)
     true
 }
 

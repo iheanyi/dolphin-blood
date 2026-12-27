@@ -89,6 +89,7 @@ fn vk_slot(v: u64, list: u64, stream: u64) -> u64 needs { std.Unsafe, Pool } {
 fn vk_post(v: u64) needs { std.Unsafe, Pool } {
     if ld32(v + VKO_OPEN) == 0 { return }
     st32(v + VKO_OPEN, 0)
+    st32(v + VKO_DUE, 0)
     Pool.post(v + VKO_POSTED, ld64(v + VKO_POSTED) + 1)
 }
 /// Waits until the GPU has done everything asked so far.
@@ -321,8 +322,8 @@ fn vk_or_clear(g: u64, x: i32, y: i32, w: i32, h: i32, color: u32, z: u32, what:
         mtl_via_clear(g, x, y, w, h, color, z, what)
         return
     }
-    if w <= 0 || h <= 0 || (what & 7) == 0 { return }
-    vk_do_note(v, VKC_CLEAR, [x.to_u32(), y.to_u32(), w.to_u32(), h.to_u32(), color, z, what, ld32(v + VKO_SIX)])
+    if w > 0 && h > 0 && (what & 7) != 0 { vk_do_note(v, VKC_CLEAR, [x.to_u32(), y.to_u32(), w.to_u32(), h.to_u32(), color, z, what, ld32(v + VKO_SIX)]) }
+    if ld32(v + VKO_DUE) != 0 { vk_post(v) }
 }
 @overflow(wrap)
 fn vk_or_counted(g: u64, group: u32) -> u64 needs { std.Unsafe, Pool } {
@@ -372,15 +373,15 @@ fn vk_or_copy_texture(g: u64, n: u32, x: i32, y: i32, w: i32, h: i32, how: u32) 
     vk_do_note(v, VKC_COPY, [n, x.to_u32(), y.to_u32(), w.to_u32(), h.to_u32(), how])
 }
 @overflow(wrap)
-fn vk_or_copy_screen(g: u64, n: u32, x: i32, y: i32, w: i32, h: i32, lines: i32, weights: u32, first: i32, last: i32, ratio: f32, power: f32) needs { std.Unsafe, Pool } {
+fn vk_or_copy_screen(g: u64, n: u32, x: i32, y: i32, w: i32, h: i32, lines: i32, weights: u32, first: i32, last: i32, ratio: f32, power: f32, clears: bool) needs { std.Unsafe, Pool } {
     let v = ld64(g + GL_VK)
     if v == 0 {
         mtl_via_copy_screen(g, n, x, y, w, h, lines, weights, first, last, ratio, power)
         return
     }
     vk_do_note(v, VKC_SCREEN, [n, x.to_u32(), y.to_u32(), w.to_u32(), h.to_u32(), lines.to_u32(), weights, first.to_u32(), last.to_u32(), ratio.to_bits(), power.to_bits()])
-    // The end of a picture: the GPU can start on it.
-    vk_post(v)
+    // The end of a picture: the GPU can start on it, but knowing of a clear saves it from storing the depths.
+    if clears { st32(v + VKO_DUE, 1) } else { vk_post(v) }
     vk_keep_files(v)
 }
 /// Has a worker write the files for the next run, a while after new pipelines were made.
@@ -542,7 +543,7 @@ fn vk_shut(v: u64) needs { std.Unsafe, Host, Pool } {
         for k in 0..ld32(r + VKR_FREE).to_u64() { vk_lose(v, v + VKO_FREE + k * VKE_SIZE) }
         for k in 0..ld32(r + VKR_BLOCKS).to_u64() { vk_drop(v, VKF_FREE, ld64(v + VKO_BLOCKS + k * 32)) }
         for k in 0..3u64 { vk_drop(v, VKF_DESTROY_TARGET, ld64(r + VKR_FB + k * 8)) }
-        for k in 0..24u64 { vk_drop(v, VKF_DESTROY_PASS, ld64(v + VKO_PASSES + k * 8)) }
+        for k in 0..VKP_ALL { vk_drop(v, VKF_DESTROY_PASS, ld64(v + VKO_PASSES + k * 8)) }
         for k in 0..1024u64 { vk_drop(v, VKF_DESTROY_SAMPLER, ld64(v + VKO_SAMPLERS + k * 16 + 8)) }
         for k in 0..VK_SLOTS {
             let s = v + VKO_SLOTS + k * VKS_SIZE
