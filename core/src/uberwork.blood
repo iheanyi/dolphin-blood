@@ -35,6 +35,11 @@ pub fn ub_stop(c: Cpu) needs { std.Unsafe, Pool } {
     Pool.store(u + UB_STOP, 1)
     ub_ring(u)
     for i in 0..n { Pool.wait(u + UB_LEFT + i * 8, 0) }
+    // What they didn't get to is for the next time.
+    for id in 1..ld32(u + UB_COUNT) + 1 {
+        let j = ub_job(u, id)
+        if ld64(j + UBJ_STEP) == 0 && (ld64(j) == UBS_LATER || ld64(j) == UBS_WANTED) { ub_keep(u, id) }
+    }
 }
 /// Whether a loading screen can let the game start: the general programs are there or, with `all`, everything on
 /// the game's list as well.
@@ -66,7 +71,7 @@ fn ub_each_waiting(c: Cpu, f: (u64, u32) -> ()) needs { std.Unsafe, Pool } {
 fn ub_prepare(g: u64, u: u64) needs { std.Unsafe, Pool } {
     let caps = ld32(g + GL_CAPS)
     let metal = (caps & GLC_METAL) != 0
-    let flags = caps & GLC_ES | (if metal { GLF_METAL | ld32(g + GL_SCALE) << 8 } else { 0 }) | (if ld32(g + GL_FAST) == 0 || (caps & GLC_CLAMP) == 0 { GLF_DEPTH } else { 0 })
+    let flags = caps & GLC_ES | (if metal { GLF_METAL | ld32(g + GL_SCALE) << 8 } else { 0 }) | (if ld32(g + GL_FAST) == 0 || (caps & GLC_CLAMP) == 0 { GLF_DEPTH } else { 0 }) | (if (caps & GLC_CLAMP) == 0 { GLF_LEVEL } else { 0 })
     let two = (caps & (GLC_FETCH | GLC_DUAL)) == GLC_DUAL
     // For each: coordinates, whether it changes depths or, with Metal, marks pixels, and the source factor `ub_fold` has to leave to OpenGL.
     for q in [(1u32, 0u32, 1u32), (0, 0, 1), (2, 0, 1), (1, GLF_DEPTH, 1), (3, 0, 1), (4, 0, 1), (5, 0, 1), (6, 0, 1), (7, 0, 1), (8, 0, 1), (1, GLF_BOX, 1), (0, GLF_BOX, 1), (2, GLF_BOX, 1), (3, GLF_BOX, 1), (1, GLF_BOX | GLF_DEPTH, 1), (1, 0, 0x307), (1, 0, 0x306), (2, 0, 0x307), (2, 0, 0x306)] {
@@ -196,11 +201,12 @@ fn ub_context(g: u64, u: u64) -> bool needs { std.Unsafe, Host, Pool } {
     let d = ld64(g + GL_GLX)
     // With two contexts at work ANGLE reads pictures on Metal before they are done, and on Vulkan it sometimes crashes.
     if glx_text(Pool.glx_1s(ld64(d + GLX_GET_STRING), GLE_RENDERER)).contains("ANGLE") { return false }
-    let own = Host.zeroed(GL_REC)
+    let own = Host.zeroed(GL_SIZE)
     let e = Host.zeroed(GLD_SIZE)
     if own == 0 || e == 0 || !ub_share(d, e) { return false }
     st64(own + GL_GLX, e)
     st32(own + GL_CAPS, ld32(g + GL_CAPS))
+    st32(own + GL_INDICES, 3)
     st64(u + UB_WORKER, own)
     true
 }
@@ -241,8 +247,14 @@ fn ub_make_gl(own: u64, u: u64, id: u32, n: u64, list: u64) needs { std.Unsafe, 
     for i in 0..GLR_BYTES / 8 { st64(r + i * 8, 0) }
     for q in 0..UB_TAKEN.len() { gl_put(r, UB_TAKEN[q], gl_get(k, UB_OTHERS + q)) }
     let gen = gl_get(k, GLK_GEN)
+    let hard = gl_hard_key(k)
+    let l = if hard { gl_get(k, GLK_VERT) & GLV_LAYOUT } else { gen >> 4 & 15 | (gen & 15) << 4 }
     gl_put(r, GLR_PROG, p)
-    gl_put(r, GLR_LAYOUT, gen >> 4 & 15 | (gen & 15) << 4)
+    gl_put(r, GLR_LAYOUT, l)
+    gl_put(r, GLR_HARD, if hard { 1 } else { 0 })
+    st32(own + GL_STRIDE, if hard { gl_stride(l) } else { 12 + (l & 15) * 16 + (l >> 4) * 12 })
+    if hard { st32(own + GL_NUMBERS, gl_slots(k).n) }
+    st32(own + GL_SEND, 1)
     gl_put(r, GLR_RECTS, 1)
     gl_put(r, GLR_RECT + 4, 16)
     gl_put(r, GLR_RECT + 5, 16)
@@ -350,7 +362,7 @@ fn ub_open_small(d: u64) needs { std.Unsafe, Pool } {
     st32(d + GLD_COLOR, glx_new_texture(d, GLE_RGBA8, 16, 16, GLE_RGBA, GLE_BYTE))
     st32(d + GLD_DEPTH, glx_new_texture(d, 0x8CAC, 16, 16, 0x1902, GLE_FLOAT))
     st32(d + GLD_EFB, glx_new_framebuffer(d, ld32(d + GLD_COLOR), ld32(d + GLD_DEPTH)))
-    for q in [(GLD_VBO, GLE_VERTICES, GL_VBO_SIZE), (GLD_UBO, GLE_NUMBERS, GL_UBO_SIZE)] {
+    for q in [(GLD_VBO, GLE_VERTICES, GL_VBO_SIZE), (GLD_UBO, GLE_NUMBERS, GL_UBO_SIZE), (GLD_IBO, GLE_INDICES, GL_IBO_SIZE)] {
         st32(d + q.0, glx_make(d, GLX_GEN_BUFFERS))
         glx2(d, GLX_BIND_BUFFER, q.1, ld32(d + q.0))
         glx_buffer_new(d, q.1, q.2)

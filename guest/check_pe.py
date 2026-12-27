@@ -2,7 +2,7 @@
 
 `check_pe.py folder DIR` makes the folder of saves that `folder.txt.gz` was recorded on, and `check_pe.py files DIR`
 lists one the way that reference does."""
-import glob, hashlib, os, random, re, socket, struct, sys, threading, time, zlib
+import fcntl, glob, hashlib, os, random, re, socket, struct, sys, tempfile, threading, time, zlib
 
 def gci(code, name, blocks, seed, size=None):
     r = random.Random(seed)
@@ -68,15 +68,26 @@ class Echo:
         self.other.bind(('127.0.0.1', self.PORT + 1))
         self.door = socket.create_server(('127.0.0.1', self.PORT))
         for f in self.packets, self.calls: threading.Thread(target=f, daemon=True).start()
+    def close(self):
+        # shutdown wakes the thread in accept, which would keep the port otherwise.
+        for s in self.door, self.udp, self.other:
+            try: s.shutdown(socket.SHUT_RDWR)
+            except OSError: pass
+            s.close()
     def packets(self):
         while True:
-            b, who = self.udp.recvfrom(2000)
+            try: b, who = self.udp.recvfrom(2000)
+            except OSError: return
+            if not b: return
             self.said.append(b[:5])
             if b == b'other': self.other.sendto(b'from another', who)
             elif b == b'calls': self.other.sendto(b'incoming', ('127.0.0.1', 26502))
             else: self.udp.sendto(b[::-1], who)
     def calls(self):
-        while True: threading.Thread(target=self.call, args=(self.door.accept()[0],), daemon=True).start()
+        while True:
+            try: s = self.door.accept()[0]
+            except OSError: return
+            threading.Thread(target=self.call, args=(s,), daemon=True).start()
     def call(self, s):
         answers = {b'hello': b'HELLO', b'much!': bytes(k * k >> 3 & 255 for k in range(5000)), b'piece': bytes(range(200))}
         try:
@@ -179,6 +190,9 @@ def check(gekko, here, tmp, run, ref, bench, compare, report):
         ports = [x for k, v in enumerate((n, 'keyboard', 'mat', 'bongos')) for x in ('--device', f'port{k + 1}', v)]
         for more, pad in ('', ('0508C080', '80DF994D')), ('_2', ('0A518080', '8080FF00')):
             compare(f'controller ports, first the {n}{more}', ref(f'si_{n}{more}.txt.gz'), run('--pad', *pad, '--keys', '4,5,40,41', '--fields', 900, *ports, dol('sitest.dol')))
+    # The ports are the same for every run of this, so one at a time from here to the end of `echo`.
+    turn = open(os.path.join(tempfile.gettempdir(), 'dolphin-blood-ports.lock'), 'w')
+    fcntl.flock(turn, fcntl.LOCK_EX)
     boy = GameBoy()
     compare('Game Boy Advance on the link cable', ref('si_gba.txt.gz'), run('--fields', 6000, '--device', 'port1', 'gba', dol('sitest.dol')))
     boy.over = True
@@ -195,6 +209,8 @@ def check(gekko, here, tmp, run, ref, bench, compare, report):
         compare(f'cartridge with a save of {size} bytes' + (', and the network adapter' if net else ''), want, run('--fields', 6000, '--device', 'slot-a', 'cartridge ' + name, *net, dol('exitest.dol')))
         report('its save', f'FILE {hashlib.sha256(open(name[:-4] + ".sav", "rb").read()).hexdigest()}' in want, '')
     report('what the server got', echo.said == [b'small', b'a som', b'other', b'calls', bytes(k * 7 & 255 for k in range(5)), b'hello', b'much!', b'piece', b'leave'], f'{len(echo.said)} messages')
+    echo.close()
+    turn.close()
 
     # Dolphin would use a real microphone, so this is held against what the numbers in its source say.
     name = os.path.join(tmp, 'voice.raw')

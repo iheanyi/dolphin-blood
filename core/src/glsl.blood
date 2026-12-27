@@ -11,12 +11,14 @@ fn gl_head(mut b: std.bytes.Bytes, k: u64, blend: u32) needs { std.Unsafe } {
     }
     b.push_str("#version 300 es\n")
     if (blend & GLB_FETCH) != 0 { b.push_str("#extension GL_EXT_shader_framebuffer_fetch : require\n") }
+    if (blend & GLB_CLIP) != 0 { b.push_str("#extension GL_EXT_clip_cull_distance : enable\n#extension GL_ANGLE_clip_cull_distance : enable\n") }
     if (blend & GLB_DUAL) != 0 { b.push_str("#extension GL_EXT_blend_func_extended : require\n") }
     b.push_str("precision highp float;\nprecision highp int;\nprecision highp sampler2D;\n")
 }
 
 /// Positions are in pixels of the console with the top row first, which is also how the framebuffer is kept.
 fn gl_vertex(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
+    if gl_hard_key(k) { return gl_vertex_hard(k) }
     let b = gl_text()
     let gen = gl_get(k, GLK_GEN)
     gl_head(mut b, k, 0)
@@ -33,6 +35,54 @@ fn gl_vertex(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
     b.push_str("void main(){gl_Position=vec4((p.xy+at.xy)*vec2(2.0/640.0,2.0/528.0)-1.0,p.z*(2.0/16777216.0)-1.0,1.0);vz=p.z;")
     if (gl_get(k, GLK_FLAGS) & GLF_DEPTH) != 0 { b.push_str("gl_Position.z=0.0;") }
     b.push_bytes(main.view_of())
+    b.push_str("}\n")
+    b
+}
+
+/// As `gl_vertex`, for vertices the program transforms. Colours are bytes, and so are the matrices' numbers.
+@overflow(wrap)
+fn gl_vertex_hard(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
+    let b = gl_text()
+    let gen = gl_get(k, GLK_GEN)
+    let w = gl_get(k, GLK_VERT)
+    let es = (gl_get(k, GLK_FLAGS) & GLF_ES) != 0
+    gl_head(mut b, k, if es { GLB_CLIP } else { 0 })
+    if es { b.push_str("#define fma(a,b,c) ((a)*(b)+(c))\n") }
+    b.push_str("layout(location=0) in vec3 p;\n")
+    let main = gl_text()
+    gl_vertex_names(mut main, k)
+    let at: u32 = 1
+    if (w & GLV_IDX) != 0 {
+        b.push_str("layout(location=1) in vec4 m0;layout(location=2) in vec4 m1;layout(location=3) in vec4 m2;\n")
+        main.push_str("float m[9];{vec4 b=floor(m0*255.0+0.5);m[0]=b.x;m[1]=b.y;m[2]=b.z;m[3]=b.w;b=floor(m1*255.0+0.5);m[4]=b.x;m[5]=b.y;m[6]=b.z;m[7]=b.w;b=floor(m2*255.0+0.5);m[8]=b.x;}\n")
+        at += 3
+    }
+    for i in 0..3u32 {
+        if (w & (if i == 0 { GLV_NORMAL } else { GLV_TANGENTS })) == 0 { continue }
+        b.push_str("layout(location=$at) in vec3 N$i;\n")
+        main.push_str("n$i=N$i;")
+        at += 1
+    }
+    for i in 0..2u32 {
+        if (w & GLV_COLOR << i) == 0 { continue }
+        b.push_str("layout(location=$at) in vec4 r$i;\n")
+        main.push_str("vec4 c$i=floor(r$i*255.0+0.5);")
+        at += 1
+    }
+    for i in 0..8u32 {
+        if (w & GLV_COORD << i) == 0 { continue }
+        b.push_str("layout(location=$at) in vec2 t$i;\n")
+        at += 1
+    }
+    b.push_str("layout(std140) uniform W{vec4 X[${gl_slots(k).n}];};\nuniform vec4 at;\n${if es { "" } else { "out float gl_ClipDistance[2];\n" }}invariant gl_Position;\n")
+    for v in gl_varyings(k) { b.push_str("out ${v.kind} i_${v.name};") }
+    b.push_str("\n$GL_WHOLE")
+    b.push_str("void main(){float part=at.z;\n")
+    b.push_bytes(main.view_of())
+    b.push_bytes(gl_vertex_body(k).view_of())
+    b.push_str("gl_Position=vec4(P.xy*vec2(2.0/640.0,2.0/528.0)-P.w,${if (gl_get(k, GLK_FLAGS) & GLF_ZERO) != 0 { "P.z/16777216.0" } else { "P.z*(2.0/16777216.0)-P.w" }},P.w);gl_ClipDistance[0]=near;gl_ClipDistance[1]=far;\n")
+    if (gl_get(k, GLK_FLAGS) & GLF_LEVEL) != 0 { b.push_str("gl_Position.z=0.0;") }
+    for v in gl_varyings(k) { b.push_str("i_${v.name}=${v.name};") }
     b.push_str("}\n")
     b
 }
@@ -367,9 +417,17 @@ fn gl_inputs(mut b: std.bytes.Bytes, k: u64) needs { std.Unsafe } {
     let flags = gl_get(k, GLK_FLAGS)
     let w = gl_get(k, GLK_BLEND)
     gl_head(mut b, k, w)
-    b.push_str("layout(std140) uniform U{ivec4 I[4];ivec4 K[4];ivec4 L;ivec4 N;ivec4 G;vec4 F;vec4 Q[3];ivec4 M[6];ivec4 T[8];};\nin float vz;uniform vec4 at;\n")
-    for i in 0..gen >> 4 & 15 { b.push_str("in vec4 C$i;") }
-    for i in 0..gen & 15 { b.push_str("in vec3 V$i;") }
+    b.push_str("layout(std140) uniform U{ivec4 I[4];ivec4 K[4];ivec4 L;ivec4 N;ivec4 G;vec4 F;vec4 Q[3];ivec4 M[6];ivec4 T[8];};\nuniform vec4 at;\n")
+    if gl_hard_key(k) {
+        for v in gl_varyings(k) { b.push_str("in ${v.kind} i_${v.name};") }
+        b.push_str("float vz;")
+        for i in 0..gen >> 4 & 15 { b.push_str("vec4 C$i;") }
+        for i in 0..gen & 15 { b.push_str("vec3 V$i;") }
+    } else {
+        b.push_str("in float vz;")
+        for i in 0..gen >> 4 & 15 { b.push_str("in vec4 C$i;") }
+        for i in 0..gen & 15 { b.push_str("in vec3 V$i;") }
+    }
     b.push_str(if (w & GLB_DUAL) != 0 { "\nlayout(location=0,index=0) out vec4 o;layout(location=0,index=1) out vec4 o1;\n" } else if (w & GLB_FETCH) == 0 { "\nlayout(location=0) out vec4 o;\n" } else if (flags & GLF_ES) != 0 { "\nlayout(location=0) inout vec4 o;\n" } else { "\nuniform sampler2D s8;layout(location=0) out vec4 oo;vec4 o;\n" })
 }
 
@@ -403,6 +461,7 @@ fn gl_fragment(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
     // With a texture barrier in place of framebuffer fetch, the pixel goes in and out by hand.
     let by_hand = (w & GLB_FETCH) != 0 && (flags & GLF_ES) == 0
     b.push_str(if by_hand { "void go(){\n" } else { "void main(){\n" })
+    if gl_hard_key(k) && !metal { b.push_bytes(gl_pixel_start(k, "i_", "", "gl_FragCoord", "dFdx", "dFdy").view_of()) }
     b.push_str("ivec4 R0=I[0],R1=I[1],R2=I[2],R3=I[3],a,b,c,d,tex=ivec4(0),ras,raw=ivec4(0);ivec3 n;ivec2 tc=ivec2(0),dt;int bump=0;\n")
     for i in 0..ncol { b.push_str("ivec4 O$i=ivec4(clamp(C$i+0.004,0.0,255.0));") }
     if ntex == 0 { b.push_str("ivec2 u0=ivec2(0);") }

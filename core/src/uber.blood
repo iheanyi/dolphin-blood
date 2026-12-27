@@ -25,6 +25,7 @@ const UB_THREADS: u64 = 92 // u32
 const UB_SEED: u64 = 96 // u64, begins the sums in the file and tells apart what can't share one
 const UB_STATE: u64 = 104 // u64, host address of the machine's state
 const UB_FIRST: u64 = 128 // u32, how many keys were there before the game's list
+const UB_SOFT: u64 = 132 // u32, the processor transforms vertices only because a program isn't there yet, see `ub_behind`
 const UB_HANDED: u64 = 112 // u64 x 2: functions `mtl_program` is to take instead of making them
 const UB_FILE: u64 = 0x800 // name of the file with this game's keys, ending in 0, or empty
 const UB_KINDS: u64 = 0x90 // for each kind: how many, total and longest u64 ns
@@ -207,9 +208,10 @@ fn ub_program(g: u64, k: u64, n: u64) -> u32 needs { std.Unsafe, Pool } {
         let p = if mode == UBM_GENERAL { ub_general(g, u, k, n, 0) } else { 0 }
         return if p != 0 { p } else { gl_program(g, k) }
     }
+    ub_restore(u, n)
     let id = ub_key(g, u, k, n)
     if id == 0 { return gl_program(g, k) }
-    if mode == UBM_GENERAL { return ub_stand_in(g, u, k, n, id) }
+    if mode == UBM_GENERAL || ld32(u + UB_SOFT) != 0 { return ub_stand_in(g, u, k, n, id) }
     let j = ub_job(u, id)
     if ld64(j) == UBS_READY { return ld32(j + UBJ_PROG) }
     if ld64(j) == UBS_FAILED { return 0 }
@@ -223,10 +225,40 @@ fn ub_stand_in(g: u64, u: u64, k: u64, n: u64, id: u32) -> u32 needs { std.Unsaf
     let layout = gl_get(n, GLR_LAYOUT)
     let p = ub_general(g, u, k, n, id)
     if p != 0 { return p }
-    gl_put(n, UB_GLR, 0)
+    ub_restore(u, n)
     gl_put(n, GLR_LAYOUT, layout)
-    for q in 0..UB_TAKEN.len() { gl_put(n, UB_TAKEN[q], gl_get(ub_at(u, id), UB_OTHERS + q)) }
     ub_now(g, u, k, id)
+}
+/// Puts back what `ub_general` changed in record `n`, whose program may be looked for again. Not the layout.
+fn ub_restore(u: u64, n: u64) needs { std.Unsafe } {
+    let id = gl_get(n, UB_GLR)
+    if id == 0 { return }
+    gl_put(n, UB_GLR, 0)
+    for q in 0..UB_TAKEN.len() { gl_put(n, UB_TAKEN[q], gl_get(ub_at(u, id), UB_OTHERS + q)) }
+}
+/// Whether the next draw, for which the GPU would transform vertices unless there is a reason `why` not, has to
+/// go without that because its program is still being made. General programs only take vertices from the
+/// processor: one for each kind of vertices would have to be made first itself.
+fn ub_behind(g: u64, why: u32) -> bool needs { std.Unsafe, Pool } {
+    let u = ld64(g + UB_AT)
+    if u == 0 { return false }
+    let mode = ld32(u + UB_MODE)
+    st32(u + UB_SOFT, 0)
+    if why != 0 || mode == UBM_WAIT || mode == UBM_SKIP || mode == UBM_STAND_IN && ld32(u + UB_THREADS) == 0 { return false }
+    if mode == UBM_STAND_IN {
+        if ld32(g + GL_FRESH) == 0 && ld32(g + GL_NOW) != 0 { return false }
+        ub_poll(g)
+        let k = u + UB_KEYED
+        blit(k, g + GL_KEY, GLK_VERT.to_u32() * 4)
+        blit(k + GLK_VERT * 4, g + GL_FORM, (GLK_WORDS - GLK_VERT).to_u32() * 4)
+        ub_restore(u, g + GL_NEXT)
+        let id = ub_key(g, u, k, g + GL_NEXT)
+        // As in `ub_program`.
+        if id == 0 || ld64(ub_job(u, id)) >= UBS_READY || ld64(ub_job(u, id)) == 0 && ld64(ub_job(u, id) + UBJ_STEP) != 0 { return false }
+        ub_ask(u, id, true)
+    }
+    st32(u + UB_SOFT, 1)
+    true
 }
 
 /// The general program for record `n` of key `k`, which is number `id`.

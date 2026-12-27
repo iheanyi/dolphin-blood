@@ -115,6 +115,13 @@ fn image_bytes(f: u32, w: u32, h: u32, levels: u32) -> u32 {
 @inline(always) @overflow(wrap)
 fn place(c: Cpu, p: u64) -> u64 { if p >= c.st && p < c.st + G_TMEM + 0x10_0000 { p - c.st | 1u64 << 40 } else { p - c.mem } }
 
+/// Whether a unit other than `u` has the image in place `n`.
+@overflow(wrap)
+fn image_shared(c: Cpu, u: u64, n: u32) -> bool needs { std.Unsafe } {
+    for k in 0..8u32 { if tex_unit(c, k) != u && ld32(tex_unit(c, k) + T_IMAGE) == n { return true } }
+    false
+}
+
 /// Host address of the decoded form of the image unit `u` describes, with `levels` smaller versions.
 @overflow(wrap)
 fn find_image(c: Cpu, u: u64, levels: u32) -> u64 needs { std.Unsafe, Pool } {
@@ -134,8 +141,9 @@ fn find_image(c: Cpu, u: u64, levels: u32) -> u64 needs { std.Unsafe, Pool } {
     let old = false
     for k in 0..8u64 {
         let e = cache + C_SETS + (at + k) % C_WAYS * 64
+        // A free place is better than any that is taken.
         if ld64(e + 40) == 0 {
-            if spot == 0 { spot = e }
+            spot = e
             break
         }
         if ld64(e) == src && ld64(e + 8) == odd && ld64(e + 16) == lut && ld64(e + 24) == shape {
@@ -147,8 +155,9 @@ fn find_image(c: Cpu, u: u64, levels: u32) -> u64 needs { std.Unsafe, Pool } {
             old = true
             break
         }
-        // The least recently checked of the full ones goes.
-        if spot == 0 || ld64(e + 48) < ld64(spot + 48) { spot = e }
+        // The least recently checked of the full ones goes, but none that another unit may be using for
+        // the same draw: the GPU knows an image by its place. There are 8 places and 7 other units.
+        if (spot == 0 || ld64(e + 48) < ld64(spot + 48)) && !image_shared(c, u, ((at + k) % C_WAYS).to_u32()) { spot = e }
     }
     let n = image_bytes(f, w, h, levels).to_u64()
     if src >= c.mem && gl_on(c) {

@@ -156,10 +156,13 @@ fn vk_or_draw(g: u64, r: u64, vertices: u64, n: u32, uniform_bytes: u32) needs {
     }
     let prog = gl_get(r, GLR_PROG)
     if prog == 0 { return }
-    let layout = gl_get(r, GLR_LAYOUT)
-    let stride = 12 + (layout & 15) * 16 + (layout >> 4) * 12
+    // Vertices the program moves come with indices, and with numbers for it that stay the same for a while.
+    let hard = gl_get(r, GLR_HARD) != 0
+    let layout = if hard { gl_get(r, GLR_CULL) << 18 } else { gl_get(r, GLR_LAYOUT) }
+    let stride = ld32(g + GL_STRIDE)
+    let indices = if hard { ld32(g + GL_INDICES) } else { 0 }
     let rects = gl_get(r, GLR_RECTS)
-    let s = vk_slot(v, 1024, (n * stride + uniform_bytes).to_u64() + 512)
+    let s = vk_slot(v, 1024, (n * stride + uniform_bytes + indices * 2).to_u64() + VK_NUMBERS + 1024)
     let depth = gl_get(r, GLR_DEPTH)
     let mask = (if (gl_get(r, GLR_MASK) & 1) != 0 { 7u32 } else { 0 }) | (gl_get(r, GLR_MASK) & 2) << 2
     let first = NONE
@@ -185,9 +188,24 @@ fn vk_or_draw(g: u64, r: u64, vertices: u64, n: u32, uniform_bytes: u32) needs {
     blit(ld64(s + VKS_BYTES) + at.to_u64(), vertices, n * stride)
     let uni = vk_stream(s, uniform_bytes.to_u64(), std.num.max(ld32(v + VKO_ALIGN), 16))
     blit(ld64(s + VKS_BYTES) + uni.to_u64(), r + GLR_UNI * 4, uniform_bytes)
-    let o = vk_note(s, VKC_DRAW, [pipe, marks, first + 1, q, at, n, uni, depth, rects, 0], (26 + rects * 6).to_u64())
-    blit(o + 40, r + GLR_TEX * 4, 64)
-    blit(o + 104, r + GLR_RECT * 4, rects * 24)
+    let order: u32 = 0
+    if hard {
+        order = vk_stream(s, indices.to_u64() * 2, 4)
+        blit(ld64(s + VKS_BYTES) + order.to_u64(), g + GL_INDEX, indices * 2)
+        // Each slot needs them anew.
+        let slot = ld64(v + VKO_POSTED) + 1
+        if ld32(g + GL_SEND) != 0 || ld64(v + VKO_NUMBERED) != slot {
+            st32(g + GL_SEND, 0)
+            let bytes = ld32(g + GL_NUMBERS) * 16
+            let to = vk_stream(s, bytes.to_u64(), std.num.max(ld32(v + VKO_ALIGN), 16))
+            blit(ld64(s + VKS_BYTES) + to.to_u64(), g + GL_VREC, bytes)
+            st64(v + VKO_NUMBERED, slot)
+            st32(v + VKO_NUMBERS, to)
+        }
+    }
+    let o = vk_note(s, VKC_DRAW, [pipe, marks, first + 1, q, at, n, uni, depth, rects, indices, order, if hard { ld32(v + VKO_NUMBERS) } else { 0 }], (28 + rects * 6).to_u64())
+    blit(o + 48, r + GLR_TEX * 4, 64)
+    blit(o + 112, r + GLR_RECT * 4, rects * 24)
 }
 
 /// Notes the upload of an image that is w by h, with texels for part of it: tw by th in rows of `row`.

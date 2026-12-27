@@ -228,23 +228,35 @@ def scenes(text):
         o = out.setdefault((n - 1) // 5, [0, 0, 0])
         o[0], o[1], o[2] = max(o[0], color / (w * h)), max(o[1], depth / (w * h)), o[2] | note
     return out
-def graphics(name, how, known, most):
-    s = scenes(run('--renderer', how, dol('gxtest.dol')))
+def graphics(name, how, known, most, **env):
+    s = scenes(run('--renderer', how, dol('gxtest.dol'), **env))
     far = [k for k, o in sorted(s.items()) if max(o[:2]) >= .01]
     bad = [k for k in far if s[k][2] == 0]
     report('graphics, ' + name, len(s) >= 2500 and len(bad) <= known and len(far) <= most, f'{len(s) - len(far)} of {len(s)} scenes close; {len(bad)} others can\'t be excused ({known} known) {bad[:6]}')
 graphics('OpenGL', 'both', 27, 220)
 if sys.platform == 'darwin': graphics('Metal', 'metal-both', 14, 189)
+# The same with the GPU moving the vertices, as the fast renderers have it. What that adds on Metal: 38 scenes where
+# colours vary over a whole triangle, not over each piece the screen's edges leave of it, and 9 where what lies
+# beyond the far plane goes, both as in Dolphin's hardware renderers and not its software one; and 17 with triangles
+# crossing the near or far plane, mostly small differences in depth, whose reason isn't known: see TODO.md.
+# OpenGL has the same but for one more and one less.
+graphics('OpenGL, vertices too', 'both', 90, 317, GEKKO_VERTICES='gpu')
+if sys.platform == 'darwin': graphics('Metal, vertices too', 'metal-both', 78, 295, GEKKO_VERTICES='gpu')
 
 # The general program has to draw every scene exactly as the special ones do, also while those are made by other
-# threads and change places with it. Then a list of programs that was cut short and one with a damaged entry:
+# threads and change places with it. That is with vertices from the processor, from which they always come while a
+# special program is missing; with the GPU's, all have to be there from the start, by way of the list of an earlier
+# run, and then nothing may differ either. Then a list of programs that was cut short and one with a damaged entry:
 # neither may change anything, and what is left of them has to be as before.
 for r in ['gl-fast'] + ['metal-fast'] * (sys.platform == 'darwin'):
-    want = lines(run('--renderer', r, dol('gxtest.dol')))
-    for mode in 'general', 'background':
-        got = lines(run('--renderer', r, '--shaders', mode, dol('gxtest.dol')))
-        bad = [k for k in want if want[k] != got.get(k)]
-        report(f'{mode} programs, {r}', len(want) == 12500 and not bad, f'{len(want)} hashes, {len(bad)} differ from those of special ones {bad[:6]}')
+    folder = tempfile.mkdtemp()
+    for vertices, modes in ('cpu', [['general'], ['background']]), ('gpu', [['background', '--warm', '--programs', folder]] * 2):
+        want = lines(run('--renderer', r, dol('gxtest.dol'), GEKKO_VERTICES=vertices))
+        for k, mode in enumerate(modes):
+            got = lines(run('--renderer', r, '--shaders', *mode, dol('gxtest.dol'), GEKKO_VERTICES=vertices))
+            if vertices == 'gpu' and k == 0: continue
+            bad = [k for k in want if want[k] != got.get(k)]
+            report(f'{mode[0] if vertices == "cpu" else "listed"} programs, {r}', len(want) == 12500 and not bad, f'{len(want)} hashes, {len(bad)} differ from those of special ones {bad[:6]}')
     folder = tempfile.mkdtemp()
     def listed():
         t = run('--renderer', r, '--shaders', 'background', '--warm', '--programs', folder, '--fields', 900, dol('gltest.dol'), MTL_DEBUG_LAYER='1')
@@ -265,9 +277,9 @@ for r in ['gl-fast'] + ['metal-fast'] * (sys.platform == 'darwin'):
 # The same with Vulkan, watched by its validation layers if they are installed: a complaint ends the emulator with 3.
 # "fetch" blends in the program by reading the framebuffer, as on a phone that does so in order; elsewhere it draws
 # one triangle at a time.
-def vulkan(renderer, name, vk):
+def vulkan(renderer, name, vk, **env):
     for v in vk + ',validate', vk:
-        t = run('--renderer', renderer, dol(name), vk=v)
+        t = run('--renderer', renderer, dol(name), vk=v, **env)
         if 'vulkan: no instance' not in t: break
     said = [l for l in t.splitlines() if l.startswith('vulkan: ')][2:]
     return t, said, 'watched' if 'validate' in v else 'not watched: no validation layers'
@@ -283,8 +295,10 @@ else:
     report('framebuffer access, fast Vulkan', not bad and not said, f'{len(bad)} differ by more than one step {bad[:6]}; {how}, {len(said)} complaints {said[:1]}')
     # Without reading the framebuffer, logic operations need the driver's help. MoltenVK offers none, which spoils
     # 32 scenes; one that does has OpenGL's 27.
-    for name, vk, known, most in ('Vulkan reading the framebuffer', 'fetch', 14, 195), ('Vulkan with two source colours', 'nofetch', 59, 275):
-        t, said, how = vulkan('vulkan-both', 'gxtest.dol', vk)
+    # "Vertices too" adds what it does on Metal, see above.
+    for name, vk, known, most, env in (('Vulkan reading the framebuffer', 'fetch', 14, 195, {}), ('Vulkan with two source colours', 'nofetch', 59, 275, {}),
+            ('Vulkan reading the framebuffer, vertices too', 'fetch', 77, 294, {'GEKKO_VERTICES': 'gpu'}), ('Vulkan with two source colours, vertices too', 'nofetch', 115, 365, {'GEKKO_VERTICES': 'gpu'})):
+        t, said, how = vulkan('vulkan-both', 'gxtest.dol', vk, **env)
         s = scenes(t)
         far = [k for k, o in sorted(s.items()) if max(o[:2]) >= .01]
         bad = [k for k in far if s[k][2] == 0]
