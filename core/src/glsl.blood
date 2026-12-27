@@ -507,7 +507,10 @@ fn gl_fragment(k: u64) -> std.bytes.Bytes needs { std.Unsafe } {
             _ => "==",
         }
         b.push_str("pass=(${gl_compare_text(at & 7, "v.a", "L.x")})$j(${gl_compare_text(at >> 3 & 7, "v.a", "L.y")});\n")
-        b.push_str(if (w & GLB_KEEP) == 0 || mark { "if(!pass)discard;\n" } else if (w & GLB_FETCH) != 0 { "if(!pass)return;\n" } else { "" })
+        // With samples, Metal on Apple's GPUs lets the mark of a discarded one through if the program reads the framebuffer.
+        // It does so too where a depth from the program fails the test, which nothing here can help.
+        let leaky = metal && (flags & GLF_BOX) != 0 && (flags & (GLF_MANY | GLF_EACH)) != 0
+        b.push_str(if (w & GLB_KEEP) == 0 || mark { if leaky { "if(!pass){discard;return;}\n" } else { "if(!pass)discard;\n" } } else if (w & GLB_FETCH) != 0 { "if(!pass)return;\n" } else { "" })
     }
     if zt != 0 {
         b.push_str(match zt & 3 {

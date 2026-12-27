@@ -720,7 +720,8 @@ fn vk_bring(v: u64, t: u64, image: u64, at: u64, x: u32, y: u32, w: u32, h: u32)
     let _ = vk_put(t, [at, 0, vk_two(1, 0), vk_two(0, 1), vk_two(x, y), vk_two(0, w), vk_two(h, 1)])
     let cb = ld64(v + VKO_REC + VKR_CB)
     let _ = vk_run(v, VKF_CMD_READ, cb, ld64(image), 6, ld64(v + VKO_BACK), 1, t, 0, 0)
-    vk_barrier(v, cb, 0x1000, 0x4000, vk_put(t, [46, 0, vk_two(0x1000, 0x2000)]), 0, 0)
+    // For the processor, and for the next copy to the same place.
+    vk_barrier(v, cb, 0x1000, 0x5000, vk_put(t, [46, 0, vk_two(0x1000, 0x3000)]), 0, 0)
 }
 
 /// Draws one of our passes to an image, covering w by h from x, y.
