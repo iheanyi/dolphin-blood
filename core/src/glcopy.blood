@@ -171,6 +171,7 @@ fn gl_write_copy(c: Cpu, n: u32) needs { std.Unsafe, Pool } {
     let pix = get64(c, GL_AT) + GL_GRAB
     vk_or_grab(get64(c, GL_AT), C_WAYS.to_u32() + n, w, h, pix)
     let to = phys(c, ld32(e + CP_AT))
+    np_wrote(c, to, (h + block_h(f) - 1) / block_h(f) * stride)
     for y in 0..h {
         let line = pix + (y * w).to_u64() * 4
         if f == SCREEN {

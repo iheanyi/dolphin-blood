@@ -215,6 +215,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let seed: u64 = 1
     let told = "" // settings, from --set
     let k: u64 = 0
+    if args.len() != 0 && args[0] == "--netplay" { provide { std.Unsafe } { provide { Host, Code, Sym, Pool, PoolSym } { return np_main(args) } } }
     while k < args.len() {
         if args[k] == "--interp" {
             interp = true

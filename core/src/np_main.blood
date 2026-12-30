@@ -1,0 +1,122 @@
+/// `gekko --netplay [options] FILE`: the machine of a netplay session without an app around it, for checks. The same
+/// options have to be given to every player's, but for those about the host's own things.
+namespace gekko
+
+const NP_USAGE: str = "usage: gekko --netplay --alone|--host PORT|--join ADDRESS:PORT [--fields N] [--press FIELD COUNT BUTTONS+STICK]... [--renderer software|gl-fast|metal-fast|vulkan-fast] [--scale N] [--threads N] [--interp] [--trail FILE] [--plant FIELD] [--reads] [--clock SECONDS] [--card-a FILE] [--sram FILE] [--cheats FILE.ini] [--set NAME=VALUE]... [--saves DIR] FILE"
+
+/// What the command line says. `trail` is a file for the hash after each field, and `plant` a field after which a byte
+/// of memory is changed, as if the machines weren't the same.
+struct NpArgs { path: str, how: str, fields: u32, presses: Vec<(u32, u32, u32)>, renderer: str, scale: u32, threads: u32, interp: bool, trail: str, plant: u32, reads: bool, clock: u32, card: str, sram: str, cheats: str, told: str, saves: str }
+
+fn np_args(args: [str]) -> Option<NpArgs> {
+    let o = NpArgs { path: "", how: "", fields: 0, presses: [], renderer: "software", scale: 1, threads: 1, interp: false, trail: "", plant: 0, reads: false, clock: 800_000_000, card: "", sram: "", cheats: "", told: "", saves: "" }
+    let k: u64 = 1
+    while k < args.len() {
+        let a = args[k].clone()
+        k += 1
+        match a {
+            "--alone" => {
+                o.how = "alone"
+                continue
+            }
+            "--interp" => {
+                o.interp = true
+                continue
+            }
+            "--reads" => {
+                o.reads = true
+                continue
+            }
+            _ => (),
+        }
+        if !a.starts_with("--") {
+            o.path = a
+            continue
+        }
+        if k == args.len() { return .None }
+        let v = args[k].clone()
+        let n = (std.num.parse_u64(v) ?? 0).to_u32()
+        k += 1
+        match a {
+            "--fields" => o.fields = n,
+            "--press" => {
+                if k + 1 >= args.len() { return .None }
+                o.presses.push((n, (std.num.parse_u64(args[k]) ?? 0).to_u32(), base16(args[k + 1])))
+                k += 2
+            }
+            "--renderer" => o.renderer = v,
+            "--scale" => o.scale = n,
+            "--threads" => o.threads = n,
+            "--trail" => o.trail = v,
+            "--plant" => o.plant = n,
+            "--clock" => o.clock = n,
+            "--card-a" => o.card = v,
+            "--sram" => o.sram = v,
+            "--cheats" => o.cheats = v,
+            "--saves" => o.saves = v,
+            "--set" => if in_told(mut o.told, v) != "" { return .None },
+            _ => return .None,
+        }
+    }
+    if o.path == "" || o.how == "" { .None } else { .Some(o) }
+}
+
+fn np_main(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.Unsafe, Host, Code, Sym, Pool, PoolSym } {
+    let Some(o) = np_args(args) else {
+        std.sys.Stdio.eprintln(NP_USAGE)
+        return 2
+    }
+    let c = try {
+        let m = power_on(false)?
+        np_before(m)
+        load_file(m, o.path)?
+        m
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("boot failed: $e")
+            return 1
+        }
+    }
+    if o.renderer != "software" {
+        let mode: u32 = 6 | (if o.renderer == "metal-fast" { 16 } else if o.renderer == "vulkan-fast" { 8 } else { 0 })
+        if !gl_start(c, 0, o.scale, mode, []) {
+            std.sys.Stdio.eprintln("no usable GPU for ${o.renderer}")
+            return 1
+        }
+        ub_start(c, 0, 0, [])
+    } else if o.threads != 0 { gpu_threads(c, if o.threads == 1 { 0 } else { o.threads }) }
+    let s = np_gather(c, in_run(o.told), if o.cheats == "" { "" } else { std.text.from_utf8_lossy(read_file(o.cheats)) }, read_file(o.sram), o.clock)
+    s.reads = o.reads
+    if o.card != "" { s.cards[0] = np_card_of(c, 0, o.card) }
+    let warning = np_warning(c, s)
+    if warning != "" { std.sys.Stdio.eprintln(warning) }
+    np_play(c, o, s)
+}
+
+fn np_play(c: Cpu, o: NpArgs, s: NpSet) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.Unsafe, Host, Code, Sym, Pool } {
+    let Some(codes) = np_apply(c, s, if o.saves == "" { "" } else { "${o.saves}/netplay" }) else {
+        std.sys.Stdio.eprintln("the cards could not be written")
+        return 1
+    }
+    let j = Jit.new(c) catch { _ => return 1 }
+    let trail: Vec<u8> = []
+    let f: u32 = 0
+    while !stopped(c) && (o.fields == 0 || f < o.fields) {
+        let now: u32 = 0x8080
+        for q in o.presses { if f >= q.0 && f < q.0 + q.1 { now = q.2 } }
+        set_pad(c, 0, now, 0x8080_0000, 0)
+        let _ = app_cheats_run(c, mut codes)
+        let to = get(c, H_FRAMES) + 1
+        if o.interp { run_interp(c, to) } else { run_jit(mut j, to) }
+        if o.plant != 0 && f == o.plant { st8(c.mem + 0x120_0000, ld8(c.mem + 0x120_0000) ^ 1) }
+        if o.trail != "" { for b in std.bytes.of_str("$f ${np_hash(c, f)}\n") { trail.push(b) } }
+        f += 1
+    }
+    gpu_finish(c)
+    ub_stop(c)
+    if o.trail != "" { std.sys.Fs.write(o.trail, trail) catch { _ => std.sys.Stdio.eprintln("could not write ${o.trail}") } }
+    std.sys.Stdio.eprintln("fields $f, the GPU was asked ${get(c, NP_ASKED)} times and wrote ${get(c, NP_WROTE)} copies")
+    std.sys.Stdio.eprintln("state ${state_hash(c)}")
+    let _ = vk_close(c)
+    0
+}

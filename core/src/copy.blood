@@ -238,7 +238,7 @@ fn copy_texture(c: Cpu, v: u32, left: i32, top: i32, stride: u32) needs { std.Un
 pub fn efb_peek(c: Cpu, ea: u32) -> u32 needs { std.Unsafe, Pool } {
     let x = (ea >> 2 & 0x3FF).to_i32()
     let y = (ea >> 12 & 0x3FF).to_i32()
-    if x >= EFB_W || y >= EFB_H { return 0 }
+    if x >= EFB_W || y >= EFB_H || np_kept(c) { return 0 }
     gpu_wait(c)
     if gl_on(c) { gl_peek(c, x, y, (ea >> 22 & 3) == 1) }
     if (ea >> 22 & 3) == 1 { return get(c, G_EFBZ + pixel_at(x, y)) }
