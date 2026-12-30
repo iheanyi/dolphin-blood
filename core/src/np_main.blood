@@ -167,7 +167,11 @@ fn np_play(c: Cpu, o: NpArgs, mut n: Np) -> u8 needs { std.sys.Stdio, std.sys.Fs
                 np_pause(mut n, false)
             }
             let pads: [(u32, u32, bool); 4] = [(now, 0x8080_0000, true); 4]
-            while !np_turn(mut n, c, pads, f == o.reset) { np_rest(n, 1) }
+            let reset = f == o.reset
+            while !np_turn(mut n, c, pads, reset) {
+                reset = false
+                np_rest(n, 1)
+            }
             np_said(mut n)
             if o.slow != 0 { np_doze(o.slow) }
         }

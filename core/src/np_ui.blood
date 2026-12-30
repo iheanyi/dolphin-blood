@@ -1,0 +1,382 @@
+/// Netplay, fourth part: what the player sees of it. Both apps show the same pages and only draw them: a list of rows of
+/// which one is chosen, or a text to be typed.
+///
+/// An app opens it with `np_ui`, calls `np_ui_tick` often, shows `np_ui_page`, and hands back what the player did with
+/// `np_ui_pick`, `np_ui_typed` and `np_ui_back`. `go` says what is to happen to the machine: NP_UI_PLAY once it has been set
+/// up for the game, NP_UI_LEAVE to play on without the others, as an ordinary game that starts again.
+///
+/// `netplay.ini` keeps the name, address and port; `netplay/GALE01` the cards that a game was played with.
+namespace gekko
+
+pub const NP_UI_STAY: u32 = 0
+pub const NP_UI_PLAY: u32 = 1
+pub const NP_UI_LEAVE: u32 = 2
+pub const NP_UI_RESET: u32 = 3 // the console's button is pressed; the app says when that is done
+
+const NPU_START: u32 = 0
+const NPU_LOBBY: u32 = 1
+const NPU_PORT: u32 = 2 // and which of them, up to 5
+const NPU_DELAY: u32 = 6
+const NPU_CARDS: u32 = 7
+const NPU_READS: u32 = 8
+const NPU_PLAYER: u32 = 9 // up to 12
+const NPU_ENDED: u32 = 13
+const NPU_GAME: u32 = 14
+const NPU_NAME: u32 = 20 // from here on texts
+const NPU_ADDRESS: u32 = 21
+const NPU_DOOR: u32 = 22
+const NPU_CHAT: u32 = 23
+
+/// `rows` are to choose from, starting at `at`; or if `most` isn't 0, the player types a text of up to that many
+/// characters, beginning with `text`. `number` is the page's, which a slow answer can be checked against.
+pub struct NpPage { number: u32, title: str, rows: Vec<str>, at: u64, text: str, most: u64 }
+
+/// `net` has the session, if there is one. `cards` is 0 for a copy of the host's own, 1 for the last netplay's, 2 for new
+/// ones. `at` is the row to come back to.
+pub struct NpUi { net: Vec<Np>, saves: str, path: str, mine: str, cf: InConfig, title: str, name: str, address: str, door: u32, own: str, warning: str, page: u32, at: u64, cards: u32, go: u32, codes: Option<RtCheats> }
+
+/// For the game in `c`, from the file `path`, which has been through `np_before` and `load_file` only, with a renderer
+/// started. `mine` is the player's file of settings and codes for it. `how` is "", "host PORT" or "join ADDRESS" to begin
+/// with that; either may leave out the last part.
+pub fn np_ui(c: Cpu, cf: InConfig, path: str, mine: str, how: str) -> NpUi needs { std.Unsafe, Host, Pool } {
+    let kept = in_file("${cf.dir}/netplay.ini")
+    let name = np_plain(std.bytes.of_str(in_ini(kept, "Netplay", "Name") ?? ""), NP_NAME)
+    let u = NpUi { net: [], saves: cf.dir.clone(), path: path.clone(), mine: mine.clone(), cf: cf.clone(), title: if has_disc(c) { rt_game_id(c) } else { "a program" }, name: if name == "" { "Player" } else { name }, address: np_plain(std.bytes.of_str(in_ini(kept, "Netplay", "Address") ?? ""), 21), door: np_door(in_ini(kept, "Netplay", "Port") ?? "") ?? NP_PORT, own: "", warning: "", page: NPU_START, at: 0, cards: 0, go: NP_UI_STAY, codes: .None }
+    let more = if how.len() > 5 { how[5..].trim().clone() } else { "" }
+    if how.starts_with("host") {
+        if np_door(more) is .Some(p) { u.door = p }
+        np_ui_host(mut u, c)
+    } else if how.starts_with("join") {
+        if more != "" { u.address = np_plain(std.bytes.of_str(more), 21) }
+        if u.address == "" { u.page = NPU_ADDRESS } else { np_ui_join(mut u, c) }
+    }
+    u
+}
+fn np_door(text: str) -> Option<u32> {
+    let n = std.num.parse_u64(text.trim()) ?? 0
+    if n == 0 || n > 65535 { .None } else { .Some(n.to_u32()) }
+}
+fn np_ui_keep(u: NpUi) needs { std.Unsafe, Host } {
+    let text = in_file("${u.saves}/netplay.ini")
+    for q in [("Name", u.name.clone()), ("Address", u.address.clone()), ("Port", "${u.door}")] { text = in_ini_set(text, "Netplay", q.0, .Some(q.1.clone())) }
+    let _ = Host.file_write(std.bytes.of_str("${u.saves}/netplay.ini"), std.bytes.of_str(text))
+}
+
+fn np_ui_go(mut u: NpUi, page: u32, at: u64) {
+    u.page = page
+    u.at = at
+}
+fn np_ui_host(mut u: NpUi, c: Cpu) needs { std.Unsafe, Host, Pool } {
+    let set = np_gather(c, u.cf, u.mine, read_file("${u.saves}/sram.raw"), (Host.local_seconds() - 0x386D_4380).to_u32())
+    u.warning = np_warning(c, set)
+    let hello = np_hello(c, u.path, u.name)
+    u.net = [np_host(u.door, move hello, move set)]
+    let spare = Host.zeroed(64)
+    let ip = pe_own_address(spare)
+    Host.unmap(spare, 64)
+    u.own = if ip == 0 { "no network" } else { "${ip >> 24}.${ip >> 16 & 255}.${ip >> 8 & 255}.${ip & 255}${if u.door == NP_PORT { "" } else { ":${u.door}" }}" }
+    np_ui_go(mut u, NPU_LOBBY, 0)
+}
+fn np_ui_join(mut u: NpUi, c: Cpu) needs { std.Unsafe, Host, Pool } {
+    let hello = np_hello(c, u.path, u.name)
+    u.net = [np_join(u.address, move hello)]
+    np_ui_go(mut u, NPU_LOBBY, 0)
+}
+fn np_ui_dir(u: NpUi) -> str { "${u.saves}/netplay/${if u.cf.id == "" { "program" } else { u.cf.id.clone() }}" }
+
+/// The cards that the host chose, for everybody.
+fn np_ui_cards(mut u: NpUi, c: Cpu) needs { std.Unsafe, Host } {
+    for k in 0..2u32 {
+        // The second slot has a card if the host's own console has.
+        let plug = pe_chosen(u.saves, if k == 0 { "slot-a" } else { "slot-b" })
+        if k == 1 && plug != "" && plug != "card" && plug != "folder" { continue }
+        let card = match u.cards {
+            0 => np_card(c, k, u.saves),
+            1 => read_file(np_card_file(np_ui_dir(u), k.to_u64())),
+            _ => np_card_of(c, k, ""),
+        }
+        if u.cards == 1 && !app_card_size(card.len()) { card = np_card_of(c, k, "") }
+        u.net[0].set.cards[k.to_u64()] = move card
+    }
+}
+/// Makes this player's machine the one that was agreed on. The cards of the time before are kept beside the new ones.
+fn np_ui_set(mut u: NpUi, c: Cpu) needs { std.Unsafe, Host, Pool } {
+    let dir = np_ui_dir(u)
+    let _ = Host.make_dir(std.bytes.of_str("${u.saves}/netplay"))
+    for k in 0..2u64 {
+        let old = read_file(np_card_file(dir, k))
+        if old.len() != 0 { let _ = Host.file_write(std.bytes.of_str("${np_card_file(dir, k)}.before"), old) }
+    }
+    let codes = np_apply(c, u.net[0].set, dir)
+    if codes is .None {
+        np_over(mut u.net[0], "The cards could not be written, so this can't be played")
+        return
+    }
+    u.codes = move codes
+    np_ready(mut u.net[0])
+}
+
+/// Goes on with the session. Call every few ms while a page is shown, and until `go` is NP_UI_PLAY.
+pub fn np_ui_tick(mut u: NpUi, c: Cpu) needs { std.Unsafe, Host, Pool } {
+    if u.net.len() == 0 { return }
+    np_pump(mut u.net[0])
+    // While the game runs, these are for the app to show.
+    if u.net[0].stage < NP_PLAYING { u.net[0].says = [] }
+    if u.net[0].stage == NP_SETTING { np_ui_set(mut u, c) }
+    if u.net[0].stage == NP_PLAYING && u.go == NP_UI_STAY && u.page != NPU_GAME && u.codes is .Some(_) {
+        u.go = NP_UI_PLAY
+        np_ui_go(mut u, NPU_GAME, 0)
+    }
+    if u.net[0].stage == NP_OVER && u.page != NPU_ENDED { np_ui_go(mut u, NPU_ENDED, 0) }
+}
+
+fn np_ui_ms(fields: u32) -> str { "$fields ${if fields == 1 { "field" } else { "fields" }}, ${fields * 16_683 / 1000} ms" }
+fn np_ui_who(u: NpUi, n: u32) -> str {
+    let p = u.net[0].players[n.to_u64()].name.clone()
+    if n == u.net[0].me { "$p (you)" } else { p }
+}
+fn np_ui_port(u: NpUi, k: u64) -> str {
+    let n = u.net[0].set.ports[k]
+    if n == NP_NOBODY || !u.net[0].players[n.to_u64()].there { "nobody" } else { np_ui_who(u, n.to_u32()) }
+}
+/// Everybody who is there, with how long messages take to the host and back.
+fn np_ui_player(u: NpUi, n: u64) -> str {
+    let p = u.net[0].players[n]
+    if !p.there { return "Player ${n + 1}: nobody yet" }
+    "Player ${n + 1}: ${np_ui_who(u, n.to_u32())}${if n == 0 { ", the host" } else { ", ${p.trip} ms" }}${if p.left != NONE { ", left" } else if p.paused { ", paused" } else { "" }}${if p.warn == "" { "" } else { ", ${p.warn}" }}"
+}
+fn np_ui_chats(u: NpUi, mut rows: Vec<str>, most: u64) {
+    let n = u.net[0].chats.len()
+    for k in std.num.max(n, most) - most..n { rows.push(u.net[0].chats[k].clone()) }
+}
+const NPU_CARD_NAMES: [str; 3] = ["a copy of mine", "from the last netplay", "new ones"]
+
+/// What to show now. The rows that do something come first and stay where they are, whoever comes and goes.
+pub fn np_ui_page(u: NpUi) -> NpPage {
+    let rows: Vec<str> = []
+    let title = ""
+    let text = ""
+    let most: u64 = 0
+    match u.page {
+        NPU_START => {
+            title = "Netplay: ${u.title}. All need this version, the same game, and to reach the host: the same network, Tailscale, or a forwarded port"
+            for r in ["Host a game", "Join a game${if u.address == "" { "" } else { " at ${u.address}" }}", "Your name: ${u.name}", "Address to join: ${if u.address == "" { "none yet" } else { u.address.clone() }}", "Port to host on: ${u.door}", "Play alone"] { rows.push(r.clone()) }
+        }
+        NPU_LOBBY => {
+            let s = u.net[0]
+            if s.hosting {
+                title = if s.stage == NP_LOBBY { "Hosting ${u.title}. The others join ${u.own}" } else { "The game is starting" }
+                rows.push(if np_count(s) < 2 { "Start (nobody has joined yet)" } else { "Start with ${np_count(s)} players" })
+                rows.push("Say something")
+                for k in 0..4u64 { rows.push("Port ${k + 1}: ${np_ui_port(u, k)}") }
+                let far = np_suggest(s)
+                rows.push("Delay of the buttons: ${np_ui_ms(s.set.delay)}${if np_count(s) < 2 { "" } else { " (this line needs $far)" }}")
+                rows.push("Memory cards: ${NPU_CARD_NAMES[u.cards.to_u64()]}")
+                rows.push("The game may ask the GPU: ${if s.set.reads { "yes" } else { "no" }}")
+                rows.push("Stop hosting")
+            } else {
+                title = match s.stage {
+                    NP_CALLING => "Calling ${u.address}",
+                    NP_LOBBY => "Joined ${u.title}: the host starts the game",
+                    _ => "The game is starting",
+                }
+                rows.push("Say something")
+                rows.push("Leave")
+                rows.push("Delay of the buttons: ${np_ui_ms(s.set.delay)}")
+                for k in 0..4u64 { rows.push("Port ${k + 1}: ${np_ui_port(u, k)}") }
+            }
+            for n in 0..4u64 { rows.push(np_ui_player(u, n)) }
+            if u.warning != "" { rows.push(u.warning.clone()) }
+            np_ui_chats(u, mut rows, 8)
+        }
+        2 | 3 | 4 | 5 => {
+            title = "Who has port ${u.page - NPU_PORT + 1}? Someone with several ports uses several controllers"
+            for n in 0..4u64 { rows.push(np_ui_player(u, n)) }
+            rows.push("Nobody")
+        }
+        NPU_DELAY => {
+            title = "How long a button takes to count, for everybody. Too short, and the game stutters"
+            for n in 1..=NP_DELAY { rows.push(np_ui_ms(n)) }
+        }
+        NPU_CARDS => {
+            title = "Memory cards for this game. All play with copies, and nobody's own are changed"
+            for r in NPU_CARD_NAMES { rows.push(r.clone()) }
+        }
+        NPU_READS => {
+            title = "May the game ask the GPU? Only if all have the same kind of GPU and the same resolution"
+            for r in ["No, it gets the same answer everywhere", "Yes"] { rows.push(r.clone()) }
+        }
+        9 | 10 | 11 | 12 => {
+            title = np_ui_player(u, (u.page - NPU_PLAYER).to_u64())
+            for r in ["Back", "Send this player away"] { rows.push(r.clone()) }
+        }
+        NPU_GAME => {
+            title = "Netplay: the others wait while this is open"
+            for r in ["Back to the game", "Say something", "Press reset", "Leave netplay"] { rows.push(r.clone()) }
+            for n in 0..4u64 { rows.push(np_ui_player(u, n)) }
+            np_ui_chats(u, mut rows, 12)
+        }
+        NPU_NAME => {
+            title = "Your name"
+            text = u.name.clone()
+            most = NP_NAME
+        }
+        NPU_ADDRESS => {
+            title = "The host's address, as in 192.168.1.20 or 100.64.0.7:${NP_PORT}"
+            text = u.address.clone()
+            most = 21
+        }
+        NPU_DOOR => {
+            title = "The port to host on, ${NP_PORT} if it doesn't matter"
+            text = "${u.door}"
+            most = 5
+        }
+        NPU_CHAT => {
+            title = "Say something"
+            most = NP_CHAT
+        }
+        _ => {
+            title = u.net[0].why.clone()
+            rows.push("Back")
+        }
+    }
+    NpPage { number: u.page, title, rows: move rows, at: u.at, text, most }
+}
+
+/// The player chose row `k`. True if that closes the page during a game.
+pub fn np_ui_pick(mut u: NpUi, c: Cpu, k: u64) -> bool needs { std.Unsafe, Host, Pool } {
+    let page = u.page
+    match page {
+        NPU_START => match k {
+            0 => np_ui_host(mut u, c),
+            1 => if u.address == "" { np_ui_go(mut u, NPU_ADDRESS, 0) } else { np_ui_join(mut u, c) },
+            2 => np_ui_go(mut u, NPU_NAME, 0),
+            3 => np_ui_go(mut u, NPU_ADDRESS, 0),
+            4 => np_ui_go(mut u, NPU_DOOR, 0),
+            5 => u.go = NP_UI_LEAVE,
+            _ => (),
+        },
+        NPU_LOBBY => if u.net[0].hosting { np_ui_host_pick(mut u, c, k) } else if k == 0 { np_ui_go(mut u, NPU_CHAT, 0) } else if k == 1 { let _ = np_ui_back(mut u) },
+        2 | 3 | 4 | 5 => {
+            if k > 4 || k < 4 && !u.net[0].players[k].there { return false }
+            np_give(mut u.net[0], page - NPU_PORT, if k == 4 { NP_NOBODY } else { k.to_u8() })
+            np_ui_go(mut u, NPU_LOBBY, (page - NPU_PORT + 2).to_u64())
+        }
+        NPU_DELAY => {
+            np_delay(mut u.net[0], k.to_u32() + 1)
+            np_ui_go(mut u, NPU_LOBBY, 6)
+        }
+        NPU_CARDS => {
+            u.cards = std.num.min(k, 2).to_u32()
+            np_ui_go(mut u, NPU_LOBBY, 7)
+        }
+        NPU_READS => {
+            u.net[0].set.reads = k == 1
+            u.warning = np_warning(c, u.net[0].set)
+            np_ui_go(mut u, NPU_LOBBY, 8)
+        }
+        9 | 10 | 11 | 12 => {
+            if k == 1 { np_remove(mut u.net[0], page - NPU_PLAYER) }
+            if u.go == NP_UI_PLAY { np_ui_go(mut u, NPU_GAME, 0) } else { np_ui_go(mut u, NPU_LOBBY, (page - NPU_PLAYER + 10).to_u64()) }
+        }
+        NPU_GAME => match k {
+            0 => return true,
+            1 => np_ui_go(mut u, NPU_CHAT, 0),
+            2 => {
+                u.go = NP_UI_RESET
+                return true
+            }
+            3 => {
+                np_close(mut u.net[0])
+                u.go = NP_UI_LEAVE
+                return true
+            }
+            5 | 6 | 7 => np_ui_who_is(mut u, k - 4),
+            _ => (),
+        },
+        NPU_ENDED => {
+            u.net = []
+            u.codes = .None
+            np_ui_go(mut u, NPU_START, 0)
+        }
+        _ => (),
+    }
+    false
+}
+fn np_ui_host_pick(mut u: NpUi, c: Cpu, k: u64) needs { std.Unsafe, Host, Pool } {
+    match k {
+        0 => if np_count(u.net[0]) >= 2 && u.net[0].stage == NP_LOBBY {
+            np_ui_cards(mut u, c)
+            np_begin(mut u.net[0])
+        },
+        1 => np_ui_go(mut u, NPU_CHAT, 0),
+        2 | 3 | 4 | 5 => {
+            let n = u.net[0].set.ports[k - 2]
+            np_ui_go(mut u, NPU_PORT + k.to_u32() - 2, if n == NP_NOBODY { 4 } else { n.to_u64() })
+        }
+        6 => np_ui_go(mut u, NPU_DELAY, (u.net[0].set.delay - 1).to_u64()),
+        7 => np_ui_go(mut u, NPU_CARDS, u.cards.to_u64()),
+        8 => np_ui_go(mut u, NPU_READS, if u.net[0].set.reads { 1 } else { 0 }),
+        9 => { let _ = np_ui_back(mut u) },
+        11 | 12 | 13 => np_ui_who_is(mut u, k - 10),
+        _ => (),
+    }
+}
+/// The host's page about player `n`.
+fn np_ui_who_is(mut u: NpUi, n: u64) { if u.net[0].hosting && u.net[0].players[n].there && u.net[0].players[n].left == NONE { np_ui_go(mut u, NPU_PLAYER + n.to_u32(), 0) } }
+/// Whether the host has `n` players and has had time to measure their lines, so that the game can start by itself.
+pub fn np_ui_full(mut u: NpUi, n: u32) -> bool {
+    if u.net.len() == 0 || !u.net[0].hosting || u.net[0].stage != NP_LOBBY || np_count(u.net[0]) < n { return false }
+    for p in u.net[0].peers { if now_since(p.since) < 1100 { return false } }
+    np_delay(mut u.net[0], np_suggest(u.net[0]))
+    true
+}
+/// The player goes a page back. True if that closes the page during a game.
+pub fn np_ui_back(mut u: NpUi) -> bool needs { Pool } {
+    match u.page {
+        NPU_START => u.go = NP_UI_LEAVE,
+        NPU_GAME => return true,
+        NPU_LOBBY | NPU_ENDED => {
+            np_close(mut u.net[0])
+            u.net = []
+            np_ui_go(mut u, NPU_START, 0)
+        }
+        NPU_NAME => np_ui_go(mut u, NPU_START, 2),
+        NPU_ADDRESS => np_ui_go(mut u, NPU_START, 3),
+        NPU_DOOR => np_ui_go(mut u, NPU_START, 4),
+        _ => np_ui_go(mut u, if u.go == NP_UI_PLAY { NPU_GAME } else { NPU_LOBBY }, if u.page == NPU_CHAT { 1 } else { 0 }),
+    }
+    false
+}
+/// The player typed `text` on a page that asks for one.
+pub fn np_ui_typed(mut u: NpUi, text: str) needs { std.Unsafe, Host, Pool } {
+    let t = np_plain(std.bytes.of_str(text.trim()), NP_CHAT)
+    let page = u.page
+    match page {
+        NPU_NAME => if t != "" { u.name = np_plain(std.bytes.of_str(t), NP_NAME) },
+        NPU_ADDRESS => {
+            u.address = np_plain(std.bytes.of_str(t), 21)
+            np_ui_keep(u)
+            // What to do next is to join.
+            np_ui_go(mut u, NPU_START, 1)
+            return
+        }
+        NPU_DOOR => if np_door(t) is .Some(p) { u.door = p },
+        NPU_CHAT => np_chat(mut u.net[0], t),
+        _ => return,
+    }
+    if page != NPU_CHAT { np_ui_keep(u) }
+    let _ = np_ui_back(mut u)
+}
+
+/// The characters to type with a gamepad on page `p`: digits only where nothing else makes sense.
+pub fn np_ui_keys(p: NpPage) -> str { if p.number == NPU_ADDRESS || p.number == NPU_DOOR { "1234567890.:" } else { "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 .,:;!?'-+*/()&@" } }
+
+/// As `np_turn`, with the reset that was chosen on a page.
+pub fn np_ui_turn(mut u: NpUi, c: Cpu, own: [(u32, u32, bool); 4], reset: bool) -> bool needs { std.Unsafe, Host, Pool } {
+    let press = reset || u.go == NP_UI_RESET
+    if u.go == NP_UI_RESET { u.go = NP_UI_PLAY }
+    np_turn(mut u.net[0], c, own, press)
+}
+/// Ends the session, if there is one.
+pub fn np_ui_close(mut u: NpUi) needs { Pool } { if u.net.len() != 0 { np_close(mut u.net[0]) } }

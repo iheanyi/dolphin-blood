@@ -1,0 +1,244 @@
+/// Netplay on the desktop: draws the pages of core/src/np_ui.blood, with the menu's keys and buttons, and types on them with
+/// a keyboard or by choosing characters with a gamepad. A game that begins or ends as netplay starts the app again, since
+/// only a new machine is the same as everybody else's.
+namespace desktop
+
+priv extern service Again {
+    fn execvp(file: u64, args: u64) -> i32 = "execvp";
+    fn SDL_StartTextInput(window: u64) -> bool = "SDL_StartTextInput";
+    fn SDL_StopTextInput(window: u64) -> bool = "SDL_StopTextInput";
+    fn SDL_GetClipboardText() -> u64 = "SDL_GetClipboardText";
+}
+
+const TYPED: u32 = 0x303
+const NET_WIDE: u64 = 75
+const NET_KEYS: u64 = 13 // characters in a row
+
+/// A text as lines that fit the menu.
+fn net_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let l = ""
+    for w in text.split(" ") {
+        if l != "" && l.len() + 1 + w.len() > NET_WIDE {
+            out.push(l.clone())
+            l = "  "
+        }
+        l.push(if l == "" || l == "  " { "" } else { " " })
+        l.push(w)
+    }
+    out.push(l)
+    out
+}
+fn net_grey(m: Menu, v: u8) needs { Sdl } { let _ = Sdl.SDL_SetRenderDrawColor(m.ren, v, v, v, 255) }
+
+/// Draws page `p` with `k` marked, `typed` being the text so far.
+fn net_draw(c: gekko.Cpu, s: Screen, m: Menu, o: Options, p: gekko.NpPage, k: u64, typed: str) needs { std.Unsafe, gekko.Host, gekko.Pool, Sdl, std.sys.Stdio, std.sys.Fs } {
+    let _ = Sdl.SDL_SetRenderDrawColor(m.ren, 16, 16, 20, 255)
+    let _ = Sdl.SDL_RenderClear(m.ren)
+    net_grey(m, 255)
+    let y: i32 = 10
+    for l in net_lines(p.title) {
+        menu_text(m, 16, y, l)
+        y += 11
+    }
+    y += 7
+    if p.most != 0 {
+        menu_text(m, 16, y, "${if typed.len() > NET_WIDE - 1 { typed[typed.len() - NET_WIDE + 1..].clone() } else { typed.clone() }}_")
+        y += 24
+        let keys = std.bytes.of_str(gekko.np_ui_keys(p))
+        for i in 0..keys.len() + 2 {
+            let at = net_key_at(keys.len(), i)
+            net_mark(m, i == k)
+            menu_text(m, 32 + at.0 * 24, y + at.1 * 16, if i == keys.len() { "Delete" } else if i > keys.len() { "Done" } else if keys[i] == 32 { "_" } else { std.text.from_utf8_lossy([keys[i]]) })
+            if i == k { menu_text(m, 20 + at.0 * 24, y + at.1 * 16, ">") }
+        }
+    } else {
+        // The page that `k` is on, as in the menu.
+        let from = k / APP_ROWS * APP_ROWS
+        for i in from..p.rows.len() {
+            for l in net_lines(p.rows[i]) {
+                if y > APP_H - 30 { break }
+                net_mark(m, i == k)
+                menu_text(m, 16, y, "${if i == k { "> " } else { "  " }}$l")
+                y += 12
+            }
+        }
+    }
+    net_grey(m, 120)
+    menu_text(m, 16, APP_H - 18, if p.most != 0 { "Type, or choose with the D-pad. Return or Start when done, Esc to go back" } else { "Up and Down, Return or south button to choose, Esc or east button to go back" })
+    menu_show(c, s, m, o, "")
+}
+fn net_mark(m: Menu, on: bool) needs { Sdl } { let _ = Sdl.SDL_SetRenderDrawColor(m.ren, if on { 255 } else { 190 }, if on { 90 } else { 190 }, if on { 90 } else { 190 }, 255) }
+/// Column and row of key `i`, of which the first `n` are characters and the others below them.
+fn net_key_at(n: u64, i: u64) -> (i32, i32) {
+    if i < n { ((i % NET_KEYS).to_i32(), (i / NET_KEYS).to_i32()) } else { (((i - n) * 4).to_i32(), ((n + NET_KEYS - 1) / NET_KEYS).to_i32()) }
+}
+/// The key one to the side, or a row up or down.
+fn net_key_move(n: u64, k: u64, key: u32) -> u64 {
+    let all = n + 2
+    match key {
+        80 | 1013 => if k == 0 { all - 1 } else { k - 1 },
+        79 | 1014 => if k + 1 == all { 0 } else { k + 1 },
+        82 | 1011 => if k >= n { std.num.min((n - 1) / NET_KEYS * NET_KEYS + (k - n) * 4, n - 1) } else if k < NET_KEYS { n } else { k - NET_KEYS },
+        81 | 1012 => if k >= n { std.num.min((k - n) * 4, n - 1) } else if k + NET_KEYS < n { k + NET_KEYS } else { n + 1 },
+        _ => k,
+    }
+}
+
+/// Shows netplay's pages until the game starts or the player doesn't want one, or while it runs until the player goes back to it.
+fn net_menu(c: gekko.Cpu, s: Screen, mut m: Menu, o: Options, cf: gekko.InConfig, mut u: gekko.NpUi) needs { std.Unsafe, gekko.Host, gekko.Pool, Sdl, Again, Pads, std.sys.Stdio, std.sys.Fs } {
+    let was = u.go
+    let number: u32 = 0xFFFF_FFFF
+    let k: u64 = 0
+    let typed = ""
+    let seen = ""
+    let told = ""
+    let open = true
+    let from = gekko.Host.millis()
+    m.pads.taps = []
+    while open && !m.closed {
+        gekko.np_ui_tick(mut u, c)
+        if u.go != was { break }
+        let p = gekko.np_ui_page(u)
+        if p.number != number {
+            number = p.number
+            typed = p.text.clone()
+            k = p.at
+            seen = ""
+            let _ = if p.most != 0 { Again.SDL_StartTextInput(s.window) } else { Again.SDL_StopTextInput(s.window) }
+        }
+        if o.players != 0 && gekko.np_ui_full(mut u, o.players) {
+            let _ = gekko.np_ui_pick(mut u, c, 0)
+            continue
+        }
+        if p.most == 0 { k = std.num.min(k, p.rows.len() - 1) }
+        let now = "$k $typed\n${p.title}"
+        for r in p.rows { now.push("\n$r") }
+        if now != seen {
+            net_draw(c, s, m, o, p, k, typed)
+            seen = now
+        }
+        // Whoever started the app without looking at it gets to know how it goes.
+        if p.title != told { std.sys.Stdio.eprintln(p.title) }
+        told = p.title.clone()
+        Sdl.SDL_DelayPrecise(5_000_000)
+        // On these pages --key counts tenths of a second since they opened.
+        net_key(mut m, o, ((gekko.Host.millis() - from) / 100).to_u32())
+        while Sdl.SDL_PollEvent(m.event) {
+            let kind = gekko.ld32(m.event)
+            if kind == QUIT { m.closed = true }
+            pads_event(mut m.pads, cf, m.event)
+            let key = if kind == KEY_DOWN { gekko.ld32(m.event + 24) } else if kind == PAD_DOWN { 1000 + gekko.ld8(m.event + 20).to_u32() } else { 0 }
+            if p.most == 0 {
+                match key {
+                    82 | 1011 => k = if k == 0 { p.rows.len() - 1 } else { k - 1 },
+                    81 | 1012 => k = if k + 1 == p.rows.len() { 0 } else { k + 1 },
+                    40 | 1000 => {
+                        if gekko.np_ui_pick(mut u, c, k) { open = false }
+                        break
+                    }
+                    41 | 58 | 1001 | 1004 | 1005 => {
+                        if gekko.np_ui_back(mut u) { open = false }
+                        break
+                    }
+                    _ => (),
+                }
+                continue
+            }
+            let keys = std.bytes.of_str(gekko.np_ui_keys(p))
+            let more: Vec<u8> = []
+            let less = false
+            let done = key == 40 || key == 1006
+            if kind == TYPED { more = net_text(gekko.ld64(m.event + 24)) }
+            if key == 25 && (gekko.ld32(m.event + 32) & 0xC00) != 0 { more = net_text(Again.SDL_GetClipboardText()) }
+            match key {
+                1000 => if k < keys.len() { more.push(keys[k]) } else if k == keys.len() { less = true } else { done = true },
+                42 | 1002 => less = true,
+                41 | 1001 => {
+                    let _ = gekko.np_ui_back(mut u)
+                    break
+                }
+                _ => k = net_key_move(keys.len(), k, key),
+            }
+            if done {
+                gekko.np_ui_typed(mut u, typed)
+                break
+            }
+            let all: Vec<u8> = []
+            for b in std.bytes.of_str(typed) { all.push(b) }
+            for b in more { if all.len() < p.most && b >= 32 && b < 127 { all.push(b) } }
+            typed = std.text.from_utf8_lossy(if less && all.len() != 0 { all[..all.len() - 1] } else { all[..] })
+        }
+    }
+    let _ = Again.SDL_StopTextInput(s.window)
+    pads_read(mut m.pads, cf)
+    pads_mute(mut m.pads)
+}
+/// Presses the next of --key's if its time has come. With netplay they come in order.
+fn net_key(mut m: Menu, o: Options, now: u32) needs { std.Unsafe, Sdl } {
+    if m.keyed >= o.keys.len() || now < o.keys[m.keyed].0 { return }
+    // From 1000 on they are a gamepad's buttons.
+    let key = o.keys[m.keyed].1
+    gekko.st32(m.event, if key < 1000 { KEY_DOWN } else { PAD_DOWN })
+    gekko.st32(m.event + 16, 0)
+    gekko.st32(m.event + 20, if key < 1000 { 0 } else { key - 1000 })
+    gekko.st32(m.event + 24, key)
+    gekko.st32(m.event + 32, 0)
+    gekko.st32(m.event + 36, 0)
+    let _ = Sdl.SDL_PushEvent(m.event)
+    m.keyed += 1
+}
+/// The text at `p`, up to 200 bytes.
+fn net_text(p: u64) -> Vec<u8> needs { std.Unsafe } {
+    let out: Vec<u8> = []
+    while p != 0 && out.len() < 200 && gekko.ld8(p + out.len()) != 0 { out.push(gekko.ld8(p + out.len())) }
+    out
+}
+
+/// The controllers for netplay, in the order of the player's own ports, and what the hotkeys did.
+fn pads_net(mut p: Gamepads) -> ([(u32, u32, bool); 4], gekko.InOut) needs { std.Unsafe, Pads } {
+    let out = gekko.in_step(p.map, pads_held(mut p), p.was)
+    p.was = out.was
+    let own: [(u32, u32, bool); 4] = [(0x8080, 0x8080_0000, false); 4]
+    for k in 0..4u32 {
+        let q = out.ports[k]
+        own[k.to_u64()] = (q.hi, q.lo, k == 0 || q.there || p.ports[k] >= 0)
+    }
+    (own, out)
+}
+/// Lets those shake that are on the ports this player has. Once a field, after `out` was sent.
+fn pads_net_shake(p: Gamepads, c: gekko.Cpu, net: gekko.Np, out: gekko.InOut) needs { std.Unsafe, Pads } {
+    for port in 0..4u32 { if gekko.np_port_of(net, port) is .Some(k) { if p.ports[k] >= 0 {
+        let s = (if gekko.rumbling(c, port) { out.ports[k].rumble * 0xFFFF / 100 } else { 0 }).to_u16()
+        let _ = Pads.SDL_RumbleGamepad(p.pads[p.ports[k].to_u64()], s, s, 100)
+    } } }
+}
+
+/// Starts the app again with the same options, but `how` in place of those that are about netplay or were for the first
+/// time only. Returns only if that failed.
+fn net_again(how: str) needs { std.Unsafe, gekko.Host, Again, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let all: Vec<str> = []
+    let k: u64 = 0
+    while k < args.len() {
+        match args[k] {
+            "--netplay" | "--host" => k += 1,
+            "--join" | "--players" | "--import-save" | "--export-saves" => k += 2,
+            "--key" | "--press" => k += 3,
+            _ => {
+                all.push(args[k].clone())
+                k += 1
+            }
+        }
+    }
+    if how != "" { all.push(how.clone()) }
+    let list = gekko.Host.zeroed(all.len() * 8 + 8)
+    for i in 0..all.len() {
+        let b = std.bytes.of_str(all[i])
+        let to = gekko.Host.zeroed(b.len() + 1)
+        for n in 0..b.len() { gekko.st8(to + n, b[n]) }
+        gekko.st64(list + i * 8, to)
+    }
+    let _ = Again.execvp(gekko.ld64(list), list)
+    std.sys.Stdio.eprintln("the app could not start itself again")
+}
