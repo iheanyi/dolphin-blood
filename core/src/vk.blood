@@ -669,6 +669,8 @@ fn vk_objects(v: u64, t: u64) -> bool needs { std.Unsafe, Host, Pool } {
 
 // The file with what the driver made: VK_KEYS, the driver's version, how many bytes follow, their sum.
 const VK_KEPT: u64 = 24
+// Each worker holds all of it, so once it is this large it stays as it is.
+const UB_VK_KEPT_MOST: u64 = 32 << 20
 /// How many bytes of the driver's are in such a file of `n` bytes at `p`; 0 if it is damaged or another driver's.
 @overflow(wrap)
 fn vk_kept(v: u64, p: u64, n: u64) -> u64 needs { std.Unsafe } {
@@ -1021,7 +1023,7 @@ fn vk_save(v: u64, t: u64) needs { std.Unsafe, Host, Pool } {
     // Other threads may add to theirs meanwhile. Only one saves at a time.
     if vk_run(v, VKF_MERGE, ld64(v + VKO_DEVICE), ld64(v + VKO_CACHE), 3, v + VKO_OWN, 0, 0, 0, 0) != 0 { return }
     if vk_dev(v, VKF_CACHE_DATA, ld64(v + VKO_CACHE), p, 0) != 0 { return }
-    let to = Host.zeroed(ld64(p) + VK_KEPT)
+    let to = if ld64(p) > UB_VK_KEPT_MOST { 0 } else { Host.zeroed(ld64(p) + VK_KEPT) }
     if to != 0 {
         if vk_dev(v, VKF_CACHE_DATA, ld64(v + VKO_CACHE), p, to + VK_KEPT) == 0 {
             let _ = vk_put(to, [vk_two(VK_KEYS, ld32(v + VKO_DRIVER)), ld64(p), vk_sum(to + VK_KEPT, ld64(p))])
