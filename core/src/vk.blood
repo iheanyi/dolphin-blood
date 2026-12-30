@@ -58,6 +58,7 @@ const VKO_MINE: u64 = 0x180 // pictures compared: where, how many
 const UB_VK_SLOT: u64 = 0x188 // u64: the slot that has the key of a general program, u32 which and where, see `ub_vk_key`
 const UB_VK_KEY: u64 = 0x190
 const UB_VK_WAITS: u64 = 0x1C0 // u64 x 3: how often the recording thread waited for a pipeline, how long, and the longest in ns
+const UB_VK_FLAT: u64 = 0x1D8 // u32: how many of the first pipelines are the passes'
 const VKO_OWN: u64 = 0x1A0 // u64 x 3: a pipeline cache for each worker, as drivers lock one while they compile
 const VKO_DRIVER: u64 = 0x1B8 // u32: its version
 const VKO_HELD: u64 = 0x1BC // u32: the file with what the driver made was good, so needn't be written for the same pipelines
@@ -781,6 +782,7 @@ fn vk_first(v: u64, t: u64) needs { std.Unsafe, Host, Pool } {
     }
     if ld32(v + VKO_MANY) > 1 { st32(v + VKO_REC + VKR_DEEP, vk_pipe(v, VKP_FLAT_DEEP | VKD_DEEP << 16, 0xF00, 0, 0)) }
     st32(v + VKO_EARLY, ld32(v + VKO_PIPES))
+    st32(v + UB_VK_FLAT, ld32(v + VKO_PIPES))
     if ld8(v + VKO_DIR) == 0 { return }
     let b = read_file("${vk_read(v + VKO_DIR)}/vulkan.keys")
     if b.len() < 16 || vk_word(b, 0) != VK_KEYS || vk_word(b, 4) != vk_kind(v) { return }
@@ -855,7 +857,7 @@ fn vk_job(v: u64, job: u32, n: u32) needs { std.Unsafe, Pool } {
     Pool.post(v + VKO_MAKING, ld64(v + VKO_MAKING) + 1)
 }
 
-/// Makes pipelines: those the game needs now, then those it needed in earlier runs.
+/// Makes pipelines: those of the passes, those the game needs now, then those it needed in earlier runs.
 @c_fn("gekko_vk_work") @overflow(wrap)
 fn on_vk_work(v: u64, none: u64, w: u32, count: u32) {
     provide { std.Unsafe } { provide { Host, Pool } {
@@ -865,7 +867,11 @@ fn on_vk_work(v: u64, none: u64, w: u32, count: u32) {
         let early = w
         while Pool.load(v + VKO_QUIT) == 0 {
             let seen = Pool.load(v + VKO_MAKING)
-            if next != Pool.load(v + VKO_RING + w.to_u64() * 128) {
+            // Every game needs those of the passes at once.
+            if early < ld32(v + UB_VK_FLAT) {
+                vk_forge(v, t, early, w)
+                early += count
+            } else if next != Pool.load(v + VKO_RING + w.to_u64() * 128) {
                 let job = ld32(ring + next % 32768 * 4)
                 next += 1
                 if job == VKJ_SAVE { vk_save(v, t) } else { vk_forge(v, t, job, w) }
