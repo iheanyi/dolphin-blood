@@ -137,8 +137,8 @@ pub fn gl_start(c: Cpu, how: u32, scale: u32, mode: u32, dir: [u8]) -> bool need
     let many = if (mode & 3) == 2 && pg_on(c, PG_MSAA) { mode >> 8 & 3 } else { 0 }
     st32(g + GL_SAMPLES, 1 << many)
     st32(g + GL_EACH, if many != 0 { mode >> 10 & 1 } else { 0 })
-    // Vulkan makes its pipelines on threads of its own, and the general programs know nothing of samples.
-    if (mode & 8) == 0 && (mode >> 8 & 3) == 0 { ub_open(c, g) }
+    // The general programs know nothing of samples.
+    if (mode >> 8 & 3) == 0 { ub_open(c, g) }
     let caps = if (mode & 8) != 0 { vk_open(g, scale, (mode & 2) != 0, dir) } else { mtl_via_open(g, (mode & 16) != 0, how, scale, dir) }
     if caps == 0 { return false }
     st32(g + GL_CAPS, caps)

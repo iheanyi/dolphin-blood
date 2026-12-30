@@ -164,22 +164,11 @@ fn vk_factor(f: u32) -> u32 {
 }
 fn vk_equation(e: u32) -> u32 { if e == 0x800B { 2 } else { 0 } }
 
+/// The pipelines for record `r`: for the constant alpha that comes first or NONE, for its pixels, and for its marks or NONE.
 @overflow(wrap)
-fn vk_or_draw(g: u64, r: u64, vertices: u64, n: u32, uniform_bytes: u32) needs { std.Unsafe, Pool } {
-    let v = ld64(g + GL_VK)
-    if v == 0 {
-        mtl_via_draw(g, r, vertices, n, uniform_bytes)
-        return
-    }
+fn ub_vk_pipes(v: u64, r: u64) -> (u32, u32, u32) needs { std.Unsafe, Pool } {
     let prog = gl_get(r, GLR_PROG)
-    if prog == 0 { return }
-    // Vertices the program moves come with indices, and with numbers for it that stay the same for a while.
-    let hard = gl_get(r, GLR_HARD) != 0
-    let layout = if hard { gl_get(r, GLR_CULL) << 18 } else { gl_get(r, GLR_LAYOUT) }
-    let stride = ld32(g + GL_STRIDE)
-    let indices = if hard { ld32(g + GL_INDICES) } else { 0 }
-    let rects = gl_get(r, GLR_RECTS)
-    let s = vk_slot(v, 1024, (n * stride + uniform_bytes + indices * 2).to_u64() + VK_NUMBERS + 1024)
+    let layout = if gl_get(r, GLR_HARD) != 0 { gl_get(r, GLR_CULL) << 18 } else { gl_get(r, GLR_LAYOUT) }
     let depth = gl_get(r, GLR_DEPTH)
     let mask = (if (gl_get(r, GLR_MASK) & 1) != 0 { 7u32 } else { 0 }) | (gl_get(r, GLR_MASK) & 2) << 2
     let first = NONE
@@ -194,7 +183,27 @@ fn vk_or_draw(g: u64, r: u64, vertices: u64, n: u32, uniform_bytes: u32) needs {
     }
     let pipe = vk_pipe(v, prog - 1, how, mix, depth)
     let box = gl_get(r, GLR_BOX)
-    let marks = if box != 0 { vk_pipe(v, box - 1 | VKD_MARKS << 16, layout | 0xF00, 0, depth & 0xFF) + 1 } else { 0 }
+    (first, pipe, if box != 0 { ub_vk_marks(v, box, layout, depth) } else { NONE })
+}
+fn ub_vk_marks(v: u64, box: u32, layout: u32, depth: u32) -> u32 needs { std.Unsafe, Pool } { vk_pipe(v, box - 1 | VKD_MARKS << 16, layout | 0xF00, 0, depth & 0xFF) }
+
+@overflow(wrap)
+fn vk_or_draw(g: u64, r: u64, vertices: u64, n: u32, uniform_bytes: u32) needs { std.Unsafe, Pool } {
+    let v = ld64(g + GL_VK)
+    if v == 0 {
+        mtl_via_draw(g, r, vertices, n, uniform_bytes)
+        return
+    }
+    let prog = gl_get(r, GLR_PROG)
+    if prog == 0 { return }
+    // Vertices the program moves come with indices, and with numbers for it that stay the same for a while.
+    let hard = gl_get(r, GLR_HARD) != 0
+    let stride = ld32(g + GL_STRIDE)
+    let indices = if hard { ld32(g + GL_INDICES) } else { 0 }
+    let rects = gl_get(r, GLR_RECTS)
+    let s = vk_slot(v, 1024, (n * stride + uniform_bytes + indices * 2).to_u64() + VK_NUMBERS + 1024)
+    let depth = gl_get(r, GLR_DEPTH)
+    let (first, pipe, marks) = ub_vk_pipes(v, r)
     let q: u32 = 0
     if gl_get(r, GLR_GROUP) != 0 {
         q = ld32(s + VKS_ASKED) + 1
@@ -220,7 +229,8 @@ fn vk_or_draw(g: u64, r: u64, vertices: u64, n: u32, uniform_bytes: u32) needs {
             st32(v + VKO_NUMBERS, to)
         }
     }
-    let o = vk_note(s, VKC_DRAW, [pipe, marks, first + 1, q, at, n, uni, depth, rects, indices, order, if hard { ld32(v + VKO_NUMBERS) } else { 0 }], (28 + rects * 6).to_u64())
+    let numbers = if hard { ld32(v + VKO_NUMBERS) } else if gl_get(r, UB_GLR) != 0 { ub_vk_key(g, v, s, gl_get(r, UB_GLR)) } else { 0 }
+    let o = vk_note(s, VKC_DRAW, [pipe, marks + 1, first + 1, q, at, n, uni, depth, rects, indices, order, numbers], (28 + rects * 6).to_u64())
     blit(o + 48, r + GLR_TEX * 4, 64)
     blit(o + 112, r + GLR_RECT * 4, rects * 24)
 }

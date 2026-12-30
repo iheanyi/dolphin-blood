@@ -358,6 +358,29 @@ fn gl_collect(c: Cpu, k: u64, to: u64) -> u32 needs { std.Unsafe } {
 
 // ---- Batches --------------------------------------------------------------------------------------
 
+/// Puts into record `n` who moves the vertices for key `k`, and with the GPU what it culls.
+@overflow(wrap)
+fn ub_moved(c: Cpu, k: u64, n: u64, how: u32) needs { std.Unsafe } {
+    let gen = gl_get(k, GLK_GEN)
+    let cull = if how != 0 { bp(c, 0) >> 14 & 3 } else { 0 }
+    gl_put(n, GLR_HARD, how)
+    gl_put(n, GLR_LAYOUT, if how != 0 { gl_get(k, GLK_VERT) & GLV_LAYOUT } else { (gen >> 4 & 15) | (gen & 15) << 4 })
+    // The console's back faces turn from right to down, unless the viewport mirrors them.
+    gl_put(n, GLR_CULL, if cull != 0 && xff(c, 0x101A) >= 0.0 { 3 - cull } else { cull })
+}
+/// The program that marks the pixels of key `k` for the bounding box, which may be a general one if it is to `draw` now.
+@overflow(wrap)
+fn ub_mark(g: u64, k: u64, n: u64, draw: bool) -> u32 needs { std.Unsafe, Pool } {
+    let flags = gl_get(k, GLK_FLAGS)
+    let blend = gl_get(k, GLK_BLEND)
+    gl_put(k, GLK_FLAGS, flags & ~GLF_EARLY | GLF_MARK)
+    gl_put(k, GLK_BLEND, 0)
+    let p = if draw { ub_program(g, k, n) } else { gl_program(g, k) }
+    gl_put(k, GLK_FLAGS, flags)
+    gl_put(k, GLK_BLEND, blend)
+    p
+}
+
 /// Starts another batch if the registers no longer ask for what the current one does. `how` is GL_NOW's.
 @overflow(wrap)
 fn gl_join(c: Cpu, g: u64, how: u32) needs { std.Unsafe, Pool } {
@@ -366,29 +389,12 @@ fn gl_join(c: Cpu, g: u64, how: u32) needs { std.Unsafe, Pool } {
     if ld32(g + GL_FRESH) != 0 || ld32(g + GL_NOW) != how {
         st32(g + GL_FRESH, 0)
         for i in 0..8u64 { st64(k + GLK_VERT * 4 + i * 8, if how != 0 { ld64(g + GL_FORM + i * 8) } else { 0 }) }
-        gl_put(n, GLR_HARD, how)
-        gl_put(n, GLR_CULL, 0)
         for i in 0..std.num.min(gl_get(n, GLR_RECTS), 9).to_u64() * 6 { gl_put(n, GLR_RECT + i, get(c, R_SC + i * 4)) }
-        let gen = gl_get(k, GLK_GEN)
-        gl_put(n, GLR_LAYOUT, (gen >> 4 & 15) | (gen & 15) << 4)
-        if how != 0 {
-            gl_put(n, GLR_LAYOUT, gl_get(k, GLK_VERT) & GLV_LAYOUT)
-            let cull = bp(c, 0) >> 14 & 3
-            // The console's back faces turn from right to down, unless the viewport mirrors them.
-            gl_put(n, GLR_CULL, if cull != 0 && xff(c, 0x101A) >= 0.0 { 3 - cull } else { cull })
-            gl_window(c, n)
-        }
+        ub_moved(c, k, n, how)
+        if how != 0 { gl_window(c, n) }
         gl_put(n, GLR_PROG, ub_program(g, k, n))
         gl_put(n, GLR_BOX, 0)
-        if ld32(g + GL_BOXING) != 0 && !mtl_on(g) {
-            let flags = gl_get(k, GLK_FLAGS)
-            let blend = gl_get(k, GLK_BLEND)
-            gl_put(k, GLK_FLAGS, flags & ~GLF_EARLY | GLF_MARK)
-            gl_put(k, GLK_BLEND, 0)
-            gl_put(n, GLR_BOX, ub_program(g, k, n))
-            gl_put(k, GLK_FLAGS, flags)
-            gl_put(k, GLK_BLEND, blend)
-        }
+        if ld32(g + GL_BOXING) != 0 && !mtl_on(g) { gl_put(n, GLR_BOX, ub_mark(g, k, n, true)) }
         if ld32(g + GL_NOW) != how || !gl_same(n, g + GL_REC, GLR_BYTES) {
             gl_flush(c)
             gl_send(g + GL_REC, n, GLR_BYTES)
@@ -443,7 +449,7 @@ fn gl_vertices(c: Cpu, prim: u32, vat: u32, p: u64, n: u32, size: u32) -> bool n
         if ld32(g + GL_FORMED) == 0 { gl_form(c, g, vat) }
         if ld32(g + GL_CROWDED) != 0 { why = 6 }
     }
-    if ub_behind(g, why) { why = 7 }
+    if ub_behind(c, g, why) { why = 7 }
     let tally = g + GL_WHY + why.to_u64() * 4
     st32(tally, ld32(tally) + 1)
     if why != 0 {

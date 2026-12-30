@@ -1,0 +1,78 @@
+/// The general programs with Vulkan. Its own threads make pipelines, see `vk_work`, and remember them for the
+/// next run, so all there is to decide here is what to draw with until the ones a draw wants are there.
+namespace gekko
+
+const UB_PREPARED: u64 = UB_QUEUES // with Vulkan: numbers u32 of the pipelines `ub_prepare` asked for
+
+/// State of pipeline `n`: 1 being made, 2 there, 3 refused.
+@overflow(wrap)
+fn ub_vk_state(v: u64, n: u32) -> u64 needs { std.Unsafe, Pool } {
+    if n == NONE { 2 } else { Pool.load(v + VKO_PIPE + n.to_u64() * VK_PIPE_SIZE + VKJ_STATE) }
+}
+/// Whether everything special for key `k` with record `n` is there. Asks for what isn't.
+@overflow(wrap)
+fn ub_vk_ready(g: u64, k: u64, n: u64) -> bool needs { std.Unsafe, Pool } {
+    let v = ld64(g + GL_VK)
+    gl_put(n, GLR_PROG, gl_program(g, k))
+    gl_put(n, GLR_BOX, if ld32(g + GL_BOXING) != 0 { ub_mark(g, k, n, false) } else { 0 })
+    if gl_get(n, GLR_PROG) == 0 { return true }
+    let (first, pipe, marks) = ub_vk_pipes(v, n)
+    ub_vk_state(v, first) == 2 && ub_vk_state(v, pipe) == 2 && ub_vk_state(v, marks) == 2
+}
+/// As `ub_program`.
+@overflow(wrap)
+fn ub_vk_program(g: u64, u: u64, k: u64, n: u64) -> u32 needs { std.Unsafe, Pool } {
+    let mode = ld32(u + UB_MODE)
+    // The marks go with the pixels, whose program was chosen just before: they share the vertices.
+    if (gl_get(k, GLK_FLAGS) & GLF_MARK) != 0 { return if gl_get(n, UB_GLR) != 0 { ub_general(g, u, k, n, 0) } else { gl_program(g, k) } }
+    ub_restore(u, n)
+    if mode == UBM_WAIT || mode != UBM_GENERAL && ld32(u + UB_SOFT) == 0 && ub_vk_ready(g, k, n) { return gl_program(g, k) }
+    if mode == UBM_SKIP { return 0 }
+    let id = ub_key(g, u, k, n)
+    if id == 0 { return gl_program(g, k) }
+    let layout = gl_get(n, GLR_LAYOUT)
+    let p = ub_general(g, u, k, n, id)
+    gl_put(n, GLR_PROG, p)
+    gl_put(n, GLR_BOX, 0)
+    if p != 0 && ub_vk_state(ld64(g + GL_VK), ub_vk_pipes(ld64(g + GL_VK), n).1) != 3 { return p }
+    // The driver refuses that.
+    ub_restore(u, n)
+    gl_put(n, GLR_LAYOUT, layout)
+    gl_program(g, k)
+}
+/// Asks for the pipelines of general key `s` with record `n`, for the loading screen to wait for.
+@overflow(wrap)
+fn ub_vk_prepare(g: u64, u: u64, s: u64, n: u64) needs { std.Unsafe, Pool } {
+    let v = ld64(g + GL_VK)
+    let p = gl_program(g, s)
+    if p == 0 { return }
+    gl_put(n, GLR_LAYOUT, (gl_get(s, GLK_GEN) & 15) << 4 | 2)
+    gl_put(n, GLR_PROG, p)
+    let pipe = if (gl_get(s, GLK_FLAGS) & GLF_MARK) != 0 { ub_vk_marks(v, p, gl_get(n, GLR_LAYOUT), 0) } else { ub_vk_pipes(v, n).1 }
+    st32(u + UB_PREPARED + ld32(u + UB_FIRST).to_u64() * 4, pipe)
+    st32(u + UB_FIRST, ld32(u + UB_FIRST) + 1)
+}
+/// Calls `f` for each pipeline a loading screen waits for that isn't there: those of the passes, the general ones
+/// and with `all` those earlier runs needed.
+@inline(always) @overflow(wrap)
+fn ub_vk_waiting(g: u64, u: u64, all: bool, f: (u32) -> ()) needs { std.Unsafe, Pool } {
+    let v = ld64(g + GL_VK)
+    let own = ld32(u + UB_FIRST)
+    for k in 0..own + ld32(v + VKO_EARLY) {
+        let n = if k < own { ld32(u + UB_PREPARED + k.to_u64() * 4) } else { k - own }
+        let wanted = k < own || all || (ld32(v + VKO_PIPE + n.to_u64() * VK_PIPE_SIZE + VKJ_WHAT) & 0x8000) != 0
+        if wanted && ub_vk_state(v, n) == 1 { f(n) }
+    }
+}
+/// Puts key `id` into slot `s`, where a general program finds it in place of a vertex program's numbers.
+@overflow(wrap)
+fn ub_vk_key(g: u64, v: u64, s: u64, id: u32) -> u32 needs { std.Unsafe, Pool } {
+    let slot = ld64(v + VKO_POSTED) + 1
+    if ld64(v + UB_VK_SLOT) == slot && ld32(v + UB_VK_KEY) == id { return ld32(v + UB_VK_KEY + 4) }
+    let at = vk_stream(s, UB_WORDS * 4, std.num.max(ld32(v + VKO_ALIGN), 16))
+    blit(ld64(s + VKS_BYTES) + at.to_u64(), ub_at(ld64(g + UB_AT), id), UB_WORDS.to_u32() * 4)
+    st64(v + UB_VK_SLOT, slot)
+    st32(v + UB_VK_KEY, id)
+    st32(v + UB_VK_KEY + 4, at)
+    at
+}

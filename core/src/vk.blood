@@ -55,6 +55,9 @@ const VKO_COUNTED: u64 = 232 // u64 x 3
 const VKO_MAIN: u64 = 256 // "main"
 const VKO_GONE: u64 = 264 // threads that have ended, 8 bytes each
 const VKO_MINE: u64 = 0x180 // pictures compared: where, how many
+const UB_VK_SLOT: u64 = 0x188 // u64: the slot that has the key of a general program, u32 which and where, see `ub_vk_key`
+const UB_VK_KEY: u64 = 0x190
+const UB_VK_WAITS: u64 = 0x1C0 // u64 x 3: how often the recording thread waited for a pipeline, how long, and the longest in ns
 const VKO_OWN: u64 = 0x1A0 // u64 x 3: a pipeline cache for each worker, as drivers lock one while they compile
 const VKO_DRIVER: u64 = 0x1B8 // u32: its version
 const VKO_HELD: u64 = 0x1BC // u32: the file with what the driver made was good, so needn't be written for the same pipelines
@@ -612,9 +615,9 @@ fn vk_buffer(v: u64, t: u64, to: u64, size: u64, usage: u32, wants: [u32]) -> bo
 @overflow(wrap)
 fn vk_objects(v: u64, t: u64) -> bool needs { std.Unsafe, Host, Pool } {
     let dev = ld64(v + VKO_DEVICE)
-    // Set 0 has the uniform block, the vertex program's and the framebuffer's pixel, set 1 the textures.
+    // Set 0 has the uniform block, the vertex program's or a general one's and the framebuffer's pixel, set 1 the textures.
     let binds = t + 0x100
-    let _ = vk_put(binds, [vk_two(0, 8), vk_two(1, 16), 0, vk_two(2, 8), vk_two(1, 1), 0, vk_two(1, 10), vk_two(1, 16), 0])
+    let _ = vk_put(binds, [vk_two(0, 8), vk_two(1, 16), 0, vk_two(2, 8), vk_two(1, 17), 0, vk_two(1, 10), vk_two(1, 16), 0])
     st64(v + VKO_SET0, vk_make(v, VKF_SET_LAYOUT, vk_put(t, [32, 0, vk_two(0, if (ld32(v + VKO_CAPS) & GLC_FETCH) != 0 { 3 } else { 2 }), binds])))
     for k in 0..8u64 { let _ = vk_put(binds + k * 24, [vk_two(k.to_u32(), 1), vk_two(1, 16), 0]) }
     st64(v + VKO_SET1, vk_make(v, VKF_SET_LAYOUT, vk_put(t, [32, 0, vk_two(0, 8), binds])))
