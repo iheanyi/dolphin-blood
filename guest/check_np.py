@@ -3,6 +3,7 @@
 Players are processes on this computer that reach each other through `Line`, which delays what it passes on. Lost packets
 can't be made without the system's help, so it does what TCP makes of one: everything behind it comes late."""
 import fcntl, os, random, re, socket, struct, subprocess, sys, tempfile, threading, time
+from check_pe import gci
 
 HOST, LINE = 26411, 26412
 
@@ -205,20 +206,48 @@ def check(gekko, here, tmp, report):
             at = to
         # First tenths of a second, then fields, then tenths since the menu opened.
         plays = [(20, SOUTH), (300, F1), (3, DOWN), (5, SOUTH), (8, SOUTH), (12, START), (15, UP), (17, SOUTH)], [(5 + k, key) for k, key in enumerate(joins + [START, SOUTH])]
-        pair, dirs = [], [os.path.join(tmp, f'npapp{k}') for k in range(2)]
-        for d, name, press in zip(dirs, ('Ada', 'Bob'), plays):
+        def apps(dirs, plays, fields, file):
+            pair, said, shots = [], [], []
+            for d, name, press in zip(dirs, ('Ada', 'Bob'), plays):
+                open(os.path.join(d, 'netplay.ini'), 'w').write(f'[Netplay]\nAddress = 127.0.0.1:{HOST}\nPort = {HOST}\nName = {name}\n' if fields == 900 else f'[Netplay]\nPort = {HOST}\nName = {name}\n')
+                pair.append(subprocess.Popen([app, '--renderer', 'software', '--saves', d, '--netplay', '--players', '2', '--shot', os.path.join(d, 'shot.bmp'), str(fields), *(x for p in press for x in ('--key', str(p[0]), str(p[1]))), dol(file)],
+                                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env={**os.environ, 'SDL_AUDIO_DRIVER': 'dummy'}))
+            for p in pair:
+                try: said.append(p.communicate(timeout=90)[0].decode('latin-1'))
+                except subprocess.TimeoutExpired: p.kill(); said.append(p.communicate()[0].decode('latin-1') + 'stopped after 90 s')
+            for d in dirs: shots.append(open(os.path.join(d, 'shot.bmp'), 'rb').read() if os.path.exists(os.path.join(d, 'shot.bmp')) else b'')
+            return said, shots
+        # Everybody has saves already: cards as files, and one of the host's as a folder.
+        def owned(d): return {n: b for n, b in ((os.path.relpath(os.path.join(at, n), d), open(os.path.join(at, n), 'rb').read()) for at, _, names in os.walk(d) for n in names) if n not in ('netplay.ini', 'shot.bmp', 'log.txt') and not n.startswith('netplay/')}
+        def changed(was, d): return sorted(n for n in {**was, **owned(d)} if was.get(n) != owned(d).get(n))
+        def used(d): return files(os.path.join(d, 'netplay', 'program')) if os.path.isdir(os.path.join(d, 'netplay', 'program')) else {}
+        def seeded(k, folder=False):
+            d = os.path.join(tmp, f'npapp{k}')
             os.makedirs(d)
-            open(os.path.join(d, 'netplay.ini'), 'w').write(f'[Netplay]\nPort = {HOST}\nName = {name}\n')
-            pair.append(subprocess.Popen([app, '--renderer', 'software', '--saves', d, '--netplay', '--players', '2', '--shot', os.path.join(d, 'shot.bmp'), '600', *(x for p in press for x in ('--key', str(p[0]), str(p[1]))), dol('gxSprites.dol')],
-                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env={**os.environ, 'SDL_AUDIO_DRIVER': 'dummy'}))
-        said = []
-        for p in pair:
-            try: said.append(p.communicate(timeout=90)[0].decode('latin-1'))
-            except subprocess.TimeoutExpired: p.kill(); said.append(p.communicate()[0].decode('latin-1') + 'stopped after 90 s')
-        shots = [open(os.path.join(d, 'shot.bmp'), 'rb').read() if os.path.exists(os.path.join(d, 'shot.bmp')) else b'' for d in dirs]
-        own = [n for d in dirs for n in os.listdir(d) if n.endswith('.raw')]
-        good = shots[0] == shots[1] != b'' and 'Ada stopped the game' in said[1] and 'Ada: A' in said[1] and 'Ada goes on' in said[1] and 'Out of step' not in ''.join(said) and not own
-        report('netplay in the Mac app', good, 'an address typed with a gamepad, chat, a pause, and the same picture after 600 fields' if good else f'{own} ' + ' / '.join(x[-300:] for x in said))
+            for name in ('card-a.raw', 'card-b.raw', 'sram.raw'): open(os.path.join(d, name), 'wb').write(before[k % 2]['sram.raw' if name == 'sram.raw' else 'card-a.raw'])
+            if folder:
+                open(os.path.join(d, 'devices.txt'), 'w').write('slot-a = folder\n')
+                os.makedirs(os.path.join(d, 'card-a'))
+                open(os.path.join(d, 'card-a', 'mine.gci'), 'wb').write(gci('GZZE01', b'a save', 3, 5))
+            return d
+        dirs = [seeded(0, True), seeded(1)]
+        mine = [owned(d) for d in dirs]
+        said, shots = apps(dirs, plays, 600, 'gxSprites.dol')
+        new = [changed(m, d) for m, d in zip(mine, dirs)]
+        kept = new == [[], []] and len(mine[0]) == 5
+        good = shots[0] == shots[1] != b'' and 'Ada stopped the game' in said[1] and 'Ada: A' in said[1] and 'Ada goes on' in said[1] and 'Out of step' not in ''.join(said) and kept
+        first = [used(d) for d in dirs]
+        report('netplay in the Mac app', good, 'an address typed with a gamepad, chat, a pause, and the same picture after 600 fields' if good else f'{new} ' + ' / '.join(x[-300:] for x in said))
+
+        dirs = [seeded(2, True), seeded(3)]
+        mine = [owned(d) for d in dirs]
+        said, shots = apps(dirs, ([(20, SOUTH)], [(38, DOWN), (42, SOUTH), (48, START), (52, SOUTH)]), 900, 'iotest.dol')
+        new, copies = [changed(m, d) for m, d in zip(mine, dirs)], [used(d) for d in dirs]
+        kept = new == [[], []] and len(mine[0]) == 5
+        # The save in the host's folder was on the first game's card for both; the second game writes all over its card.
+        good = kept and first[0] == first[1] and gci('GZZE01', b'a save', 3, 5)[0x40:] in first[0].get('card-a.raw', b'') \
+            and copies[0] == copies[1] and copies[0].get('card-a.raw', b'') not in (b'', first[0]['card-a.raw']) and 'Out of step' not in ''.join(said)
+        report('nobody\'s own saves are written by the Mac app', good, f'{len(mine[0])} and {len(mine[1])} files as before, a folder of saves among them; the games had copies' if good else f'{new} {[sorted(x) for x in copies]} ' + ' / '.join(x[-300:] for x in said))
     turn.close()
 
     # Two versions of the emulator don't fit together, so netplay has to know its own.

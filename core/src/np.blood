@@ -453,7 +453,10 @@ fn np_room_get(mut s: Np, b: [u8]) -> bool {
     let r = np_in(b)
     let delay = np_get8(mut r)
     let ports: [u8; 4] = [NP_NOBODY; 4]
-    for k in 0..4u64 { ports[k] = np_get8(mut r).to_u8() }
+    for k in 0..4u64 {
+        ports[k] = np_get8(mut r).to_u8()
+        if ports[k] > 3 && ports[k] != NP_NOBODY { return false }
+    }
     for n in 0..4u64 {
         let there = np_get8(mut r) != 0
         let trip = np_get(mut r, 2).to_u32()
@@ -465,7 +468,7 @@ fn np_room_get(mut s: Np, b: [u8]) -> bool {
         s.players[n].name = name
         s.players[n].warn = if warn { "another GPU or resolution" } else { "" }
     }
-    if !np_done(r) || delay > NP_DELAY { return false }
+    if !np_done(r) || delay == 0 || delay > NP_DELAY { return false }
     s.set.delay = delay
     s.set.ports = ports
     s.changed = true
