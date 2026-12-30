@@ -316,7 +316,7 @@ fn ub_make_metal(g: u64, k: u64, how: u32, to: u64) needs { std.Unsafe, Pool } {
 /// Small program `k` for `mtl_small` to take, or leaves it to that.
 fn ub_make_small(g: u64, k: u32, make: bool) needs { std.Unsafe, Pool } {
     let m = ld64(g + GL_METAL)
-    Pool.post(m + UB_SMALL + k.to_u64() * 8, if make { mtl_small_new(m, k) } else { 0 })
+    Pool.post(m + UB_SMALL + k.to_u64() * 8, if make { ub_small_new(m, k) } else { 0 })
 }
 /// Gives what another thread made for key `k` a number, or finds the one there is for that key.
 @overflow(wrap)

@@ -774,12 +774,12 @@ fn mtl_small(m: u64, k: u32) -> u64 needs { std.Unsafe, Pool } {
     let from = std.perf.now_ns()
     Pool.wait(m + UB_SMALL + k.to_u64() * 8, 1)
     let made = Pool.load(m + UB_SMALL + k.to_u64() * 8)
-    if made == 0 { made = mtl_small_new(m, k) }
+    if made == 0 { made = ub_small_new(m, k) }
     st64(at, made)
     if ld64(m + UB_OWNER) != 0 { ub_waited(ld64(m + UB_OWNER), UBK_PIPELINE, from) }
     made
 }
-fn mtl_small_new(m: u64, k: u32) -> u64 needs { std.Unsafe, Pool } {
+fn ub_small_new(m: u64, k: u32) -> u64 needs { std.Unsafe, Pool } {
     let f = Pool.mtl_malloc(16)
     let made: u64 = 0
     if k >= MTP_FETCH {
