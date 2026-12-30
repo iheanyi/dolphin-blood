@@ -12,3 +12,8 @@
 - Hashing textures takes about 3% of the main thread in that scene. Looking at 128 samples of each, Dolphin's default, saved 3.5% of the instructions, but can miss changes: only for the fast renderers, and only once games can ask for more.
 - Texture packs: Dolphin's warnings about pictures of another shape or an uneven scale are missing, and so are its graphics mods and packs in its resource pack format (`.zip`). The software renderer doesn't use them.
 - Colour space correction (`tint` in `core/src/glpost.blood`) does what Dolphin does, but Dolphin seems to apply its matrices transposed: the written American and European rows add up to 1, which would keep white white, yet American white becomes (250, 255, 255). Ask Dolphin's developers, and change both or neither.
+- Netplay (`core/src/np*.blood`): servers that help to reach the host (Dolphin's traversal and relay), finding hosts in the same
+  network, names instead of numbers and IPv6 for addresses, a password; golf mode (the delay follows whoever plays);
+  rollback; sending buttons over UDP with those of the last fields, so that a lost packet costs nothing; changing discs;
+  taking the host's cards back into the host's own saves; choosing another port's kind of controller. Try it on real devices,
+  above all Android ones with Vulkan next to a Mac.

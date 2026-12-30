@@ -30,6 +30,7 @@ It is not a complete port of Dolphin: Dolphin is about 500,000 lines and this is
 | GPU renderer, Metal (the Mac app's default) | macOS on Apple GPUs, 1 to 4 times the resolution. `--renderer metal` is the exact one; `metal-fast` keeps framebuffer copies on the GPU and leaves texture filtering, moving and lighting vertices to it, in large batches. Without Metal the app falls back to `software` | 2,312 of 2,501 random scenes close to the software renderer, 14 differ for no known excuse; with vertices on the GPU 2,206 and 78, most of those where Dolphin's own GPU renderers differ from its software one too; Metroid Prime's first 7,500 fields |
 | GPU renderer, Vulkan (the Android app's default) | Vulkan 1.1, written in Blood, including its SPIR-V compiler. `--renderer vulkan` and `vulkan-fast` in `gekko`; on a Mac that needs `brew install molten-vk vulkan-loader` | 14 of 2,501 random scenes differ for no known excuse when it can read the framebuffer, 59 on this Mac's driver, which lacks logic operations; with vertices on the GPU, as in `vulkan-fast`, 77 and 115; both games' openings on the Android emulator |
 | GPU renderer, OpenGL | OpenGL and OpenGL ES, at 1 to 4 times the resolution. `--renderer gl` is the exact one, `gl-fast` keeps framebuffer copies and vertices on the GPU | 2,289 of 2,501 random scenes close to the software renderer, 27 differ for no known excuse; with vertices on the GPU 2,184 and 90; Metroid Prime to its first gameplay, at most 1.4% of pixels visibly off |
+| Netplay | two to four players on Macs and Android devices, exchanging only their controllers' buttons, as in Dolphin; with a protocol of its own, so never with Dolphin itself. See [Netplay](#netplay) | machines compared by hashes of every field: Metroid Prime and Twilight Princess over 9,000 fields with Metal, OpenGL, Vulkan and two resolutions, and 3,000 between the Mac's and Android's code; sessions on this computer only, over a line with delay, jitter and loss. Nobody has played on two real devices yet |
 | Mac app | window, sound, four gamepads, keyboard, loading screen (`--no-splash` skips it) | - |
 | Android app | touch controls, gamepads, sound, save states, GPU drawing, loading screen | on the emulator: Metroid Prime's opening; changing discs, cheats, settings, and moving saves with test discs; 16:9 with the widescreen hack in Twilight Princess, kept after a restart |
 
@@ -40,7 +41,8 @@ It is not a complete port of Dolphin: Dolphin is about 500,000 lines and this is
 - **Two-disc games**: only tried with test discs, not with a real game
 - **Wii**: nothing at all; GameCube comes first
 - **Devices on Android**: only a folder as a memory card has been tried there. They are set under Settings > Devices, except SD cards, cartridges and the broadband adapter's address: those go in `devices.txt`
-- Dolphin's built-in Game Boy Advance, netplay, debugger, x86-64
+- **Netplay between two real devices**: untried, and so is whether phones' GPUs keep in step with the others
+- Dolphin's built-in Game Boy Advance, debugger, x86-64
 
 ## Speed
 
@@ -109,6 +111,44 @@ Controls, hotkeys and settings can be changed in both apps, for all games or for
 other buttons hotkeys: R1 saves the state and L1 loads it, left and right change the slot, of which there are 10 with
 pictures, R2 is fast forward and Start pauses.
 
+## Netplay
+
+Each player runs the whole game and sends only the buttons, so all need **the same version of this app and the same game**
+(any format of image). On the Mac choose Netplay in the F1 menu, or start with `--host` or `--join ADDRESS`; on
+Android there is Netplay above the list of games. The host says who has which port, sets the delay, for which the measured line
+suggests a value, and starts. There is a chat, and a gamepad is enough for all of it.
+
+**Reaching the host**: the others need its address, four numbers, and port 26403 over TCP. That works in the same network, with
+a VPN such as Tailscale (whose address the host has to look up there), or if the host's router forwards the port. There are
+no servers in between that would help. The port is open only from hosting until the game starts, but whoever reaches it then can join:
+there is no password, and nothing is encrypted.
+
+**The delay** is how many fields a button takes to count, for everybody. If the line is slower than that, the game waits. It
+also waits for the slowest device, and while anybody has a menu open. Whoever is not heard from for ten seconds is out: their
+controllers are unplugged and the others play on. If the host leaves, everybody goes on alone.
+
+**What the host decides** for all: clock, language, console settings, codes, sound mode and memory cards. All
+play with copies of the host's cards, kept in `netplay/<game code>` beside the saves; nobody's own saves are read by others or written to,
+and the host's own don't get the progress either. The next session can go on with those copies. States, other
+speeds, microphones and other devices, and changing discs are off.
+
+**Staying in step**: the players' machines are compared all the time, and all are told in which field they
+parted. They can't be the same in every case:
+
+- The software renderer and the fast GPU renderers don't mix; joining is refused. The exact GPU renderers become fast ones.
+- Different GPUs and resolutions go together because a game that asks the GPU (a pixel's colour or depth, how much was
+  drawn) always gets the same made-up answer. Few games ask, but in those something may be missing. The host can let the game ask,
+  which needs the same kind of GPU and the same resolution for all.
+- Games that need copies of the picture in memory and look at them there part sooner or later on different GPUs. The host is
+  warned of those that are known. Only the software renderer for everybody helps, and it is slow.
+
+TCP was chosen over UDP because no field can run without everybody's buttons anyway, cards have to arrive whole, and
+only the host needs an open port. The price is a short wait when a packet is lost, which a longer delay hides.
+
+`gekko --netplay` plays without a window, for checks: run it alone for its options.
+
+## Devices
+
 `devices.txt` beside the saves says what is plugged in, one `name = value` a line: `port1` to `port4` (`pad`, `keyboard`,
 `wheel`, `mat`, `bongos`, `gba`), `slot-a` and `slot-b` (`card`, `folder`, `mic`, `sd FILE`, `cartridge FILE`, `none`),
 `serial1` (`network [ADDRESS]`) and `serial2` (`sd FILE`). It applies from the next start of a game.
@@ -139,7 +179,7 @@ Ported from [Dolphin](https://dolphin-emu.org) (GPL-2.0-or-later). `core/src/pgd
 
 - `core/src/`: the machine. `interp`, `fp`: interpreter; `jit`, `arm64`: translator; `gx`, `vertex`, `raster`,
   `texture`, `copy`, `pool`: graphics; `dsp`, `dsprom`, `audio`, `hle*`: sound; `blob`, `unpack`, `disc`, `boot`: discs;
-  `vi`, `si`, `exi`, `hw`: devices; `save`: save states; `log`: the log; `lockstep`, `fuzz`: self-checks
+  `vi`, `si`, `exi`, `hw`: devices; `np*`: netplay; `save`: save states; `log`: the log; `lockstep`, `fuzz`: self-checks
 - `core/csrc/host.c`: memory, threads and files from the operating system
 - `desktop/`: the Mac app (SDL3)
 - `android/`: the Android app
