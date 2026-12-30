@@ -124,11 +124,12 @@ no servers in between that would help. The port is open only from hosting until 
 there is no password, and nothing is encrypted.
 
 **The delay** is how many fields a button takes to count, for everybody. If the line is slower than that, the game waits. It
-also waits for the slowest device, and while anybody has a menu open. Whoever is not heard from for ten seconds is out: their
+also waits for the slowest device, and while anybody has a menu open or the app in the background, however long that is; the host can send
+them away. Whoever is not heard from for ten seconds is out: their
 controllers are unplugged and the others play on. If the host leaves, everybody goes on alone.
 
 **What the host decides** for all: clock, language, console settings, codes, sound mode and memory cards. All
-play with copies of the host's cards, kept in `netplay/<game code>` beside the saves; nobody's own saves are read by others or written to,
+play with copies of the host's cards, kept in `netplay/<game code>` beside the saves; nobody's own saves are written to, and only the host's are sent,
 and the host's own don't get the progress either. The next session can go on with those copies. States, other
 speeds, microphones and other devices, and changing discs are off.
 
