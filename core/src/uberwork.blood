@@ -19,8 +19,14 @@ pub fn ub_start(c: Cpu, mode: u32, threads: u32, dir: [u8]) needs { std.Unsafe, 
     let most = if metal { UB_CREW } else { 1 }
     let count = if threads == NONE { 0 } else if threads != 0 { std.num.min(threads, most) } else { std.num.clamp(Pool.cpus().to_i32() - 3, 1, most.to_i32()).to_u32() }
     if !metal && count != 0 && !ub_context(g, u) { count = 0 }
+    if count != 0 && metal { if std.os.target() is .MacOs {
+        for k in UB_SMALLS { st64(ld64(g + GL_METAL) + UB_SMALL + k.to_u64() * 8, 1) }
+    } }
     if count != 0 && Pool.start(std.ffi.CFn.raw(PoolSym.ub_shaders()), g, 0, count) != 0 { st32(u + UB_THREADS, count) }
-    if ld32(u + UB_THREADS) == 0 { return }
+    if ld32(u + UB_THREADS) == 0 {
+        if metal { if std.os.target() is .MacOs { for k in UB_SMALLS { st64(ld64(g + GL_METAL) + UB_SMALL + k.to_u64() * 8, 0) } } }
+        return
+    }
     if mode != UBM_WAIT && mode != UBM_SKIP { ub_prepare(g, u) }
     if dir.len() != 0 && dir.len() < 1000 { ub_recall(c, g, u, std.text.from_utf8_lossy(dir)) }
 }
@@ -46,11 +52,13 @@ pub fn ub_stop(c: Cpu) needs { std.Unsafe, Pool } {
 pub fn ub_ready(c: Cpu, all: bool) -> bool needs { std.Unsafe, Pool } {
     let left: u32 = 0
     ub_each_waiting(c) { u, id => if all || id <= ld32(u + UB_FIRST) { left += 1 } }
+    ub_each_small(c) { at => if Pool.load(at) == 1 { left += 1 } }
     left == 0
 }
 /// Waits for everything asked for so far.
 pub fn ub_warm(c: Cpu) needs { std.Unsafe, Pool } {
     ub_each_waiting(c) { u, id => for seen in 0..2u64 { Pool.wait(ub_job(u, id) + UBJ_STEP, seen) } }
+    ub_each_small(c) { at => Pool.wait(at, 1) }
     let g = get64(c, GL_AT)
     if g != 0 { ub_poll(g) }
 }
@@ -64,6 +72,18 @@ fn ub_each_waiting(c: Cpu, f: (u64, u32) -> ()) needs { std.Unsafe, Pool } {
     for id in 1..ld32(u + UB_COUNT) + 1 {
         let j = ub_job(u, id)
         if (ld64(j) == UBS_LATER || ld64(j) == UBS_WANTED) && Pool.load(j + UBJ_STEP) != 2 { f(u, id) }
+    }
+}
+/// Metal's small programs that games mostly need, each of which takes as long as any other when it is new. The
+/// first ones are needed soonest.
+const UB_SMALLS: [u32; 13] = [MTP_LOAD + 3, MTP_CLEAR + 3, MTP_FORMAT + 3, MTP_SCREEN, MTP_COPY, MTP_FETCH, MTP_FORMAT + 7, MTP_SHOW, MTP_CLEAR + 1, MTP_CLEAR, MTP_CLEAR + 7, MTP_GRAB, MTP_BOX]
+/// Calls `f` for the place of each of them.
+@inline(always)
+fn ub_each_small(c: Cpu, f: (u64) -> ()) needs { std.Unsafe, Pool } {
+    if std.os.target() is .MacOs {
+        let g = get64(c, GL_AT)
+        if g == 0 || !mtl_on(g) { return }
+        for k in UB_SMALLS { f(ld64(g + GL_METAL) + UB_SMALL + k.to_u64() * 8) }
     }
 }
 
@@ -164,14 +184,23 @@ fn ub_on_shaders(g: u64, mem: u64, index: u32, count: u32) {
         // What it has seen of its two queues, and made.
         let heads = [0u64; 2]
         let made: u64 = 0
+        // Its share of the small programs, which come after what is wanted now.
+        let small = index
+        let smalls = if mtl_on(g) { UB_SMALLS.len().to_u32() } else { 0 }
         while Pool.load(u + UB_STOP) == 0 {
             let seen = Pool.load(u + UB_POSTED)
             let id: u32 = 0
             for k in 0..2u64 {
+                if k == 1 && small < smalls { break }
                 let q = index.to_u64() * 2 + k
                 if id != 0 || heads[k] == Pool.load(u + UB_TAIL + q * 8) { continue }
                 id = ld64(u + UB_QUEUES + (q * UB_QUEUE + heads[k] % UB_QUEUE) * 8).to_u32()
                 heads[k] += 1
+            }
+            if id == 0 && small < smalls {
+                if std.os.target() is .MacOs { ub_make_small(g, UB_SMALLS[small.to_u64()], true) }
+                small += count
+                continue
             }
             if id == 0 {
                 // It may have been the stop that was posted.
@@ -189,6 +218,10 @@ fn ub_on_shaders(g: u64, mem: u64, index: u32, count: u32) {
             // Here, as a disk can take its time.
             if ld64(j + UBJ_MADE) != 0 { ub_keep(u, id) }
             Pool.post(j + UBJ_STEP, 2)
+        }
+        while small < smalls {
+            if std.os.target() is .MacOs { ub_make_small(g, UB_SMALLS[small.to_u64()], false) }
+            small += count
         }
         if own != 0 { ub_context_leave(own) }
         Pool.post(u + UB_LEFT + index.to_u64() * 8, 1)
@@ -279,6 +312,11 @@ fn ub_make_metal(g: u64, k: u64, how: u32, to: u64) needs { std.Unsafe, Pool } {
         Pool.mtl_release(ld64(to + i * 8))
         st64(to + i * 8, 0)
     }
+}
+/// Small program `k` for `mtl_small` to take, or leaves it to that.
+fn ub_make_small(g: u64, k: u32, make: bool) needs { std.Unsafe, Pool } {
+    let m = ld64(g + GL_METAL)
+    Pool.post(m + UB_SMALL + k.to_u64() * 8, if make { mtl_small_new(m, k) } else { 0 })
 }
 /// Gives what another thread made for key `k` a number, or finds the one there is for that key.
 @overflow(wrap)

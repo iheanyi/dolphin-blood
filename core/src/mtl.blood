@@ -48,6 +48,7 @@ const MT_TURN: u64 = 264 // u32, see `mtl_program`
 const MT_SAMPLES: u64 = 272 // u64 x 3: pixels counted for each group
 const MT_MANY: u64 = 0x128 // u32 samples of each pixel. If there are several the pass keeps them in textures of its own, and what the others hold is made of them whenever it ends
 const MT_MARKED: u64 = 0x130 // the samples of the marks
+const UB_OWNER: u64 = 0x138 // host address of the hardware renderer's block
 // What the pass is set to.
 const MT_PIPE: u64 = 0x140
 const MT_TEST: u64 = 0x148
@@ -63,6 +64,7 @@ const MT_SAMPS: u64 = 0x1C0
 const MT_UNIFORMS: u64 = 0x200 // the last block sent, its first word is MT_SENT
 const MT_SENT: u64 = 0x170
 const MT_PASSES: u64 = 0x400 // u64 pipelines of the small programs
+const UB_SMALL: u64 = 0x500 // u64 for each of those: 1 while another thread is to make it, then what it made
 const MT_ENDS: u64 = 0x600 // u64 x 64: MT_AT when each command buffer was handed over
 const MT_BUFFERS: u64 = 0xA00 // u64 x 64: the ones the GPU may still be busy with
 const MT_TESTS: u64 = 0x800 // u64 x 32: depth states
@@ -133,6 +135,7 @@ fn mtl_open(g: u64, scale: u32, dir: [u8]) -> u32 needs { std.Unsafe, Host, Pool
     let m = Host.zeroed(MT_SIZE)
     if m == 0 { return 0 }
     st64(g + GL_METAL, m)
+    st64(m + UB_OWNER, g)
     st32(g + GL_SHARPEST, 4)
     let d = mtl_id(device)
     st32(g + GL_BLOCKS, (if Pool.mtl_can_blocks(d) { 3 } else { 0 }) | 16384 << 8)
@@ -764,10 +767,19 @@ fn mtl_make(m: u64, functions: u64, format: u64, efb: bool, how: u32) -> u64 nee
     p
 }
 
-/// Small program `k`, made when it is first needed.
+/// Small program `k`, made when it is first needed unless another thread did, see `ub_small`.
 fn mtl_small(m: u64, k: u32) -> u64 needs { std.Unsafe, Pool } {
     let at = m + MT_PASSES + k.to_u64() * 8
     if ld64(at) != 0 { return ld64(at) }
+    let from = std.perf.now_ns()
+    Pool.wait(m + UB_SMALL + k.to_u64() * 8, 1)
+    let made = Pool.load(m + UB_SMALL + k.to_u64() * 8)
+    if made == 0 { made = mtl_small_new(m, k) }
+    st64(at, made)
+    if ld64(m + UB_OWNER) != 0 { ub_waited(ld64(m + UB_OWNER), UBK_PIPELINE, from) }
+    made
+}
+fn mtl_small_new(m: u64, k: u32) -> u64 needs { std.Unsafe, Pool } {
     let f = Pool.mtl_malloc(16)
     let made: u64 = 0
     if k >= MTP_FETCH {
@@ -782,7 +794,6 @@ fn mtl_small(m: u64, k: u32) -> u64 needs { std.Unsafe, Pool } {
         if mtl_compile(m, mtl_small_text(kind).view_of(), f, false) { made = mtl_make(m, f, if k >= MTP_SHOW { MTL_BGRA8 } else { MTL_RGBA8 }, efb, if efb { k & 7 } else { 3 }) }
     }
     Pool.mtl_free(f)
-    st64(at, made)
     made
 }
 
