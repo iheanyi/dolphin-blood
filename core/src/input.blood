@@ -42,9 +42,9 @@ pub fn in_settings() -> Vec<InSetting> { [
     in_row("Graphics", "Graphics.ColorCorrection.SDRDisplayGammaSRGB", "switch", "True", IN_NOW, IN_BOTH, "This screen is sRGB", "As nearly all are"),
     in_row("Graphics", "Graphics.ColorCorrection.SDRDisplayCustomGamma", "2.2|2.25|2.3|2.35|2.4", "2.2", IN_NOW, IN_BOTH, "This screen's gamma", "If it isn't sRGB"),
     in_row("Graphics", "App.CpuVertices", "False=GPU|True=Processor", "False", IN_START, IN_BOTH, "Vertices", "Who moves them, unless drawing is exact"),
-    // Phones may be slow with the general programs. Neither counts with Vulkan, which has its own way, or with antialiasing.
-    in_row("Graphics", "Video_Settings.ShaderCompilationMode", "0=Wait for it|1=Always use a general one|2=Use a general one meanwhile|3=Leave out what needs it", if std.os.target() is .MacOs { "2" } else { "0" }, IN_START, IN_BOTH, "When a new shader is needed", "Waiting makes games stop for a moment. Not with Vulkan or antialiasing"),
-    in_row("Graphics", "Video_Settings.WaitForShadersBeforeStarting", "switch", "False", IN_START, IN_BOTH, "Make known shaders first", "Those of earlier times are ready before the game starts. Not with Vulkan or antialiasing"),
+    // Phones may be slow with the general programs. Neither counts with antialiasing.
+    in_row("Graphics", "Video_Settings.ShaderCompilationMode", "0=Wait for it|1=Always use a general one|2=Use a general one meanwhile|3=Leave out what needs it", if std.os.target() is .MacOs { "2" } else { "0" }, IN_START, IN_BOTH, "When a new shader is needed", "Waiting makes games stop for a moment. Not with antialiasing"),
+    in_row("Graphics", "Video_Settings.WaitForShadersBeforeStarting", "switch", "False", IN_START, IN_BOTH, "Make known shaders first", "Those of earlier times are ready before the game starts. Not with antialiasing"),
     in_row("Sound", "Core.DSPHLE", "True=High level, fast|False=Interpreted, exact but slow", "True", IN_START, IN_BOTH, "Sound processor", ""),
     in_row("Sound", "DSP.Volume", "0..100/5 %", "100", IN_NOW, IN_BOTH, "Volume", ""),
     in_row("Sound", "DSP.Muted", "switch", "False", IN_NOW, IN_BOTH, "Mute", ""),
