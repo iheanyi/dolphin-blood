@@ -252,9 +252,236 @@ def checks(gekko, here, tmp, report):
                             if got != right: bad.append((kind, hex(a), size, [hex(q[0]) for q in got], [t[0] for t in due]))
         report('watchpoints of 1 to 8 bytes', not bad and n > 300, f'{n} accesses, {len(bad)} wrong {bad[:3]}')
 
+    def commands():
+        """Every command, against what the program is known to do and what a debugger reads itself."""
+        bad, n = [], 0
+        def same(what, got, right):
+            nonlocal n
+            n += 1
+            if got != right: bad.append((what, got, right))
+        def has(what, text, *parts):
+            nonlocal n
+            for q in parts:
+                n += 1
+                if not re.search(q, text, re.M): bad.append((what, q, text[:300]))
+        f = lambda name: os.path.join(tmp, 'db_' + name)
+        word = lambda g, a: int.from_bytes(g.read(a, 4), 'big')
+        with Gdb(gekko, dol, '--clock', 1) as g:
+            t = g.tell
+            same('sym load', t(f'sym load {elf}'), '42 symbols from an ELF file\n')
+            for name, a in at.items():
+                same('sym at ' + name, t(f'print {name}').split()[1], f'0x{a:08x}')
+            has('help', t('help'), 'search new', 'state save')
+            # Expressions, with C's precedence.
+            for e, v in (('1+2*3', 7), ('(1+2)*3', 9), ('1<<4|3', 19), ('7&3==3', 1), ('10-2-3', 5), ('-5+2', -3), ('!0+~0', 0), ('2**10', 1024), ('7%4', 3), ('0x10+010', 26), ('1.5*2', 3), ('u8(257)', 1), ('s8(255)', -1),
+                         ('1||r99', None), ('1+', None), ('(1', None), ('80000000', 0x80000000), ('0&&(r5=1)', 0), ('f32(1.5)', 1.5), ('3>2&&2>=2', 1), ('5/2', 2.5), ('0xffffffff>>4', 0xfffffff), ('6^3', 5), ('1!=1', 0)):
+                r = t('print ' + e)
+                same('print ' + e, None if 'nothing' in r else float(r.split()[0]), v)
+            t('print r5=0x1234'); same('r5=', g.reg(5), 0x1234); t('print f3=2.25'); same('f3=', g.ask('p23'), '4002000000000000')
+            # Breakpoints with conditions, logs, once.
+            has('break', t('break leaf log go if r3 == 5'), rf'^\d+ at {at["leaf"]:08x}  leaf$')
+            same('break bad', t('break leaf if r3 =='), 'r3 == means nothing here\n')
+            has('break once', t('break outer once if r3 >= 10'), 'outer')
+            has('breaks', t('breaks'), 'leaf, logs, goes on, hit 0 times, if r3 == 5', 'outer, once')
+            g.said = b''
+            why, pc, _ = g.go()
+            same('stops at', (why, pc, g.reg(3)), ('05', at['outer'], 10))
+            # leaf gets 5 from middle(4), middle(5) in rounds 4, 5; middle(11 and 12) are later.
+            logs = g.said.decode().splitlines()
+            same('logs', [bool(re.match(rf'break \d+: {at["leaf"]:08x} leaf \(r3-r12 00000005 ', l)) for l in logs], [True] * 2)
+            has('once is gone', t('breaks'), 'hit 2 times'); same('once', 'once' in t('breaks'), False)
+            t('delete all'); same('breaks', t('breaks'), 'none\n')
+            # A watchpoint that logs writes of one value only.
+            t('watch w total 4 log go'); t('break outer once'); g.said = b''; g.go()
+            logs = g.said.decode().splitlines(); total = word(g, at['total'])
+            same('watch logs', len(logs), 4); has('watch log', logs[0], r'writes 4 at \w+ total, which held \w{8}: stw')
+            t('disable all'); t('break outer once'); g.said = b''; g.go(); same('disabled', g.said, b'')
+            t('delete all')
+            # Stack, threads, registers.
+            t('break leaf once'); g.go()
+            has('bt', t('bt'), '^pc .* leaf$', r'^lr .* middle\+', r'^from .* outer\+', r'^from .* cmain\+')
+            has('threads', t('threads'), r'^> \w+  running   16 .* leaf$', r'ready     15 .* leaf\+0x4$', r'waiting\*  14 .* leaf\+0x8$')
+            has('thread', t(f'thread {at["threads"]:08x}'), r'^priority 16 \(own 16\)', r'^lr .* leaf'); has('bt thread', t(f'bt {at["threads"]:08x}'), r'^pc .* leaf$', 'outer')
+            same('no thread', t('thread 81000000'), 'no thread at 81000000\n')
+            regs = t('regs all')
+            for k in (1, 3, 31): has('regs', regs, rf'r{k} +{g.reg(k):08x}')
+            has('regs', regs, f'pc {g.reg(64):08x}', f'srr0 +{g.reg(112):08x}', 'f31')
+            # Memory.
+            a = 0x81200000
+            t(f'poke u16 {a:08x} 0xbeef'); t(f'poke f32 {a + 4:08x} -1.5'); t(f'poke f64 {a + 8:08x} 0.1'); t(f'poke s32 {a + 16:08x} -2'); t(f'fill {a + 32:08x} 5 0xab')
+            same('poke', g.read(a, 38), struct.pack('>H2xfdi12x5s1x', 0xbeef, -1.5, 0.1, -2, b'\xab' * 5))
+            has('mem', t(f'mem {a:08x} 32'), rf'^{a:08x}  beef0000 bfc00000 3fb99999 9999999a  \.\.\.\.')
+            same('poke nowhere', t('poke u8 10 1'), 'no memory at 0000000a\n')
+            same('fill nowhere', t('fill 0x10 9 1'), 'no memory at 00000010, or not enough\n')
+            for q in ('ram', 'aram', 'tmem'): has('dump ' + q, t(f'dump {q} {f(q)}'), 'wrote')
+            ram = open(f('ram'), 'rb').read()
+            same('dump sizes', [os.path.getsize(f(q)) for q in ('ram', 'aram', 'tmem')], [0x1800000, 0x1000000, 0x100000])
+            same('dump ram', ram[a - 0x80000000:a - 0x80000000 + 64], g.read(a, 64))
+            t(f'dump {at["leaf"]:08x} 28 {f("part")}'); same('dump part', open(f('part'), 'rb').read(), g.read(at['leaf'], 28))
+            # Devices.
+            has('hw', t('hw VI_V'), rf'cc002000  VI_VERTICAL_TIMING +{0x0006:04x}'); t('hw VI_FB_LEFT_TOP 0x123400'); has('hw set', t('hw VI_FB_LEFT_TOP'), '00123400')
+            has('hw none', t('hw nothing'), 'no register'); has('gfx', t('gfx bp GENMODE'), 'bp 00 +GENMODE +000000'); has('gfx xf', t('gfx xf VIEWPORT'), 'xf 101f +VIEWPORT5')
+            has('dsp', t('dsp 8000 1'), r"8000  0092 00ff  LRI         \$CR, #0x00ff")
+            has('dis', t('dis hot 20'), '^hot:$', '^hot_loop:$', rf'xori +r3,r3,85', rf'bdnz +0x{at["hot_loop"]:08x} <hot_loop>')
+            for q in ('nonsense', 'dis zork', 'delete 99', 'watch x', 'sym load /nowhere', 'state load /nowhere', 'poke u7 1 2', 'search < 1'):
+                has(q, t(q), 'no |nothing|could not|watch r')
+        report('debugger commands', not bad, f'{n} things looked at, {len(bad)} wrong {bad[:4]}')
+
+    def searches():
+        """The memory search against the same done here on dumps of memory."""
+        import operator, random
+        ops = {'=': operator.eq, '!=': operator.ne, '<': operator.lt, '<=': operator.le, '>': operator.gt, '>=': operator.ge}
+        kinds = {'u8': 'B', 'u16': 'H', 'u32': 'I', 'u64': 'Q', 's8': 'b', 's16': 'h', 's32': 'i', 's64': 'q', 'f32': 'f', 'f64': 'd'}
+        r, bad, n, base = random.Random(5), [], 0, 0x81300000
+        with Gdb(gekko, dol) as g:
+            for kind, c in kinds.items():
+                size = struct.calcsize(c)
+                for loose in ('', 'any '):
+                    step = 1 if loose else size
+                    span = 512 + (3 if loose else 0)
+                    def fill(old=None):
+                        b = bytearray(old or bytes(r.choice((0, 1, 127, 128, 255, 63, 192)) for _ in range(span)))
+                        if old:
+                            for _ in range(span // 3): b[r.randrange(span)] = r.randrange(256)
+                        for k in range(0, span, 256): assert g.ask(f'M{base + k:x},{len(b[k:k + 256]):x}:' + b[k:k + 256].hex()) == 'OK'
+                        return bytes(b)
+                    old = fill()
+                    left = list(range(0, span - size + 1, step))
+                    said = g.tell(f'search new {kind} {loose}{base:08x} {span}')
+                    if said != f'{len(left)} addresses\n': bad.append((kind, loose, 'new', said))
+                    at_ = lambda b, k: struct.unpack_from('>' + c, b, k)[0]
+                    for _ in range(4):
+                        now = fill(old)
+                        op = r.choice(list(ops))
+                        given = None if r.random() < .5 else r.choice((0, 1, 3, 100)) if c not in 'fd' else r.choice((0, 1.5, -2))
+                        left = [k for k in left if ops[op](at_(now, k), at_(old, k) if given is None else given) and not (op == '!=' and at_(now, k) != at_(now, k)) and not (op == '!=' and given is None and at_(old, k) != at_(old, k))]
+                        old = now
+                        g.tell(f'search {op}' + ('' if given is None else f' {given}'))
+                        said = g.tell('search list 1000').splitlines()
+                        n += 1
+                        if said[0] != f'{len(left)} addresses' or [int(l[:8], 16) - base for l in said[1:]] != left: bad.append((kind, loose, op, given, said[0], len(left)))
+            # And all of memory at once: what the program counts goes up.
+            g.ask(f'Z0,{at["outer"]:x},4'); g.go()
+            g.tell('search new u32'); g.go(); g.tell('search >'); g.go(); g.tell('search >')
+            if f'{at["rounds"]:08x}' not in g.tell('search list 100'): bad.append('rounds')
+        report('debugger memory search', not bad, f'{n} searches of {len(kinds)} types, {len(bad)} wrong {bad[:3]}')
+
+    def states():
+        with Gdb(gekko, dol, *end) as g:
+            f = os.path.join(tmp, 'db_state')
+            g.ask(f'Z0,{at["outer"]:x},4')
+            for _ in range(5): g.go()
+            g.tell(f'state save {f}')
+            def on(): return [(g.go()[1], g.ask('g')) for _ in range(5)]
+            a = on()
+            g.tell(f'state load {f}')
+            b = on()
+            g.tell(f'state load {f}'); g.ask(f'z0,{at["outer"]:x},4'); g.send('c')
+            try: g.get()
+            except (EOFError, OSError): pass
+            g.p.wait(120)
+            got = result(g.close())
+        report('debugger states', a == b and got[:-1] == want[:-1], f'the same after going back: {a == b}, the program prints {"the same" if got[:-1] == want[:-1] else "OTHER THINGS"}')
+
+    def maps():
+        """Map files of every kind, signatures, and what is wrong with files that aren't any."""
+        leaf, mid, out = at['leaf'], at['middle'], at['outer']
+        head = '.text section layout\n  Starting        Virtual\n  address  Size   address\n  -----------------------\n'
+        three = head + f'  00000000 00001c {leaf:08x}  1 .text \tgame.a one.c\n  00000000 00001c {leaf:08x}  4 leaf_ \tgame.a one.c\n  0000001c 000044 {mid:08x}  4 mid_(int) \tgame.a one.c\n' \
+            f'  UNUSED   000044 ........ dropped game.a one.c\n  00000024 000000 {mid + 8:08x} inner (entry of mid_(int)) \tgame.a one.c\n\n.data section layout\n  00000000 000040 {at["cell"]:08x}  32 cell_ \tgame.a one.c\n'
+        four = three.replace(f'{leaf:08x}  ', f'{leaf:08x} 00000100  ').replace(f'{mid:08x}  ', f'{mid:08x} 00000200  ').replace(f'{mid + 8:08x} ', f'{mid + 8:08x} 00000208 ').replace(f'{at["cell"]:08x}  ', f'{at["cell"]:08x} 00000300  ')
+        two = f'.text section layout\n{leaf:08x} leaf_\n{mid:08x} mid_(int)\n'
+        bad, n = [], 0
+        with Gdb(gekko, dol) as g:
+            g.ask(f'Z0,{out:x},4'); g.go()
+            def load(text, more=''):
+                f = os.path.join(tmp, 'db_map')
+                open(f, 'wb').write(text if isinstance(text, bytes) else text.encode())
+                g.tell('sym clear'); return g.tell(f'sym load {f}{more}')
+            def named(a, right):
+                nonlocal n
+                n += 1
+                got = g.tell(f'sym at {a:08x}').split(None, 1)[1].strip()
+                if got != right: bad.append((hex(a), got, right))
+            for text, k in ((three, 3), (four, 4), (two, 2)):
+                load(text); named(leaf + 4, 'leaf_+0x4'); named(mid + 4, 'mid_(int)+0x4' if k != 2 else 'mid_(int)')if k != 2 else named(leaf, 'leaf_')
+                if k != 2: named(mid + 8, 'mid_(int)::inner'); named(mid + 12, 'mid_(int)+0xc'); named(at['cell'] + 3, 'cell_+0x3'); named(mid + 0x44, 'no name')
+            g.tell(f'sym save {os.path.join(tmp, "db_saved.map")}')
+            load(three); g.tell(f'sym save {os.path.join(tmp, "db_saved.map")}'); again = open(os.path.join(tmp, 'db_saved.map')).read()
+            load(again); named(leaf + 4, 'leaf_+0x4'); named(mid + 8, 'mid_(int)::inner'); named(at['cell'], 'cell_')
+            # Of another version: only functions between two returns are taken.
+            wrong = three.replace(f'{leaf:08x}  4', f'{leaf + 4:08x}  4')
+            said = load(wrong, ' other'); named(leaf + 8, 'no name'); named(mid + 4, 'mid_(int)+0x4')
+            # Found functions, and names by signatures: checked against the checksum as Dolphin computes it, done here.
+            g.tell('sym clear'); found = g.tell('sym find'); named(leaf + 4, f'zz_{leaf:08x}_+0x4'); named(out, f'zz_{out:08x}_')
+            def total(a, size):
+                s = 0
+                for (i,) in struct.iter_unpack('>I', g.read(a, size)):
+                    op, x = i >> 26, 0
+                    if op == 4: x = i & 0x3F; x |= i & 0x7C0 if x in (0, 8, 16, 21, 22) else 0
+                    elif op in (7, 8, *range(10, 16)) or 32 <= op < 56: x = i & 0x3FF0000
+                    elif op in (19, 31, 63): x = i & 0x7FF
+                    elif op == 59: x = i & 0x3F; x |= i & 0x7C0 if x < 16 else 0
+                    s = ((s << 17 | s >> 15) & 0xFFFFFFFF) ^ (i & 0xFC000000 | x)
+                return s
+            signs = struct.pack('<I', 2) + b''.join(struct.pack('<II128s', total(a, size), size, name) for a, size, name in ((leaf, 28, b'known_leaf'), (mid, 68, b'known_middle')))
+            said = load(signs); named(leaf + 8, 'known_leaf+0x8'); named(mid, 'known_middle'); named(out, f'zz_{out:08x}_')
+            f = os.path.join(tmp, 'db_saved.dsy'); g.tell(f'sym save {f}'); n += 1
+            if sorted(open(f, 'rb').read()[4:][k * 136:k * 136 + 136] for k in range(2)) != sorted(signs[4:][k * 136:k * 136 + 136] for k in range(2)): bad.append('saved signatures')
+            for junk in (b'', b'\x7fELF', b'\x7fELF' + bytes(60), os.urandom(5000), open(elf, 'rb').read()[:3000]): load(junk); g.tell('sym list')
+        report('debugger symbols', not bad, f'{n} names, {len(bad)} wrong {bad[:3]}')
+
+    def profile():
+        """Runs, which are known, and cycles, which must add up to what the machine counted."""
+        f = os.path.join(tmp, 'db_profile')
+        with Gdb(gekko, dol) as g:
+            g.tell(f'sym load {elf}'); g.tell(f'break middle go'); g.tell('break leaf if r3 >= 200')
+            g.tell('delete all'); g.ask(f'Z0,{at["outer"]:x},4'); g.go()
+            g.tell('profile on'); g.tell('profile clear')
+            began = int(g.tell('cycles'))
+            for _ in range(100): g.go()
+            ran = int(g.tell('cycles')) - began
+            g.tell(f'profile save {f}')
+            rows = {l.split('\t')[0]: l.split('\t') for l in open(f).read().splitlines()[1:]}
+            runs, cycles = int(rows[f'{at["hot_loop"]:08x}'][1]), sum(int(q[2]) for q in rows.values())
+            name = rows[f'{at["hot_loop"]:08x}'][8]
+            ms = sum(int(q[5]) for q in rows.values()) / 1e6
+            g.tell('profile off'); g.go(); off = g.tell('profile list')
+        ok = runs == 199 * 100 and 0.98 * ran < cycles <= ran and name == 'hot_loop' and ms > 0 and 'begins it' in off
+        got = subprocess.run([gekko, dol, *map(str, end), '--profile', f, '--symbols', elf], capture_output=True, timeout=100)
+        whole = {l.split('\t')[0]: int(l.split('\t')[1]) for l in open(f).read().splitlines()[1:]}
+        same = result(got.stdout + got.stderr) == want
+        report('block profiler', ok and same and whole[f'{at["hot_loop"]:08x}'] == 199 * 300, f'the hot loop ran {runs} times of {199 * 100}, {cycles} of {ran} cycles in blocks, {ms:.2f} ms; a whole run {"is the same with it" if same else "DIFFERS"}')
+
+    def prompt():
+        script = f'sym load {elf}\nbreak middle once\nc\nn\ns 3\nout\nregs pc\nbreak leaf once\nc\nout\ndis pc 1\nbreak outer once\nc\ns 3\nn\nregs pc\nq\n'
+        out = subprocess.run([gekko, dol, '--debug'], input=script.encode(), capture_output=True, timeout=60).stdout.decode()
+        need = [rf'^breakpoint at {at["middle"]:08x}$', r'^middle\+0x4:$', r'^middle\+0x10:$', r'^pc \w+  outer\+0x1c$', r'^breakpoint at %08x$' % at['leaf'], r'^middle\+0x\w+:$']
+        gone = [q for q in need if not re.search(q, out, re.M)]
+        # `n` over a call: the instruction after it, whatever happens inside.
+        last = re.findall(r'^pc (\w+)  outer\+0x(\w+)$', out, re.M)
+        plain_ = subprocess.run([gekko, dol, '--debug', *map(str, end)], input=b'c\n', capture_output=True, timeout=60)
+        same = [l for l in result(plain_.stdout + plain_.stderr) if l.startswith('BENCH')] == [l for l in want if l.startswith('BENCH')]
+        report('the prompt', not gone and len(last) == 2 and same, f'{len(need) - len(gone)} of {len(need)} things seen {gone}, stops in {last}, the program prints {"the same" if same else "OTHER THINGS"}')
+
+    def strangers():
+        """What a web page can send here does nothing, and a debugger is let in after it."""
+        with Gdb(gekko, dol) as g:
+            g.ask('M81000000,4:01020304'); g.s.close()
+            s = socket.create_connection(('127.0.0.1', g.port), 5)
+            evil = b'$M81000000,4:ffffffff#' + b'%02x' % (sum(b'M81000000,4:ffffffff') & 255)
+            s.sendall(b'POST / HTTP/1.1\r\nHost: x\r\n\r\n' + evil); s.settimeout(5)
+            try: said = s.recv(100)
+            except OSError: said = b''
+            s.close(); g.join(); left = g.read(0x81000000, 4)
+        report('debugger and strangers', said == b'' and left == b'\1\2\3\4', f'answered {said}, memory has {left.hex()}')
+
     def fuzz():
         p = subprocess.run([gekko, dol, '--fuzz-debugger', '300000', '7'], capture_output=True, timeout=300)
         report('debugger packets with mistakes', p.returncode == 0 and b'fuzz ok' in p.stderr, p.stderr.decode('latin-1').strip()[-200:])
+        # The first is that of Dolphin's own disassembler; objdump agreed to the second's but for what isn't in this processor.
+        texts = re.search(rb'texts (\w+) (\w+)', p.stderr)
+        report('disassembly of both processors', bool(texts) and texts.groups() == (b'4ce71219', b'f4161c0a'), f'{texts and texts[0].decode()}')
 
     def lldb():
         if not shutil.which('lldb'):
@@ -272,7 +499,8 @@ def checks(gekko, here, tmp, report):
         if gone: print(out)
         report('a session with lldb', not gone, f'{len(need) - len(gone)} of {len(need)} things seen {gone}')
 
-    return dict(packets=packets, fuzz=fuzz, lldb=lldb, undisturbed=undisturbed, breakpoints=breakpoints, stepping=stepping, watchpoints=watchpoints)
+    return dict(packets=packets, fuzz=fuzz, lldb=lldb, undisturbed=undisturbed, breakpoints=breakpoints, stepping=stepping, watchpoints=watchpoints,
+                commands=commands, searches=searches, states=states, maps=maps, profile=profile, prompt=prompt, strangers=strangers)
 
 def check(gekko, here, tmp, report, only=()):
     # One at a time on a computer, as other checks that use ports do.

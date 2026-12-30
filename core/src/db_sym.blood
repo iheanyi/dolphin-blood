@@ -233,15 +233,15 @@ fn db_map(mut d: Db, c: Cpu, b: [u8], bad: bool) -> str needs { std.Unsafe, Host
         let tab = std.bytes.find(b, at, end, [9u8])
         let name = std.text.trim(std.text.from_utf8_lossy(b[at..tab].to_vec()))
         let object = if tab < end { std.text.trim(std.text.from_utf8_lossy(b[tab + 1..end].to_vec())) } else { "" }
-        // `name (entry of holder)` is holder::name, unless the holder is a section.
+        // `name (entry of holder)` is holder::name, unless the holder is a section. Dolphin ends
+        // the holder at the first bracket, which cuts `f(int)`; this ends it at the last.
         if std.bytes.find(std.bytes.of_str(name), 0, name.len(), std.bytes.of_str(" (entry of ")) < name.len() {
             let w = std.bytes.of_str(name)
             let k = std.bytes.find(w, 0, w.len(), std.bytes.of_str(" (entry of "))
             let holder: Vec<u8> = []
-            for v in k + 11..w.len() {
-                if w[v] == 41 { break }
-                holder.push(w[v])
-            }
+            let last = w.len()
+            while last > k + 11 && w[last - 1] != 41 { last -= 1 }
+            for v in k + 11..last - 1 { holder.push(w[v]) }
             if holder.len() != 0 && holder[0] != 46 { name = "${std.text.from_utf8_lossy(holder)}::${std.text.from_utf8_lossy(w[0..k].to_vec())}" }
         }
         if name == "" { continue }
