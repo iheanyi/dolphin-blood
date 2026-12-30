@@ -54,7 +54,14 @@ class Netplay {
 
     private void open(String[] p) {
         View all;
-        rows = new ArrayAdapter<>(game, android.R.layout.simple_list_item_1);
+        rows = new ArrayAdapter<String>(game, android.R.layout.simple_list_item_1) {
+            @Override public View getView(int i, View old, android.view.ViewGroup parent) {
+                View v = super.getView(i, old, parent);
+                // A key is narrow: without the list's margins "OK" fits.
+                if (typing) { v.setPadding(0, 0, 0, 0); ((android.widget.TextView) v).setGravity(android.view.Gravity.CENTER); }
+                return v;
+            }
+        };
         if (typing) {
             for (char k : p[5].toCharArray()) rows.add(k == ' ' ? "\u2423" : String.valueOf(k));
             rows.add("\u232b");
