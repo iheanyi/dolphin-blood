@@ -42,6 +42,18 @@ fn np_wrote(c: Cpu, at: u64, n: u32) needs { std.Unsafe } {
     for k in from / PAGE..(from + n.to_u64() - 1) / PAGE + 1 { if k < RAM_SIZE.to_u64() / PAGE { st8(to + k, 1) } }
 }
 
+/// Notes that copy `v` of `h` lines of the GPU's picture is made in memory, since the GPU has no such texture.
+@overflow(wrap)
+fn np_copied(c: Cpu, v: u32, h: u32, stride: u32) needs { std.Unsafe } {
+    if get64(c, NP_GRABS) == 0 { return }
+    let rows = (h + 3) / 4
+    if (v >> 14 & 1) != 0 {
+        let scale = std.num.max(bp(c, 0x4E) & 0x1FF, 1)
+        rows = std.num.min(1024, if (v >> 10 & 1) != 0 { h * 256 / scale + 1 } else { h * scale / 256 + 1 })
+    }
+    np_wrote(c, phys(c, bp(c, 0x4B) << 5), rows * stride)
+}
+
 /// Call between `power_on` and `load_file`, on every player's machine.
 pub fn np_before(c: Cpu) needs { std.Unsafe } { rt_set_clock(c, NP_BOOT_CLOCK) }
 

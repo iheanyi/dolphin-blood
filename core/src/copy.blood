@@ -22,6 +22,7 @@ fn efb_copy(c: Cpu, v: u32) needs { std.Unsafe, Pool } {
     let screen = (v >> 14 & 1) != 0
     let kept = gl_on(c) && gl_copy(c, v, left, top, right, bottom, stride)
     if stride != 0 && !kept {
+        if gl_on(c) { np_copied(c, v, (bottom - top).to_u32(), stride) }
         if screen { copy_xfb(c, v, left, top, right, bottom, stride) } else { copy_texture(c, v, left, top, stride) }
     }
     if (v >> 11 & 1) != 0 { clear(c, left, top, right, bottom) }

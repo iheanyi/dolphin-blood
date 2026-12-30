@@ -34,12 +34,12 @@ struct NpPeer { s: i32, number: u32, into: Vec<u8>, out: Vec<u8>, sent: u64, sin
 
 /// A player, by number; the host is 0. Buttons are known for fields before `until`, and from `left` on there are none.
 /// `hashes` holds the hash after each field modulo NP_RING with the field's number, as far as it was told.
-struct NpPlayer { there: bool, name: str, trip: u32, warn: str, paused: bool, until: u32, left: u32, asked: u32, hashes: Vec<(u32, u64)> }
+struct NpPlayer { there: bool, name: str, trip: u32, warn: str, paused: bool, until: u32, left: u32, hashes: Vec<(u32, u64)> }
 
 /// `pads` has buttons for NP_RING fields times four ports, and `resets` whether the console's is pressed. `next` is the
 /// field to run next and `told` the first one that this player's buttons weren't sent for. `apart` is the first field
 /// after which machines were not the same, and whose. `sizes` are the cards that are to come.
-pub struct Np { hosting: bool, me: u32, stage: u32, why: str, hello: NpHello, set: NpSet, sizes: [u32; 2], door: i32, port: u32, peers: Vec<NpPeer>, players: Vec<NpPlayer>, pads: Vec<(u32, u32, bool)>, resets: Vec<bool>, next: u32, told: u32, apart: Option<(u32, u32)>, chats: Vec<str>, says: Vec<str>, changed: bool, paused: bool, asked: u64, waited: u64 }
+pub struct Np { hosting: bool, me: u32, stage: u32, why: str, hello: NpHello, set: NpSet, sizes: [u32; 2], door: i32, port: u32, peers: Vec<NpPeer>, players: Vec<NpPlayer>, pads: Vec<(u32, u32, bool)>, resets: Vec<bool>, next: u32, told: u32, apart: Option<(u32, u32)>, chats: Vec<str>, says: Vec<str>, changed: bool, paused: bool, hinted: bool, waited: u64 }
 
 fn np_now() -> u64 { std.perf.now_ns() / 1_000_000 }
 @overflow(wrap) fn np_since(at: u32) -> u32 { (np_now() & 0xFFFF_FFFF).to_u32() - at }
@@ -52,9 +52,9 @@ fn np_new(hosting: bool, move hello: NpHello, move set: NpSet) -> Np {
         players[0].name = np_plain(std.bytes.of_str(hello.name), NP_NAME)
     }
     let n = (NP_RING * 4).to_u64()
-    Np { hosting, me: 0, stage: if hosting { NP_LOBBY } else { NP_CALLING }, why: "", hello, set, sizes: [0, 0], door: -1, port: 0, peers: [], players: move players, pads: Vec.filled(n, (0x8080u32, 0x8080_0000u32, false)), resets: Vec.filled(NP_RING.to_u64(), false), next: 0, told: 0, apart: .None, chats: [], says: [], changed: true, paused: false, asked: 0, waited: 0 }
+    Np { hosting, me: 0, stage: if hosting { NP_LOBBY } else { NP_CALLING }, why: "", hello, set, sizes: [0, 0], door: -1, port: 0, peers: [], players: move players, pads: Vec.filled(n, (0x8080u32, 0x8080_0000u32, false)), resets: Vec.filled(NP_RING.to_u64(), false), next: 0, told: 0, apart: .None, chats: [], says: [], changed: true, paused: false, hinted: false, waited: 0 }
 }
-fn np_nobody() -> NpPlayer { NpPlayer { there: false, name: "", trip: 0, warn: "", paused: false, until: 0, left: NONE, asked: NONE, hashes: Vec.filled(NP_RING.to_u64(), (NONE, 0u64)) } }
+fn np_nobody() -> NpPlayer { NpPlayer { there: false, name: "", trip: 0, warn: "", paused: false, until: 0, left: NONE, hashes: Vec.filled(NP_RING.to_u64(), (NONE, 0u64)) } }
 fn np_peer(s: i32, number: u32) -> NpPeer {
     let now = np_now()
     NpPeer { s, number, into: [], out: [], sent: 0, since: now, heard: now, pinged: 0, trip: 0, ready: false, gone: "" }
@@ -679,6 +679,10 @@ pub fn np_ran(mut s: Np, c: Cpu) needs { std.Unsafe } {
     s.players[s.me.to_u64()].hashes[(f % NP_RING).to_u64()] = (f, h)
     s.next += 1
     np_compare(mut s, f)
+    if s.apart is .Some(_) && !s.hinted {
+        s.hinted = true
+        if get(c, NP_WROTE) != 0 && gl_on(c) { s.says.push("The GPU's pictures went into the game's memory ${get(c, NP_WROTE)} times, which may be why: the software renderer has no such trouble") }
+    }
 }
 /// Which of this player's own controllers each port has: 0 to 3, or nothing if it is somebody else's. For rumble.
 pub fn np_port_of(s: Np, port: u32) -> Option<u32> {
