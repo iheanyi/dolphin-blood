@@ -1,4 +1,5 @@
-"""Checks of the debugger in core/src/db*.blood, called by check.py. `check_db.py [NAME]...` runs only these, or some.
+"""Checks of the debugger in core/src/db*.blood, called by check.py. `check_db.py [NAME]...` runs only these, or some;
+`check_db.py --mistakes [NUMBER]...` puts mistakes into a copy of the sources and sees that the checks notice.
 
 The client here speaks GDB's protocol over dbgtest.dol, a program of our own; what is right comes from its ELF file,
 from the interpreter and from a run without a debugger."""
@@ -104,9 +105,10 @@ def checks(gekko, here, tmp, report):
                 if got != right: bad.append((what, got, right))
             same('?', g.ask('?')[:3], 'T05')
             # A bad sum is refused, a refused answer comes again.
-            g.s.sendall(b'$g#00')
+            g.s.sendall(b'$M81000000,1:ff#00')
             while not g.b: g.more()
-            same('bad sum', g.b[:1], b'-'); g.b = b''
+            same('bad sum', g.b[:1], b'-'); g.b = g.b[1:]
+            same('bad sum does nothing', g.read(0x81000000, 1), b'\0')
             pc = g.ask('p40')
             g.s.sendall(b'-')
             same('again', g.get(), pc)
@@ -252,6 +254,70 @@ def checks(gekko, here, tmp, report):
                             if got != right: bad.append((kind, hex(a), size, [hex(q[0]) for q in got], [t[0] for t in due]))
         report('watchpoints of 1 to 8 bytes', not bad and n > 300, f'{n} accesses, {len(bad)} wrong {bad[:3]}')
 
+    def accesses():
+        """Every instruction that loads or stores: the first and last byte it touches, and those beside them."""
+        D = lambda op, rd, n, load: (op << 26 | rd << 21 | 4 << 16 | 16, n, load)
+        X = lambda xo, rd, n, load, rb=5: (31 << 26 | rd << 21 | 4 << 16 | rb << 11 | xo << 1, n, load)
+        P = lambda op, w, i, n, load: (op << 26 | 3 << 21 | 4 << 16 | w << 15 | i << 12 | 16, n, load)
+        PX = lambda xo, w, i, n, load: (4 << 26 | 3 << 21 | 4 << 16 | 5 << 11 | w << 10 | i << 7 | xo << 1, n, load)
+        todo = [D(op, 8, n, op < 36 or 40 <= op < 44 or 48 <= op < 52) for op, n in
+                zip([*range(32, 46), *range(48, 56)], [4, 4, 1, 1, 4, 4, 1, 1, 2, 2, 2, 2, 2, 2, 4, 4, 8, 8, 4, 4, 8, 8])]
+        todo += [D(46, 26, 24, 1), D(47, 26, 24, 0), D(46, 31, 4, 1), D(47, 14, 72, 0)]
+        todo += [X(xo, 8, n, 1) for xo, n in ((23, 4), (55, 4), (87, 1), (119, 1), (279, 2), (311, 2), (343, 2), (375, 2), (535, 4), (567, 4), (599, 8), (631, 8), (534, 4), (790, 2), (20, 4), (533, 7))]
+        todo += [X(xo, 8, n, 0) for xo, n in ((151, 4), (183, 4), (215, 1), (247, 1), (407, 2), (439, 2), (663, 4), (695, 4), (727, 8), (759, 8), (983, 4), (662, 4), (918, 2), (1014, 32), (661, 7))]
+        todo += [X(597, 8, 5, 1, 5), X(725, 8, 32, 0, 0)]
+        for w, i, n in ((0, 0, 8), (1, 0, 4), (0, 1, 2), (1, 1, 1), (0, 2, 4), (1, 2, 2)):
+            todo += [P(56, w, i, n, 1), P(57, w, i, n, 1), P(60, w, i, n, 0), P(61, w, i, n, 0), PX(6, w, i, n, 1), PX(38, w, i, n, 1), PX(7, w, i, n, 0), PX(39, w, i, n, 0)]
+        code, data, bad, n = 0x81400000, 0x81500100, [], 0
+        with Gdb(gekko, dol) as g:
+            g.ask(f'Z0,{at["hot"]:x},4'); g.go()
+            g.ask(f'P41={g.reg(65) | 0x2000:08x}')
+            g.ask('Pb0=00040004'); g.ask('Pb1=00050005')
+            g.ask(f'M{code:x},4:48000000'); g.ask(f'Z0,{code:x},4')
+            for i, size, load in todo:
+                first = data + (0 if i >> 26 == 31 and i >> 1 & 0x3FF in (597, 725) else 16)
+                if i >> 26 == 31 and i >> 1 & 0x3FF == 1014: first &= ~31
+                for a, hit in ((first - 1, 0), (first, 1), (first + size - 1, 1), (first + size, 0)):
+                    # Another place each time: a debugger that goes on from a watchpoint wants past it.
+                    n += 1
+                    pc = code + 16 + n * 8
+                    g.ask(f'M{pc:x},8:{i:08x}{0x48000000 | (code - pc - 4) & 0x3FFFFFC:08x}')
+                    for q, v in ((4, data), (5, 16), (69, 7), (64, pc)): g.ask(f'P{q:x}={v:08x}')
+                    kind = 3 if load else 2
+                    g.ask(f'Z{kind},{a:x},1'); g.ask(f'Z{5 - kind},{a:x},1')
+                    got = g.go()
+                    g.ask(f'z{kind},{a:x},1'); g.ask(f'z{5 - kind},{a:x},1')
+                    right = (pc, f'{"rwatch" if load else "watch"}:{a:08x};') if hit else (code, 'swbreak:;')
+                    if got[1:] != right: bad.append((f'{i:08x}', size, hex(a), got, right))
+        report('what loads and stores touch', not bad, f'{len(todo)} instructions, {n} bytes watched, {len(bad)} wrong {bad[:3]}')
+
+    def overwritten():
+        """Code that has been translated, changed by the debugger while it stands elsewhere."""
+        with Gdb(gekko, dol) as g:
+            back = at['patched']
+            g.ask(f'Z0,{back:x},4'); g.go(); g.go()
+            # hot is behind; its next result is that of the changed loop.
+            def hot(xor):
+                s, k = 0, 200
+                for _ in range(200): s, k = (s + k & 0xFFFFFFFF) ^ xor, k + 3
+                return s
+            got = []
+            g.ask(f'Z0,{at["outer"]:x},4')
+            leave = at['hot_loop'] + 16
+            for xor in (0x55, 0x5A, 0x55, 0x1234):
+                g.ask(f'z0,{leave:x},4'); g.go()
+                g.ask(f'M{at["hot_loop"] + 8:x},4:{0x68630000 | xor:08x}')
+                g.go(); g.ask(f'Z0,{leave:x},4')
+                while g.go()[1] != leave: pass
+                got.append(g.reg(3) == hot(xor))
+            # Without a breakpoint being set or taken away in between, which makes everything be translated anew.
+            for xor in (0x55, 0x5A):
+                while g.go()[1] != back: pass
+                g.ask(f'M{at["hot_loop"] + 8:x},4:{0x68630000 | xor:08x}')
+                while g.go()[1] != leave: pass
+                got.append(g.reg(3) == hot(xor))
+        report('code changed by the debugger', all(got), f'{got.count(True)} of {len(got)} results are the changed code\'s')
+
     def commands():
         """Every command, against what the program is known to do and what a debugger reads itself."""
         bad, n = [], 0
@@ -274,7 +340,7 @@ def checks(gekko, here, tmp, report):
             has('help', t('help'), 'search new', 'state save')
             # Expressions, with C's precedence.
             for e, v in (('1+2*3', 7), ('(1+2)*3', 9), ('1<<4|3', 19), ('7&3==3', 1), ('10-2-3', 5), ('-5+2', -3), ('!0+~0', 0), ('2**10', 1024), ('7%4', 3), ('0x10+010', 26), ('1.5*2', 3), ('u8(257)', 1), ('s8(255)', -1),
-                         ('1||r99', None), ('1+', None), ('(1', None), ('80000000', 0x80000000), ('0&&(r5=1)', 0), ('f32(1.5)', 1.5), ('3>2&&2>=2', 1), ('5/2', 2.5), ('0xffffffff>>4', 0xfffffff), ('6^3', 5), ('1!=1', 0)):
+                         ('1||r99', None), ('1+', None), ('(1', None), ('80000000', 0x80000000), ('0&&(r5=1)', 0), ('f32(1.5)', 1.5), ('3>2&&2>=2', 1), ('5/2', 2.5), ('0xffffffff>>4', 0xfffffff), ('6^3', 5), ('1+1<<3', 16), ('1|2^2&3', 1), ('2*3%4', 2), ('1<2==1', 1), ('1!=1', 0)):
                 r = t('print ' + e)
                 same('print ' + e, None if 'nothing' in r else float(r.split()[0]), v)
             t('print r5=0x1234'); same('r5=', g.reg(5), 0x1234); t('print f3=2.25'); same('f3=', g.ask('p23'), '4002000000000000')
@@ -456,13 +522,16 @@ def checks(gekko, here, tmp, report):
     def prompt():
         script = f'sym load {elf}\nbreak middle once\nc\nn\ns 3\nout\nregs pc\nbreak leaf once\nc\nout\ndis pc 1\nbreak outer once\nc\ns 3\nn\nregs pc\nq\n'
         out = subprocess.run([gekko, dol, '--debug'], input=script.encode(), capture_output=True, timeout=60).stdout.decode()
+        # A loop that does nothing: time passes instruction by instruction, not to the next event at once.
+        spin = subprocess.run([gekko, dol, '--debug'], input=b'poke u32 0x81400000 0x48000000\nprint pc=0x81400000\ncycles\ns 3000000\ncycles\nq\n', capture_output=True, timeout=60).stdout.decode()
+        spun = [int(q) for q in re.findall(r'^(\d+)$', spin, re.M)]
         need = [rf'^breakpoint at {at["middle"]:08x}$', r'^middle\+0x4:$', r'^middle\+0x10:$', r'^pc \w+  outer\+0x1c$', r'^breakpoint at %08x$' % at['leaf'], r'^middle\+0x\w+:$']
         gone = [q for q in need if not re.search(q, out, re.M)]
         # `n` over a call: the instruction after it, whatever happens inside.
         last = re.findall(r'^pc (\w+)  outer\+0x(\w+)$', out, re.M)
         plain_ = subprocess.run([gekko, dol, '--debug', *map(str, end)], input=b'c\n', capture_output=True, timeout=60)
         same = [l for l in result(plain_.stdout + plain_.stderr) if l.startswith('BENCH')] == [l for l in want if l.startswith('BENCH')]
-        report('the prompt', not gone and len(last) == 2 and same, f'{len(need) - len(gone)} of {len(need)} things seen {gone}, stops in {last}, the program prints {"the same" if same else "OTHER THINGS"}')
+        report('the prompt', not gone and len(last) == 2 and same and len(spun) == 2 and spun[1] - spun[0] == 3000000, f'{len(need) - len(gone)} of {len(need)} things seen {gone}, stops in {last}, 3000000 steps in a loop take {spun[-1] - spun[0] if spun else None} cycles, the program prints {"the same" if same else "OTHER THINGS"}')
 
     def strangers():
         """What a web page can send here does nothing, and a debugger is let in after it."""
@@ -500,19 +569,67 @@ def checks(gekko, here, tmp, report):
         report('a session with lldb', not gone, f'{len(need) - len(gone)} of {len(need)} things seen {gone}')
 
     return dict(packets=packets, fuzz=fuzz, lldb=lldb, undisturbed=undisturbed, breakpoints=breakpoints, stepping=stepping, watchpoints=watchpoints,
-                commands=commands, searches=searches, states=states, maps=maps, profile=profile, prompt=prompt, strangers=strangers)
+                accesses=accesses, overwritten=overwritten, commands=commands, searches=searches, states=states, maps=maps, profile=profile, prompt=prompt, strangers=strangers)
 
-def check(gekko, here, tmp, report, only=()):
+def check(gekko, here, tmp, report, only=(), quick=False):
     # One at a time on a computer, as other checks that use ports do.
     turn = open(os.path.join(tempfile.gettempdir(), 'dolphin-blood-ports.lock'), 'w')
     fcntl.flock(turn, fcntl.LOCK_EX)
     for name, run in checks(gekko, here, tmp, report).items():
         if only and name not in only: continue
+        if quick and name == 'lldb': continue
         try: run()
-        except (OSError, EOFError, AssertionError, subprocess.TimeoutExpired) as e: report('debugger ' + name, False, f'{type(e).__name__}: {e}')
+        except (OSError, EOFError, AssertionError, subprocess.TimeoutExpired, IndexError, KeyError, ValueError, TypeError) as e: report('debugger ' + name, False, f'{type(e).__name__}: {e}')
     turn.close()
 
+# Mistakes that some check has to notice: file, what is there, what to put instead.
+MISTAKES = [
+    ('jit', 'if j.stops.len() != 0 && j.stops.contains(at) {', 'if false {'),
+    ('db', 'd.pass = db_stop_at(d, pc) || d.why is .Watch { .. } && d.told == pc', 'd.pass = false'),
+    ('db', 'if d.steps == 0 && d.level is .None && !db_armed(d) { sp_skip', 'if true { sp_skip'),
+    ('db', '(i & 1) != 0 { n += 1 }', '(i & 1) != 0 { n += 0 }'),
+    ('db', 'put(c, O_FLUSH, 1) // it may be code', ''),
+    ('db', '|| d.watches[k].at - ea < n)', ')'),
+    ('db', '46 => return (DB_READ, ea_d(c, i), (32 - rd(i)) * 4)', '46 => return (DB_READ, ea_d(c, i), 4)'),
+    ('db', 'if one { n } else { n * 2 }', 'n'),
+    ('db', 'return ps1b(c, n - 143)', 'return ps0b(c, n - 143)'),
+    ('db', '&& db_true(d, c, d.stops[k].cond)', ''),
+    ('db_gdb', 'if sum != good { continue }', ''),
+    ('db_gdb', 'if !d.met && b[0] != 36', 'if false && b[0] != 36'),
+    ('db_prof', 'e(mut j, 0x9100_0442) // add x2, x2, #1', 'e(mut j, 0x9100_0842)'),
+    ('db_prof', 'e(mut j, a64.r3(a64.SUB, 2, 2, DOWN))', ''),
+    ('db_expr', '(7, "<<")', '(9, "<<")'),
+    ('db_ppc', '(31, 40, 9, "subf", "rAB", 3)', '(31, 40, 9, "subf", "rBA", 3)'),
+    ('db_sym', 'sum << 17 & 0xFFFE_0000 | sum >> 15', 'sum << 15 & 0xFFFF_8000 | sum >> 17'),
+    ('db_sym', 'while last > k + 11 && w[last - 1] != 41', 'while last > k + 12 && w[last - 1] != 40'),
+    ('db_cmd', '">=" => 5,', '">=" => 4,'),
+    ('db_cmd', 'if !std.sys.Stdio.is_tty(0) || !db_typed(0) { return }', 'if !db_typed(0) { return }'),
+]
+def mistakes(only=()):
+    """Builds each of these in a copy of the sources and wants a check to fail. About half a minute each."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    top = os.path.join(tempfile.mkdtemp(), 'copy')
+    shutil.copytree(os.path.join(here, '..'), top, ignore=shutil.ignore_patterns('.git', 'out', '*.iso', '*.rvz'), symlinks=True)
+    missed = 0
+    for n, (name, there, instead) in enumerate(MISTAKES):
+        if only and str(n) not in only: continue
+        f = os.path.join(top, 'core', 'src', name + '.blood')
+        text = open(f).read()
+        assert text.count(there) == 1, (name, there, text.count(there))
+        open(f, 'w').write(text.replace(there, instead))
+        exe = os.path.join(top, 'gekko')
+        built = subprocess.run(['blood', 'build', 'gekko.main', '--release', '--lto', 'thin', '-o', exe], cwd=top, capture_output=True, text=True)
+        assert built.returncode == 0, (there, built.stdout[-500:] + built.stderr[-1500:])
+        bad = []
+        check(exe, here, tempfile.mkdtemp(), lambda what, ok, text: ok or bad.append(what), quick=True)
+        open(f, 'w').write(text)
+        missed += not bad
+        print(f"{'ok  ' if bad else 'FAIL'} {n} {name}: {instead or 'without ' + there}: {', '.join(bad) or 'NOBODY NOTICED'}", flush=True)
+    print(f'{missed} mistakes missed')
+    return missed
+
 if __name__ == '__main__':
+    if sys.argv[1:2] == ['--mistakes']: sys.exit(1 if mistakes(sys.argv[2:]) else 0)
     here = os.path.dirname(os.path.abspath(__file__))
     bad = []
     def report(name, ok, text):

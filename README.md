@@ -30,6 +30,7 @@ It is not a complete port of Dolphin: Dolphin is about 500,000 lines and this is
 | GPU renderer, Metal (the Mac app's default) | macOS on Apple GPUs, 1 to 4 times the resolution. `--renderer metal` is the exact one; `metal-fast` keeps framebuffer copies on the GPU and leaves texture filtering, moving and lighting vertices to it, in large batches. Without Metal the app falls back to `software` | 2,312 of 2,501 random scenes close to the software renderer, 14 differ for no known excuse; with vertices on the GPU 2,206 and 78, most of those where Dolphin's own GPU renderers differ from its software one too; Metroid Prime's first 7,500 fields |
 | GPU renderer, Vulkan (the Android app's default) | Vulkan 1.1, written in Blood, including its SPIR-V compiler. `--renderer vulkan` and `vulkan-fast` in `gekko`; on a Mac that needs `brew install molten-vk vulkan-loader` | 14 of 2,501 random scenes differ for no known excuse when it can read the framebuffer, 59 on this Mac's driver, which lacks logic operations; with vertices on the GPU, as in `vulkan-fast`, 77 and 115; both games' openings on the Android emulator |
 | GPU renderer, OpenGL | OpenGL and OpenGL ES, at 1 to 4 times the resolution. `--renderer gl` is the exact one, `gl-fast` keeps framebuffer copies and vertices on the GPU | 2,289 of 2,501 random scenes close to the software renderer, 27 differ for no known excuse; with vertices on the GPU 2,184 and 90; Metroid Prime to its first gameplay, at most 1.4% of pixels visibly off |
+| Debugger | GDB's protocol for gdb and lldb, a prompt, breakpoints, watchpoints, symbols, memory search, block profile | text of all 65,536 DSP words as Dolphin writes it; the rest only against the interpreter, objdump and a program of our own |
 | Mac app | window, sound, four gamepads, keyboard, loading screen (`--no-splash` skips it) | - |
 | Android app | touch controls, gamepads, sound, save states, GPU drawing, loading screen | on the emulator: Metroid Prime's opening; changing discs, cheats, settings, and moving saves with test discs; 16:9 with the widescreen hack in Twilight Princess, kept after a restart |
 
@@ -40,7 +41,8 @@ It is not a complete port of Dolphin: Dolphin is about 500,000 lines and this is
 - **Two-disc games**: only tried with test discs, not with a real game
 - **Wii**: nothing at all; GameCube comes first
 - **Devices on Android**: only a folder as a memory card has been tried there. They are set under Settings > Devices, except SD cards, cartridges and the broadband adapter's address: those go in `devices.txt`
-- Dolphin's built-in Game Boy Advance, netplay, debugger, x86-64
+- **Debugger**: no windows, and no breakpoints or stepping for the sound processor
+- Dolphin's built-in Game Boy Advance, netplay, x86-64
 
 ## Speed
 
@@ -119,6 +121,21 @@ reporting a game.**
 
 `out/gekko` runs without a window; run it alone for its options.
 
+## Debug
+
+    out/gekko FILE --gdb 2345 [--symbols FILE]      # then in lldb: gdb-remote 2345, in gdb: target remote :2345
+    out/desktop --gdb 2345 FILE                     # the same with a window; only this computer can connect
+    out/gekko FILE --debug [--symbols FILE]         # a prompt instead; `help` lists its commands
+    out/gekko FILE --fields 3000 --profile FILE     # which blocks ran how often and how long
+
+The prompt's commands also work as `monitor ...` in gdb and `process plugin packet monitor ...` in lldb: disassembly of the
+game's and the sound processor's code, the call stack, the console's threads, breakpoints that log or have conditions,
+searching and dumping memory, registers of the devices and the graphics, save states. Symbols come from CodeWarrior's
+and Dolphin's map files, ELF files, and Dolphin's signature files such as its `totaldb.dsy`, which isn't included. They are used in the log too.
+
+Watchpoints make the game run in the interpreter while they are set. They see what the processor does, but not what devices and
+the graphics chip write.
+
 ## Check
 
     guest/check.py
@@ -139,7 +156,8 @@ Ported from [Dolphin](https://dolphin-emu.org) (GPL-2.0-or-later). `core/src/pgd
 
 - `core/src/`: the machine. `interp`, `fp`: interpreter; `jit`, `arm64`: translator; `gx`, `vertex`, `raster`,
   `texture`, `copy`, `pool`: graphics; `dsp`, `dsprom`, `audio`, `hle*`: sound; `blob`, `unpack`, `disc`, `boot`: discs;
-  `vi`, `si`, `exi`, `hw`: devices; `save`: save states; `log`: the log; `lockstep`, `fuzz`: self-checks
+  `vi`, `si`, `exi`, `hw`: devices; `save`: save states; `log`: the log; `lockstep`, `fuzz`: self-checks;
+  `db*`: the debugger
 - `core/csrc/host.c`: memory, threads and files from the operating system
 - `desktop/`: the Mac app (SDL3)
 - `android/`: the Android app
