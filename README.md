@@ -55,7 +55,8 @@ on a busier Mac. Vulkan on a phone hasn't been measured.
 | Twilight Princess, opening ride, 50 s of 3D (median of 5) | 6.6 s | 6.7 s |
 
 The first start of a game is slower than this: Metal has to compile programs the Mac hasn't seen, or has
-forgotten. In Twilight Princess that is 4 to 7 s in all, which these numbers leave out as another process does it. It shows as stutter.
+forgotten. In Twilight Princess that is 4 to 7 s in all, which these numbers leave out as another process does it. The Mac app draws with
+ubershaders meanwhile, so that it doesn't show as stutter; on Vulkan it still does.
 
 Idle loops are skipped when one lap provably changes nothing. In 3D most of the time goes to the game's own translated code.
 
@@ -90,6 +91,10 @@ greys or browns. The graphics settings also have Dolphin's corrections of colour
 
 Sound goes through a port of Dolphin's mixer: when a game runs too slowly, short pieces are repeated instead of breaking up.
 Volume, mute, pitch and how much is kept waiting are in the sound settings.
+
+When a game needs a new shader, the Metal and OpenGL renderers can wait for it, use a slower general one (an ubershader), use the
+general one until the special one is ready (the default on macOS), or skip the drawing. Vulkan always waits, and so does
+everything with antialiasing. Shaders a game used before can be made during the loading screen.
 
 Texture packs made for Dolphin work with every GPU renderer: PNG, and DDS with BC1, 2, 3 or 7. Put them in
 `Load/Textures/<game code>` beside the saves, or on Android in `Android/data/org.dolphinblood/files/Load/Textures`, and they are
