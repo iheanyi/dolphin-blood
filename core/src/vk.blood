@@ -20,7 +20,7 @@ const VKO_USES: u64 = 52 // VKU_*
 const VKO_ALIGN: u64 = 56 // of uniform blocks
 const VKO_BAD: u64 = 60 // complaints by the validation layers
 const VKO_MESSENGER: u64 = 64
-const VKO_CACHE: u64 = 72
+const VKO_CACHE: u64 = 72 // what the workers' own are put together in to be saved
 const VKO_LAYOUT: u64 = 80 // of pipelines
 const VKO_SET0: u64 = 88 // layouts of descriptor sets
 const VKO_SET1: u64 = 96
@@ -55,6 +55,9 @@ const VKO_COUNTED: u64 = 232 // u64 x 3
 const VKO_MAIN: u64 = 256 // "main"
 const VKO_GONE: u64 = 264 // threads that have ended, 8 bytes each
 const VKO_MINE: u64 = 0x180 // pictures compared: where, how many
+const VKO_OWN: u64 = 0x1A0 // u64 x 3: a pipeline cache for each worker, as drivers lock one while they compile
+const VKO_DRIVER: u64 = 0x1B8 // u32: its version
+const VKO_HELD: u64 = 0x1BC // u32: the file with what the driver made was good, so needn't be written for the same pipelines
 const VKO_POSTED: u64 = 0x200 // u64 slots handed over
 const VKO_DONE: u64 = 0x280 // u64 slots recorded
 const VKO_RETIRED: u64 = 0x300 // u64 slots the GPU has finished
@@ -247,7 +250,8 @@ const VKF_CMD_COMPARE: u64 = 110
 const VKF_CMD_INDICES: u64 = 111
 const VKF_CMD_DRAW_INDEXED: u64 = 112
 const VKF_CMD_STAMP: u64 = 113
-const VK_DEVICE_FNS: [str; 82] = [
+const VKF_MERGE: u64 = 114
+const VK_DEVICE_FNS: [str; 83] = [
     "vkGetDeviceQueue", "vkDestroyDevice", "vkDeviceWaitIdle", "vkAllocateMemory", "vkFreeMemory", "vkMapMemory",
     "vkInvalidateMappedMemoryRanges", "vkCreateBuffer", "vkDestroyBuffer", "vkGetBufferMemoryRequirements", "vkBindBufferMemory",
     "vkCreateImage", "vkDestroyImage", "vkGetImageMemoryRequirements", "vkBindImageMemory", "vkCreateImageView", "vkDestroyImageView",
@@ -263,7 +267,7 @@ const VK_DEVICE_FNS: [str; 82] = [
     "vkCmdPipelineBarrier", "vkCmdCopyBufferToImage", "vkCmdCopyImageToBuffer", "vkCmdResetQueryPool", "vkCmdBeginQuery",
     "vkCmdEndQuery", "vkCreateSwapchainKHR", "vkDestroySwapchainKHR", "vkGetSwapchainImagesKHR", "vkAcquireNextImageKHR",
     "vkQueuePresentKHR", "vkCmdSetDepthTestEnableEXT", "vkCmdSetDepthWriteEnableEXT", "vkCmdSetDepthCompareOpEXT",
-    "vkCmdBindIndexBuffer", "vkCmdDrawIndexed", "vkCmdWriteTimestamp",
+    "vkCmdBindIndexBuffer", "vkCmdDrawIndexed", "vkCmdWriteTimestamp", "vkMergePipelineCaches",
 ]
 
 // ---- Calling --------------------------------------------------------------------------------------
@@ -492,6 +496,7 @@ fn vk_device(v: u64, t: u64, scale: u32, fast: bool) -> bool needs { std.Unsafe,
     while times > 1 && EFB_W.to_u32() * times > ld32(limits + 4) { times -= 1 }
     st32(v + VKO_SCALE, times)
     // The start of a pipeline cache made by this driver.
+    st32(v + VKO_DRIVER, version)
     blit(v + VKO_REC + 0x700, props + 8, 8)
     blit(v + VKO_REC + 0x708, props + 276, 16)
     vk_tell("vulkan: ${vk_read(props + 20)}, vendor ${vendor}, driver ${version >> 22}.${version >> 12 & 1023}.${version & 4095} ${if driver { "${vk_read(t + 0x814)} ${vk_read(t + 0x914)}" } else { "" }}, Vulkan 1.${ld32(props) >> 12 & 1023}")
@@ -637,16 +642,46 @@ fn vk_objects(v: u64, t: u64) -> bool needs { std.Unsafe, Host, Pool } {
     // What the driver made of our shaders before, if it is the same driver.
     let old: Vec<u8> = []
     if ld8(v + VKO_DIR) != 0 { old = read_file("${vk_read(v + VKO_DIR)}/vulkan.cache") }
-    let ok = old.len() > 32 && old[0] == 32 && old[4] == 1
-    if ok { for k in 0..24u64 { if old[8 + k] != ld8(v + VKO_REC + 0x700 + k) { ok = false } } }
+    let size: u64 = 0
     let from: u64 = 0
-    if ok {
+    if old.len() > VK_KEPT + 32 {
         from = Host.zeroed(old.len())
-        if from != 0 { Host.copy_in(from, old) }
+        if from != 0 {
+            Host.copy_in(from, old)
+            size = vk_kept(v, from, old.len())
+            if size == 0 { vk_tell("vulkan: vulkan.cache is damaged or another driver's") }
+        }
     }
-    st64(v + VKO_CACHE, vk_make(v, VKF_CACHE, vk_put(t, [17, 0, 0, if from != 0 { old.len() } else { 0 }, from])))
-    if ld64(v + VKO_CACHE) == 0 { st64(v + VKO_CACHE, vk_make(v, VKF_CACHE, vk_put(t, [17, 0, 0, 0, 0]))) }
+    st32(v + VKO_HELD, if size != 0 { 1 } else { 0 })
+    for k in 0..4u64 {
+        let info = vk_put(t, [17, 0, 0, if k < 3 { size } else { 0 }, from + VK_KEPT])
+        let made = vk_make(v, VKF_CACHE, info)
+        if made == 0 { made = vk_make(v, VKF_CACHE, vk_put(t, [17, 0, 0, 0, 0])) }
+        st64(if k < 3 { v + VKO_OWN + k * 8 } else { v + VKO_CACHE }, made)
+    }
+    if from != 0 { let _ = Host.unmap(from, old.len()) }
     vk_recorder(v, t)
+}
+
+// The file with what the driver made: VK_KEYS, the driver's version, how many bytes follow, their sum.
+const VK_KEPT: u64 = 24
+/// How many bytes of the driver's are in such a file of `n` bytes at `p`; 0 if it is damaged or another driver's.
+@overflow(wrap)
+fn vk_kept(v: u64, p: u64, n: u64) -> u64 needs { std.Unsafe } {
+    let size = n - VK_KEPT
+    if ld32(p) != VK_KEYS || ld32(p + 4) != ld32(v + VKO_DRIVER) || ld64(p + 8) != size || ld64(p + 16) != vk_sum(p + VK_KEPT, size) { return 0 }
+    // Vulkan's own start: its size, version 1, then vendor, device and what tells builds of the driver apart.
+    let q = p + VK_KEPT
+    if ld32(q) != 32 || ld32(q + 4) != 1 { return 0 }
+    for k in 0..3u64 { if ld64(q + 8 + k * 8) != ld64(v + VKO_REC + 0x700 + k * 8) { return 0 } }
+    size
+}
+@overflow(wrap)
+fn vk_sum(p: u64, n: u64) -> u64 needs { std.Unsafe } {
+    let h = stir(1, n)
+    for k in 0..n / 8 { h = stir(h, ld64(p + k * 8)) }
+    for k in n / 8 * 8..n { h = stir(h, ld8(p + k).to_u64()) }
+    h
 }
 
 /// A sampler for the word `gl_fixed` makes: wrap s and t, magnify, minify, between levels, least and most
@@ -714,7 +749,7 @@ fn vk_pass_kind(v: u64, t: u64, k: u32, format: u32) -> u64 needs { std.Unsafe, 
 
 // ---- Programs and pipelines -----------------------------------------------------------------------
 
-const VK_KEYS: u32 = 0x564B_0003 // changes with the meaning of a key
+const VK_KEYS: u32 = 0x564B_0004 // changes with the meaning of a key
 
 const VKP_FLAT_COLOR: u32 = 0x8000 // programs of our own, for passes over a rectangle
 const VKP_FLAT_DEPTH: u32 = 0x8001
@@ -748,7 +783,9 @@ fn vk_first(v: u64, t: u64) needs { std.Unsafe, Host, Pool } {
     if b.len() < 16 || vk_word(b, 0) != VK_KEYS || vk_word(b, 4) != vk_kind(v) { return }
     let np = vk_word(b, 8)
     let nq = vk_word(b, 12)
-    if np > VK_MOST_PROGS || nq > VK_MOST_PIPES || b.len() != 16 + np.to_u64() * VK_PROG_SIZE + nq.to_u64() * 16 { return }
+    if np > VK_MOST_PROGS || nq > VK_MOST_PIPES || b.len() != 24 + np.to_u64() * VK_PROG_SIZE + nq.to_u64() * 16 { return }
+    // Damaged, perhaps cut short.
+    if vk_word(b, b.len() - 8) != vk_bytes_sum(b[0..b.len() - 8]) { return }
     Host.copy_in(v + VKO_PROG, b[16..16 + np.to_u64() * VK_PROG_SIZE])
     st32(v + VKO_PROGS, np)
     let at = 16 + np.to_u64() * VK_PROG_SIZE
@@ -757,12 +794,18 @@ fn vk_first(v: u64, t: u64) needs { std.Unsafe, Host, Pool } {
         at += 16
     }
     st32(v + VKO_EARLY, ld32(v + VKO_PIPES))
-    st32(v + VKO_SAVED, ld32(v + VKO_PIPES))
+    if ld32(v + VKO_HELD) != 0 { st32(v + VKO_SAVED, ld32(v + VKO_PIPES)) }
 }
 /// Says once that no more programs or pipelines fit, after which what needs new ones isn't drawn.
 fn vk_full(v: u64, what: str) needs { std.Unsafe, Pool } {
     if ld32(v + VKO_FULL) == 0 { vk_tell("vulkan: no room for more $what, so some things won't be drawn") }
     st32(v + VKO_FULL, 1)
+}
+@overflow(wrap)
+fn vk_bytes_sum(b: [u8]) -> u32 {
+    let h: u64 = 1
+    for x in b { h = stir(h, x.to_u64()) }
+    (h ^ h >> 32).to_u32()
 }
 @overflow(wrap)
 fn vk_word(b: [u8], o: u64) -> u32 { b[o].to_u32() | b[o + 1].to_u32() << 8 | b[o + 2].to_u32() << 16 | b[o + 3].to_u32() << 24 }
@@ -822,9 +865,9 @@ fn on_vk_work(v: u64, none: u64, w: u32, count: u32) {
             if next != Pool.load(v + VKO_RING + w.to_u64() * 128) {
                 let job = ld32(ring + next % 32768 * 4)
                 next += 1
-                if job == VKJ_SAVE { vk_save(v, t) } else { vk_forge(v, t, job) }
+                if job == VKJ_SAVE { vk_save(v, t) } else { vk_forge(v, t, job, w) }
             } else if early < ld32(v + VKO_EARLY) {
-                vk_forge(v, t, early)
+                vk_forge(v, t, early, w)
                 early += count
             } else { Pool.wait(v + VKO_MAKING, seen) }
         }
@@ -886,7 +929,7 @@ fn vk_layout_hard(to: u64, w: u32) -> u32 needs { std.Unsafe } {
 
 /// Makes pipeline `n` unless that has been done.
 @overflow(wrap)
-fn vk_forge(v: u64, t: u64, n: u32) needs { std.Unsafe, Host, Pool } {
+fn vk_forge(v: u64, t: u64, n: u32, w: u32) needs { std.Unsafe, Host, Pool } {
     let e = v + VKO_PIPE + n.to_u64() * VK_PIPE_SIZE
     if Pool.load(e + VKJ_STATE) != 1 { return }
     let what = ld32(e + VKJ_WHAT)
@@ -953,7 +996,7 @@ fn vk_forge(v: u64, t: u64, n: u32) needs { std.Unsafe, Host, Pool } {
     let change = vk_put(t + 0x660, [27, 0, vk_two(0, if target <= VKD_MARKS && vk_has(v, VKU_DYNAMIC) { 5 } else { 2 }), moving])
     let pass = [0u64, VKP_MARKS, VKP_READ, VKP_WINDOW, VKP_DEEP][target.to_u64()]
     let info = vk_put(t + 0x700, [28, 0, vk_two(0, 2), stages, inputs, shape, 0, view, raster, samples, depth, blend, change, ld64(v + VKO_LAYOUT), ld64(v + VKO_PASSES + pass * 8), 0, 0, 0])
-    let r = vk_run(v, VKF_PIPELINES, ld64(v + VKO_DEVICE), ld64(v + VKO_CACHE), 1, info, 0, e + VKJ_HANDLE, 0, 0)
+    let r = vk_run(v, VKF_PIPELINES, ld64(v + VKO_DEVICE), ld64(v + VKO_OWN + w.to_u64() * 8), 1, info, 0, e + VKJ_HANDLE, 0, 0)
     vk_drop(v, VKF_DESTROY_MODULE, vm)
     vk_drop(v, VKF_DESTROY_MODULE, fm)
     if r != 0 { vk_tell("vulkan: pipeline refused (${r.to_i32()}):\n${std.text.from_utf8_lossy(fs.view_of())}") }
@@ -966,11 +1009,17 @@ fn vk_save(v: u64, t: u64) needs { std.Unsafe, Host, Pool } {
     if ld8(v + VKO_DIR) == 0 { return }
     let dir = vk_read(v + VKO_DIR)
     let p = t
+    // Other threads may add to theirs meanwhile. Only one saves at a time.
+    if vk_run(v, VKF_MERGE, ld64(v + VKO_DEVICE), ld64(v + VKO_CACHE), 3, v + VKO_OWN, 0, 0, 0, 0) != 0 { return }
     if vk_dev(v, VKF_CACHE_DATA, ld64(v + VKO_CACHE), p, 0) != 0 { return }
-    // Other threads may add to it meanwhile.
-    st64(p, ld64(p) + 0x10_0000)
-    let to = Host.zeroed(ld64(p))
-    if to != 0 && vk_dev(v, VKF_CACHE_DATA, ld64(v + VKO_CACHE), p, to) == 0 { let _ = Host.file_write(std.bytes.of_str("$dir/vulkan.cache"), bytes_at(to, ld64(p))) }
+    let to = Host.zeroed(ld64(p) + VK_KEPT)
+    if to != 0 {
+        if vk_dev(v, VKF_CACHE_DATA, ld64(v + VKO_CACHE), p, to + VK_KEPT) == 0 {
+            let _ = vk_put(to, [vk_two(VK_KEYS, ld32(v + VKO_DRIVER)), ld64(p), vk_sum(to + VK_KEPT, ld64(p))])
+            let _ = Host.file_write(std.bytes.of_str("$dir/vulkan.cache"), bytes_at(to, ld64(p) + VK_KEPT))
+        }
+        let _ = Host.unmap(to, ld64(p) + VK_KEPT)
+    }
     // The table may grow while it is copied, but what is there never changes.
     let np = ld32(v + VKO_PROGS)
     let nq = ld32(v + VKO_PIPES)
@@ -983,6 +1032,9 @@ fn vk_save(v: u64, t: u64) needs { std.Unsafe, Host, Pool } {
         let e = v + VKO_PIPE + k.to_u64() * VK_PIPE_SIZE + VKJ_WHAT
         if (ld32(e) & 0xFFFF) < np { for q in 0..4u64 { le32(mut out, ld32(e + q * 4)) } }
     }
+    let sum = vk_bytes_sum(out)
+    le32(mut out, sum)
+    le32(mut out, 0)
     let _ = Host.file_write(std.bytes.of_str("$dir/vulkan.keys"), out)
 }
 

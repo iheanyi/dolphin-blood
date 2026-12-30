@@ -345,9 +345,9 @@ for r in ['gl-fast'] + ['metal-fast'] * (sys.platform == 'darwin'):
 # The same with Vulkan, watched by its validation layers if they are installed: a complaint ends the emulator with 3.
 # "fetch" blends in the program by reading the framebuffer, as on a phone that does so in order; elsewhere it draws
 # one triangle at a time.
-def vulkan(renderer, name, vk, **env):
+def vulkan(renderer, name, vk, *how, **env):
     for v in vk + ',validate', vk:
-        t = run('--renderer', renderer, dol(name), vk=v, **env)
+        t = run('--renderer', renderer, *how, dol(name), vk=v, **env)
         if 'vulkan: no instance' not in t: break
     said = [l for l in t.splitlines() if l.startswith('vulkan: ')][2:]
     return t, said, 'watched' if 'validate' in v else 'not watched: no validation layers'
@@ -361,6 +361,22 @@ else:
     t, said, how = vulkan('vulkan-fast', 'gltest.dol', '')
     bad = [k for k in sw if not near(vk.get(k, 0), bench(t).get(k, 99))]
     report('framebuffer access, fast Vulkan', not bad and not said, f'{len(bad)} differ by more than one step {bad[:6]}; {how}, {len(said)} complaints {said[:1]}')
+    # The files with pipelines for the next run, if they are damaged or another driver's. They have to be whole again after.
+    folder = tempfile.mkdtemp()
+    def kept():
+        t, said, _ = vulkan('vulkan-fast', 'gltest.dol', '', '--programs', folder)
+        return bench(t), said, [open(os.path.join(folder, 'vulkan.' + f), 'rb').read() for f in ('cache', 'keys')]
+    first, said, whole = kept()
+    good = len(first) == 236 and not said and min(map(len, whole)) > 1000
+    for k, f in enumerate(('cache', 'keys')):
+        w = whole[k]
+        for harm in w[:len(w) * 2 // 3], w[:len(w) // 2] + bytes([w[len(w) // 2] ^ 1]) + w[len(w) // 2 + 1:], w[:4] + b'\1\2\3\4' + w[8:], b'':
+            open(os.path.join(folder, 'vulkan.' + f), 'wb').write(harm)
+            again, said, now = kept()
+            good = good and again == first and len(said) == (k == 0 and harm != b'') and now[1] == whole[1] and len(now[0]) == len(whole[0])
+            again, said, _ = kept()
+            good = good and again == first and not said
+    report('kept pipelines, Vulkan', good, f'{len(whole[0])} bytes, the same after damage')
     # Without reading the framebuffer, logic operations need the driver's help. MoltenVK offers none, which spoils
     # 32 scenes; one that does has OpenGL's 27.
     # "Vertices too" adds what it does on Metal, see above.

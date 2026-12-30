@@ -576,7 +576,7 @@ fn vk_shut(v: u64) needs { std.Unsafe, Host, Pool } {
         Pool.post(v + VKO_MAKING, ld64(v + VKO_MAKING) + 1)
         Pool.post(v + VKO_POSTED, ld64(v + VKO_POSTED) + 1)
         for k in 0..4u64 { if k == 3 || k < ld32(v + VKO_WORKERS).to_u64() { while Pool.load(v + VKO_GONE + k * 8) == 0 { Pool.wait(v + VKO_GONE + k * 8, 0) } } }
-        if ld32(v + VKO_SAVED) != ld32(v + VKO_PIPES) { vk_save(v, v + VKO_SCRATCH) }
+        if ld32(v + VKO_HELD) == 0 || ld32(v + VKO_SAVED) != ld32(v + VKO_PIPES) { vk_save(v, v + VKO_SCRATCH) }
     }
     if ld64(v + VKO_DEVICE) != 0 && ld64(v + VKO_FN + VKF_DEVICE_MOST * 8) != 0 {
         let _ = vk_dev(v, VKF_IDLE, 0, 0, 0)
@@ -607,7 +607,7 @@ fn vk_shut(v: u64) needs { std.Unsafe, Host, Pool } {
         vk_drop(v, VKF_DESTROY_LAYOUT, ld64(v + VKO_LAYOUT))
         vk_drop(v, VKF_DESTROY_SET_LAYOUT, ld64(v + VKO_SET0))
         vk_drop(v, VKF_DESTROY_SET_LAYOUT, ld64(v + VKO_SET1))
-        vk_drop(v, VKF_DESTROY_CACHE, ld64(v + VKO_CACHE))
+        for at in [VKO_CACHE, VKO_OWN, VKO_OWN + 8, VKO_OWN + 16] { vk_drop(v, VKF_DESTROY_CACHE, ld64(v + at)) }
         let _ = vk_dev(v, VKF_DESTROY_DEVICE, 0, 0, 0)
     }
     if ld64(v + VKO_INSTANCE) == 0 { return }
