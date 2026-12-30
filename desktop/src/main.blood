@@ -1,4 +1,4 @@
-/// Desktop front end: `desktop [--pal] [--renderer metal-fast|metal|gl-fast|gl|software] [--scale N] [--vertices gpu|cpu] [--filter game|nearest|linear] [--anisotropy 1|2|4|8|16] [--aspect 4:3|auto|16:9|stretch] [--widescreen-hack on|off] [--shaders wait|general|background|skip] [--shader-threads N] [--warm] [--threads N] [--saves DIR] [--no-splash] [--language 0-5] [--component] [--dsp hle|lle] [--set NAME=VALUE]... [--import-save FILE.gci]... [--export-saves DIR] [--shot FILE.bmp FIELD] FILE`
+/// Desktop front end: `desktop [--pal] [--renderer metal-fast|metal|gl-fast|gl|software] [--scale N] [--vertices gpu|cpu] [--filter game|nearest|linear] [--anisotropy 1|2|4|8|16] [--aspect 4:3|auto|16:9|stretch] [--widescreen-hack on|off] [--shaders wait|general|background|skip] [--shader-threads N] [--warm] [--threads N] [--saves DIR] [--no-splash] [--language 0-5] [--component] [--dsp hle|lle] [--set NAME=VALUE]... [--import-save FILE.gci]... [--export-saves DIR] [--shot FILE.bmp FIELD] [--gdb PORT] FILE`
 ///
 /// Keys, until they are changed in the menu: arrows = stick, X = A, Z = B, S = X, A = Y, Return = Start, Q/W = L/R, D = Z,
 /// I/J/K/L = D-pad. F5 saves the machine's state to the slot that F3 and F4 choose, and F7 goes back to it; F6 undoes that.
@@ -54,12 +54,12 @@ const RGBA: u32 = 0x1676_2004
 const STREAMING: i32 = 1
 const QUIT: u32 = 0x100
 
-struct Options { path: str, shot: str, shot_at: u32, pal: bool, threads: Option<u32>, saves: str, splash: bool, renderer: str, scale: u32, slow: u32, film: str, press: (u32, u32), keys: Vec<(u32, u32)>, run: str, imports: Vec<str>, exports: str, heard: str, makers: u32 }
+struct Options { path: str, shot: str, shot_at: u32, pal: bool, threads: Option<u32>, saves: str, splash: bool, renderer: str, scale: u32, slow: u32, film: str, press: (u32, u32), keys: Vec<(u32, u32)>, run: str, imports: Vec<str>, exports: str, heard: str, makers: u32, gdb: str }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     let args = std.os.args()
     let home = std.sys.Env.var("HOME") ?? "."
-    let o = Options { path: "", shot: "", shot_at: 0, pal: false, threads: .None, saves: "$home/.dolphin-blood", splash: true, renderer: "", scale: 0, slow: 0, film: "", press: (0, 0), keys: [], run: "", imports: [], exports: "", heard: "", makers: 0 }
+    let o = Options { path: "", shot: "", shot_at: 0, pal: false, threads: .None, saves: "$home/.dolphin-blood", splash: true, renderer: "", scale: 0, slow: 0, film: "", press: (0, 0), keys: [], run: "", imports: [], exports: "", heard: "", makers: 0, gdb: "" }
     let k: u64 = 0
     while k < args.len() {
         let a = args[k].clone()
@@ -130,6 +130,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
         } else if a == "--export-saves" && more {
             o.exports = args[k].clone()
             k += 1
+        } else if a == "--gdb" && more {
+            o.gdb = args[k].clone()
+            o.splash = false
+            k += 1
         } else if a == "--no-splash" {
             o.splash = false
         } else if a == "--pal" {
@@ -140,7 +144,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } {
     }
     let moves = o.imports.len() != 0 || o.exports != ""
     if o.path == "" && !moves {
-        std.sys.Stdio.eprintln("usage: desktop [--pal] [--renderer metal-fast|metal|gl-fast|gl|software] [--scale N] [--vertices gpu|cpu] [--filter game|nearest|linear] [--anisotropy 1|2|4|8|16] [--aspect 4:3|auto|16:9|stretch] [--widescreen-hack on|off] [--shaders wait|general|background|skip] [--shader-threads N] [--warm] [--threads N] [--saves DIR] [--no-splash] [--language 0-5] [--component] [--dsp hle|lle] [--set NAME=VALUE]... [--import-save FILE.gci]... [--export-saves DIR] [--shot FILE.bmp FIELD] FILE")
+        std.sys.Stdio.eprintln("usage: desktop [--pal] [--renderer metal-fast|metal|gl-fast|gl|software] [--scale N] [--vertices gpu|cpu] [--filter game|nearest|linear] [--anisotropy 1|2|4|8|16] [--aspect 4:3|auto|16:9|stretch] [--widescreen-hack on|off] [--shaders wait|general|background|skip] [--shader-threads N] [--warm] [--threads N] [--saves DIR] [--no-splash] [--language 0-5] [--component] [--dsp hle|lle] [--set NAME=VALUE]... [--import-save FILE.gci]... [--export-saves DIR] [--shot FILE.bmp FIELD] [--gdb PORT] FILE")
         return 2
     }
     provide { std.Unsafe } {
@@ -328,6 +332,14 @@ fn show(mut j: gekko.Jit, o: Options, cf: gekko.InConfig) -> u8 needs { std.Unsa
     gekko.in_resume(mut g, c)
     if o.splash && o.shot_at == 0 && !splash(mut j, screen, o, g.cf, mut over, mut sound, mut cheats) { return 0 }
     over.pads.taps = []
+    let db = gekko.Db.new()
+    if o.gdb != "" {
+        if !gekko.db_open(mut db, (std.num.parse_u64(o.gdb) ?? 0).to_u32()) {
+            std.sys.Stdio.eprintln("could not listen on port ${o.gdb}")
+            return 1
+        }
+        std.sys.Stdio.eprintln("waiting for a debugger on port ${db.port}")
+    }
     let ask = gekko.AppAsk { fields: 0 }
     let due = std.perf.now_ns()
     let field: u32 = 0
@@ -374,7 +386,7 @@ fn show(mut j: gekko.Jit, o: Options, cf: gekko.InConfig) -> u8 needs { std.Unsa
             told -= 1
             if told == 0 { say(screen, "") }
         }
-        let runs = gekko.in_play_runs(mut g)
+        let runs = gekko.in_play_runs(mut g) && !(db.on && gekko.db_waits(mut db, mut j))
         gekko.au_follow(sound.mixer, g, runs)
         if !runs {
             Sdl.SDL_DelayPrecise(16_000_000)
@@ -391,7 +403,10 @@ fn show(mut j: gekko.Jit, o: Options, cf: gekko.InConfig) -> u8 needs { std.Unsa
         field += 1
         let lost = gekko.app_cheats_run(c, mut cheats)
         if lost != "" { std.sys.Stdio.eprintln("the cheat \"$lost\" uses something that isn't supported, so it is off") }
-        gekko.run_jit(mut j, gekko.get(c, gekko.H_FRAMES) + 1)
+        if db.on {
+            gekko.db_run(mut db, mut j, gekko.get(c, gekko.H_FRAMES) + 1)
+            if db.gone { break }
+        } else { gekko.run_jit(mut j, gekko.get(c, gekko.H_FRAMES) + 1) }
         gekko.log_field(c)
         let unsaved = gekko.pe_cards_sync(c)
         if unsaved != "" { std.sys.Stdio.eprintln(unsaved) }

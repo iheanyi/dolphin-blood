@@ -1,6 +1,7 @@
 gekko
 out/
 guest/*.elf
+!guest/dbgtest.elf
 .blood/
 .DS_Store
 *.keystore

@@ -1,0 +1,560 @@
+/// GDB's remote protocol, which gdb and lldb speak, after Dolphin's GDBStub.cpp. Only this computer can connect.
+///
+/// What comes in is untrusted: a packet has a greatest length, and every number in it at most 16 digits, is
+/// followed by what must follow and is checked before use. `db_fuzz_talk` tries to break that.
+namespace gekko
+
+const DB_PACKET: u64 = 0x1000 // longest packet either way
+
+// ---- Text --------------------------------------------------------------------------------------
+
+fn db_add(mut o: Vec<u8>, s: str) { for b in std.bytes.of_str(s) { o.push(b) } }
+/// Appends the lowest `n` bytes of `v` as hexadecimal digits, high ones first.
+fn db_add_hex(mut o: Vec<u8>, v: u64, n: u64) {
+    let k = n * 8
+    while k > 0 {
+        k -= 4
+        let q = (v >> k.to_u32() & 15).to_u8()
+        o.push(if q < 10 { 48 + q } else { 87 + q })
+    }
+}
+fn db_digit(b: u8) -> u32 {
+    if b >= 48 && b < 58 { return (b - 48).to_u32() }
+    if b >= 97 && b < 103 { return (b - 87).to_u32() }
+    if b >= 65 && b < 71 { return (b - 55).to_u32() }
+    16
+}
+/// The hexadecimal number at `at`, which moves behind it. None if there is none or it has over 16 digits.
+fn db_number(b: [u8], mut at: u64) -> Option<u64> {
+    let v: u64 = 0
+    let n: u32 = 0
+    while at < b.len() && db_digit(b[at]) < 16 {
+        if n == 16 { return .None }
+        v = v << 4 | db_digit(b[at]).to_u64()
+        n += 1
+        at += 1
+    }
+    if n == 0 { .None } else { .Some(v) }
+}
+/// The same for a number that fits 32 bits and has `next` after it, which is skipped too. `next` 0 is the end.
+fn db_field(b: [u8], mut at: u64, next: u8) -> Option<u32> {
+    let .Some(v) = db_number(b, mut at) else { return .None }
+    if v > 0xFFFF_FFFF { return .None }
+    if next == 0 { if at != b.len() { return .None } } else {
+        if at >= b.len() || b[at] != next { return .None }
+        at += 1
+    }
+    .Some(v.to_u32())
+}
+/// The bytes that the digits from `at` to the end stand for, if there are whole bytes and nothing else.
+fn db_unhex(b: [u8], from: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let at = from
+    if at > b.len() || (b.len() - at) % 2 != 0 { return .None }
+    while at < b.len() {
+        let q = db_digit(b[at]) << 4 | db_digit(b[at + 1])
+        if db_digit(b[at]) > 15 || db_digit(b[at + 1]) > 15 { return .None }
+        out.push(q.to_u8())
+        at += 2
+    }
+    .Some(out)
+}
+fn db_begins(b: [u8], s: str) -> bool {
+    let w = std.bytes.of_str(s)
+    if b.len() < w.len() { return false }
+    for k in 0..w.len() { if b[k] != w[k] { return false } }
+    true
+}
+
+// ---- The connection ----------------------------------------------------------------------------
+
+/// Waits for a debugger at `port`, or at any free one if that is 0. False if the port is taken.
+pub fn db_open(mut d: Db, port: u32) -> bool needs { std.Unsafe, Host, Pool } {
+    d.door = pe_listen(port, false)
+    if d.door < 0 { return false }
+    d.on = true
+    d.port = port
+    if port == 0 {
+        let spare = Host.zeroed(64)
+        st32(spare + 16, 16)
+        if Pool.pe_getsockname(d.door, spare, spare + 16) == 0 { d.port = ld16(spare + 2).swap_bytes().to_u32() }
+    }
+    true
+}
+
+/// Sends what waits. A debugger that doesn't take it within a second is gone.
+fn db_flush(mut d: Db, mut j: Jit) needs { std.Unsafe, Pool } {
+    let out = std.mem.take(mut d.out)
+    if d.peer < 0 { return }
+    let at: u64 = 0
+    while at < out.len() {
+        let v = d.peer.to_u32()
+        let q: [u8; 8] = [(v & 255).to_u8(), (v >> 8 & 255).to_u8(), (v >> 16 & 255).to_u8(), (v >> 24).to_u8(), 4, 0, 0, 0]
+        let ready = Pool.pe_poll(mut q, 1, 1000) > 0
+        let n = if ready { Pool.pe_send(d.peer, out[at..], pe_at_once()) } else { -1i64 }
+        if n <= 0 {
+            db_lose(mut d, mut j)
+            return
+        }
+        at += n.to_u64()
+    }
+}
+/// The debugger went away: the game goes on without what it had set.
+fn db_lose(mut d: Db, mut j: Jit) needs { std.Unsafe, Pool } {
+    pe_shut(d.peer)
+    d.peer = -1
+    d.running = false
+    d.inbox.clear()
+    d.out.clear()
+    db_unbreak(mut d, mut j, .None)
+    if d.halted { db_go(mut d, j.c, 0) }
+}
+fn db_meet(mut d: Db, c: Cpu) needs { std.Unsafe, Pool } {
+    if d.peer >= 0 || d.door < 0 { return }
+    d.peer = pe_answer(d.door)
+    if d.peer < 0 { return }
+    d.acks = true
+    d.swbreak = false
+    d.running = false
+    d.inbox.clear()
+    d.last.clear()
+    // Debuggers expect to find the program stopped.
+    if !d.halted { db_halt(mut d, c, .Asked) }
+}
+
+/// Now and then while the machine runs: is there a debugger, and does it want it to stop?
+fn db_poll(mut d: Db, mut j: Jit) needs { std.Unsafe, Host, Pool } {
+    db_meet(mut d, j.c)
+    if d.peer >= 0 { db_take(mut d, mut j, 0) }
+}
+/// While the machine stands still.
+fn db_listen(mut d: Db, mut j: Jit) needs { std.Unsafe, Host, Pool, std.sys.Stdio, std.sys.Fs } {
+    db_meet(mut d, j.c)
+    db_report(mut d, mut j)
+    let ms = if d.patient { 100 } else { 4 }
+    if d.peer >= 0 { db_take(mut d, mut j, ms) } else if d.door >= 0 { let _ = pe_ready(d.door, ms) }
+}
+fn db_take(mut d: Db, mut j: Jit, ms: i32) needs { std.Unsafe, Host, Pool } {
+    // Everything that is there, as an answer may take several packets.
+    let wait = ms
+    while d.peer >= 0 {
+        let .Some(b) = pe_hear(d.peer, 0x4000, wait) else {
+            db_lose(mut d, mut j)
+            return
+        }
+        if b.len() == 0 { return }
+        db_feed(mut d, mut j, b)
+        db_flush(mut d, mut j)
+        if !d.halted { return }
+        wait = 0
+    }
+}
+
+/// Takes in bytes as they come: requests to stop, acknowledgements and packets, whole or in pieces.
+fn db_feed(mut d: Db, mut j: Jit, b: [u8]) needs { std.Unsafe, Host, Pool } {
+    for v in b {
+        if d.inbox.len() == 0 || v == 36 {
+            d.inbox.clear()
+            if v == 36 { d.inbox.push(v) } else if v == 3 {
+                if !d.halted { db_halt(mut d, j.c, .Asked) }
+            } else if v == 45 {
+                let again = d.last.clone()
+                for q in again { d.out.push(q) }
+            }
+            continue
+        }
+        d.inbox.push(v)
+        let n = d.inbox.len()
+        if n > DB_PACKET + 4 {
+            // Too long, whatever it is. The rest means nothing by itself.
+            d.inbox.clear()
+            if d.acks { d.out.push(45) }
+            continue
+        }
+        if n < 4 || d.inbox[n - 3] != 35 { continue }
+        let p = std.mem.take(mut d.inbox)
+        let sum: u32 = 0
+        for k in 1..n - 3 { sum = sum + p[k].to_u32() & 255 }
+        let good = db_digit(p[n - 2]) << 4 | db_digit(p[n - 1])
+        if d.acks { d.out.push(if sum == good { 43 } else { 45 }) }
+        if sum != good { continue }
+        let body: Vec<u8> = []
+        let k: u64 = 1
+        while k < n - 3 {
+            if p[k] == 125 && k + 1 < n - 3 {
+                k += 1
+                body.push(p[k] ^ 32)
+            } else { body.push(p[k]) }
+            k += 1
+        }
+        if db_answer(mut d, mut j, body) is .Some(a) { db_say(mut d, a) }
+    }
+}
+/// Queues a packet.
+fn db_say(mut d: Db, body: [u8]) {
+    let o: Vec<u8> = [36]
+    let sum: u32 = 0
+    for b in body {
+        o.push(b)
+        sum = sum + b.to_u32() & 255
+    }
+    o.push(35)
+    db_add_hex(mut o, sum.to_u64(), 1)
+    for b in o { d.out.push(b) }
+    d.last = o
+}
+/// Queues text for the debugger's console, which takes it while the program runs or a command does.
+fn db_console(mut d: Db, s: str) {
+    let b = std.bytes.of_str(s)
+    let at: u64 = 0
+    while at < b.len() {
+        let n = std.num.min(b.len() - at, 1000)
+        let o: Vec<u8> = [79]
+        for k in at..at + n { db_add_hex(mut o, b[k].to_u64(), 1) }
+        db_say(mut d, o)
+        at += n
+    }
+}
+
+// ---- Packets -----------------------------------------------------------------------------------
+
+/// Tells a debugger that waits for it that the machine stopped.
+fn db_report(mut d: Db, mut j: Jit) needs { std.Unsafe, Pool, std.sys.Stdio } {
+    if !d.fresh { return }
+    d.fresh = false
+    if d.running {
+        d.running = false
+        db_say(mut d, db_reason(d, j.c))
+        db_flush(mut d, mut j)
+    }
+}
+fn db_reason(d: Db, c: Cpu) -> Vec<u8> needs { std.Unsafe } {
+    let o: Vec<u8> = []
+    if d.why is .Ended {
+        db_add(mut o, "W00")
+        return o
+    }
+    db_add(mut o, if d.why is .Asked { "T02" } else { "T05" })
+    db_add(mut o, "40:")
+    db_add_hex(mut o, get(c, O_PC).to_u64(), 4)
+    db_add(mut o, ";01:")
+    db_add_hex(mut o, gpr(c, 1).to_u64(), 4)
+    db_add(mut o, ";thread:1;")
+    match d.why {
+        .Break { .. } => if d.swbreak { db_add(mut o, "swbreak:;") },
+        .Watch { at, how } => {
+            db_add(mut o, match how {
+                DB_WRITE => "watch:",
+                DB_READ => "rwatch:",
+                _ => "awatch:",
+            })
+            db_add_hex(mut o, at.to_u64(), 4)
+            db_add(mut o, ";")
+        }
+        _ => ()
+    }
+    o
+}
+
+fn db_ok() -> Option<Vec<u8>> { .Some(std.bytes.of_str("OK")) }
+fn db_no(n: u32) -> Option<Vec<u8>> {
+    let o: Vec<u8> = [69]
+    db_add_hex(mut o, n.to_u64(), 1)
+    .Some(o)
+}
+
+/// What a packet does and the answer to it; none if that comes once the machine stops. An empty answer says
+/// that the packet isn't supported.
+fn db_answer(mut d: Db, mut j: Jit, p: [u8]) -> Option<Vec<u8>> needs { std.Unsafe, Host, Pool } {
+    let c = j.c
+    if p.len() == 0 { return .Some([]) }
+    let at: u64 = 1
+    match p[0] {
+        63 => return .Some(db_reason(d, c)), // ?
+        33 => return .Some([]), // !
+        72 | 84 => return db_ok(), // H, T: there is one thread
+        103 => { // g
+            let o: Vec<u8> = []
+            for n in 0..71u32 { db_add_hex(mut o, db_reg(c, n), db_reg_about(n).1) }
+            return .Some(o)
+        }
+        71 => { // G
+            let .Some(b) = db_unhex(p, 1) else { return db_no(1) }
+            let k: u64 = 0
+            for n in 0..71u32 {
+                let size = db_reg_about(n).1
+                if k + size > b.len() { break }
+                let v: u64 = 0
+                for q in 0..size { v = v << 8 | b[k + q].to_u64() }
+                db_set_reg(c, n, v)
+                k += size
+            }
+            return db_ok()
+        }
+        112 => { // p
+            let .Some(n) = db_field(p, mut at, 0) else { return db_no(1) }
+            let size = db_reg_about(n).1
+            if size == 0 { return db_no(1) }
+            let o: Vec<u8> = []
+            db_add_hex(mut o, db_reg(c, n), size)
+            return .Some(o)
+        }
+        80 => { // P
+            let .Some(n) = db_field(p, mut at, 61) else { return db_no(1) }
+            let size = db_reg_about(n).1
+            if size == 0 || p.len() - at != size * 2 { return db_no(1) }
+            let .Some(v) = db_number(p, mut at) else { return db_no(1) }
+            if at != p.len() { return db_no(1) }
+            db_set_reg(c, n, v)
+            return db_ok()
+        }
+        109 => { // m
+            let .Some(ea) = db_field(p, mut at, 44) else { return db_no(1) }
+            let .Some(n) = db_field(p, mut at, 0) else { return db_no(1) }
+            let b = db_bytes(c, ea, std.num.min(n.to_u64(), DB_PACKET / 2 - 8))
+            if b.len() == 0 && n != 0 { return db_no(14) }
+            let o: Vec<u8> = []
+            for v in b { db_add_hex(mut o, v.to_u64(), 1) }
+            return .Some(o)
+        }
+        77 | 88 => { // M, X
+            let .Some(ea) = db_field(p, mut at, 44) else { return db_no(1) }
+            let .Some(n) = db_field(p, mut at, 58) else { return db_no(1) }
+            let b: Vec<u8> = []
+            if p[0] == 88 { for k in at..p.len() { b.push(p[k]) } } else {
+                let .Some(q) = db_unhex(p, at) else { return db_no(1) }
+                b = q
+            }
+            if b.len() != n.to_u64() { return db_no(1) }
+            return if db_poke(c, ea, b) { db_ok() } else { db_no(14) }
+        }
+        90 | 122 => return db_point(mut d, mut j, p), // Z, z
+        99 | 115 | 67 | 83 => { // c, s and with a signal, which the game can't take: C, S
+            let signal = p[0] < 90
+            if signal {
+                let .Some(n) = db_number(p, mut at) else { return db_no(1) }
+                if n > 255 || at < p.len() && p[at] != 59 { return db_no(1) }
+                if at < p.len() { at += 1 }
+            }
+            if at < p.len() {
+                let .Some(pc) = db_field(p, mut at, 0) else { return db_no(1) }
+                put(c, O_PC, pc & ~3u32)
+            } else if signal && p[p.len() - 1] == 59 { return db_no(1) }
+            return db_resume(mut d, c, p[0] == 115 || p[0] == 83)
+        }
+        118 => { // v
+            if db_begins(p, "vCont?") { return .Some(std.bytes.of_str("vCont;c;C;s;S")) }
+            if db_begins(p, "vCont;") && p.len() > 6 {
+                match p[6] {
+                    99 | 67 => return db_resume(mut d, c, false),
+                    115 | 83 => return db_resume(mut d, c, true),
+                    _ => return db_no(1),
+                }
+            }
+            if db_begins(p, "vKill") {
+                d.gone = true
+                return db_ok()
+            }
+        }
+        107 => { // k
+            d.gone = true
+            return .None
+        }
+        68 => { // D
+            db_unbreak(mut d, mut j, .None)
+            db_go(mut d, c, 0)
+            d.running = false
+            return db_ok()
+        }
+        113 | 81 => return db_query(mut d, mut j, p), // q, Q
+        _ => ()
+    }
+    .Some([])
+}
+fn db_resume(mut d: Db, c: Cpu, one: bool) -> Option<Vec<u8>> needs { std.Unsafe } {
+    d.running = true
+    if d.why is .Ended {
+        d.fresh = true
+        return .None
+    }
+    db_go(mut d, c, if one { 1 } else { 0 })
+    .None
+}
+/// Z and z: `Ztype,address,kind`, where a watchpoint's kind is its length.
+fn db_point(mut d: Db, mut j: Jit, p: [u8]) -> Option<Vec<u8>> needs { std.Unsafe } {
+    let at: u64 = 1
+    let set = p[0] == 90
+    let .Some(kind) = db_field(p, mut at, 44) else { return db_no(1) }
+    let .Some(ea) = db_field(p, mut at, 44) else { return db_no(1) }
+    let .Some(len) = db_number(p, mut at) else { return db_no(1) }
+    // Conditions and commands may follow, which we didn't say we take.
+    if at != p.len() || len > 0xFFFF_FFFF { return db_no(1) }
+    if kind > 4 { return .Some([]) }
+    if kind < 2 {
+        if (ea & 3) != 0 { return db_no(1) }
+        if !set { db_unbreak(mut d, mut j, .Some(ea)) } else if db_break(mut d, mut j, ea, true) == 0 { return db_no(28) }
+        return db_ok()
+    }
+    let how = match kind {
+        2 => DB_WRITE,
+        3 => DB_READ,
+        _ => DB_READ | DB_WRITE,
+    }
+    if len == 0 { return db_no(1) }
+    if !set { db_unwatch(mut d, ea, len.to_u32(), how) } else if db_watch(mut d, ea, len.to_u32(), how, true) == 0 { return db_no(28) }
+    db_ok()
+}
+
+fn db_query(mut d: Db, mut j: Jit, p: [u8]) -> Option<Vec<u8>> needs { std.Unsafe, Host, Pool } {
+    let o: Vec<u8> = []
+    if db_begins(p, "qSupported") {
+        d.swbreak = std.text.from_utf8_lossy(p.to_vec()).contains("swbreak+")
+        db_add(mut o, "PacketSize=")
+        db_add_hex(mut o, DB_PACKET, 2)
+        db_add(mut o, ";qXfer:features:read+;swbreak+;QStartNoAckMode+;vContSupported+")
+    } else if db_begins(p, "QStartNoAckMode") {
+        d.acks = false
+        return db_ok()
+    } else if db_begins(p, "qXfer:features:read:target.xml:") {
+        let at: u64 = 31
+        let .Some(from) = db_field(p, mut at, 44) else { return db_no(1) }
+        let .Some(n) = db_field(p, mut at, 0) else { return db_no(1) }
+        if d.xml.len() == 0 { d.xml = db_xml() }
+        let a = std.num.min(from.to_u64(), d.xml.len())
+        let b = a + std.num.min(std.num.min(n.to_u64(), DB_PACKET - 8), d.xml.len() - a)
+        o.push(if b == d.xml.len() { 108 } else { 109 })
+        for k in a..b { o.push(d.xml[k]) }
+    } else if db_begins(p, "qXfer:") { return db_no(0) } else if db_begins(p, "qfThreadInfo") {
+        db_add(mut o, "m1")
+    } else if db_begins(p, "qsThreadInfo") {
+        db_add(mut o, "l")
+    } else if db_begins(p, "qC") && p.len() == 2 {
+        db_add(mut o, "QC1")
+    } else if db_begins(p, "qAttached") {
+        db_add(mut o, "1")
+    } else if db_begins(p, "qSymbol") { return db_ok() } else if db_begins(p, "qHostInfo") || db_begins(p, "qProcessInfo") {
+        // For lldb. Watchpoints stop the machine before the access.
+        if p[1] == 80 { db_add(mut o, "pid:1;") }
+        db_add(mut o, "triple:")
+        for b in std.bytes.of_str("powerpc-unknown-unknown-elf") { db_add_hex(mut o, b.to_u64(), 1) }
+        db_add(mut o, ";endian:big;ptrsize:4;watchpoint_exceptions_received:before;")
+    } else if db_begins(p, "qRcmd,") {
+        let .Some(b) = db_unhex(p, 6) else { return db_no(1) }
+        let said = db_command(mut d, mut j, std.text.from_utf8_lossy(b))
+        db_console(mut d, said)
+        return db_ok()
+    }
+    .Some(o)
+}
+
+/// Describes the registers. The first 71 are what gdb expects of any PowerPC with a floating-point unit.
+fn db_xml() -> Vec<u8> {
+    let o: Vec<u8> = []
+    db_add(mut o, "<?xml version=\"1.0\"?>\n<!DOCTYPE target SYSTEM \"gdb-target.dtd\">\n<target version=\"1.0\">\n<architecture>powerpc:750</architecture>\n<feature name=\"org.gnu.gdb.power.core\">\n")
+    for n in 0..32u32 { db_xml_reg(mut o, n) }
+    for n in 64..70u32 { db_xml_reg(mut o, n) }
+    db_add(mut o, "</feature>\n<feature name=\"org.gnu.gdb.power.fpu\">\n")
+    for n in 32..64u32 { db_xml_reg(mut o, n) }
+    db_xml_reg(mut o, 70)
+    db_add(mut o, "</feature>\n<feature name=\"org.dolphin-emu.gekko\">\n")
+    for n in 71..DB_REGS { db_xml_reg(mut o, n) }
+    db_add(mut o, "</feature>\n</target>\n")
+    o
+}
+fn db_xml_reg(mut o: Vec<u8>, n: u32) {
+    let (name, size) = db_reg_about(n)
+    if size == 0 { return }
+    let kind = if size == 8 { "ieee_double" } else if n == 64 { "code_ptr" } else if n == 67 { "code_ptr" } else if n == 1 { "data_ptr" } else { "uint32" }
+    // The last two are lldb's: which registers are special to it, and what sets of them there are.
+    let role = match n {
+        1 => " generic=\"sp\"",
+        31 => " generic=\"fp\"",
+        64 => " generic=\"pc\"",
+        67 => " generic=\"ra\"",
+        66 => " generic=\"flags\"",
+        3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 => " generic=\"arg${n - 2}\"",
+        _ => "",
+    }
+    let set = if size == 8 { "float" } else if n < 71 { "general" } else { "system" }
+    db_add(mut o, "<reg name=\"$name\" bitsize=\"${size * 8}\" regnum=\"$n\" type=\"$kind\" group=\"$set\"$role/>\n")
+}
+
+const DB_TALK: [str; 40] = [
+    "?", "g", "p40", "p7", "P3=01234567", "P21=0123456789abcdef", "m80004000,40", "m0,1000", "mcc002000,4", "M81000000,4:01020304", "X81000000,4:abcd", "X81000000,0:", "Z0,80004010,4",
+    "z0,80004010,4", "Z1,80004000,4", "Z2,80005000,8", "Z3,80005000,1", "Z4,ffffffff,ffffffff", "z2,80005000,8", "c", "s", "C05", "S05;80004000", "vCont?", "vCont;c", "vCont;s:1;c",
+    "qSupported:swbreak+;multiprocess+", "qXfer:features:read:target.xml:0,ffb", "qXfer:features:read:target.xml:ffffffff,ffffffff", "qfThreadInfo", "qsThreadInfo", "qC", "qHostInfo", "qRcmd,68656c70",
+    "Hg0", "T1", "D", "k", "QStartNoAckMode", "vKill;1",
+]
+
+/// Feeds `rounds` messages with mistakes in them to the packet reader, as a hostile program might, and checks that
+/// every answer is a whole packet of allowed length. Everything else that could go wrong ends the program.
+@overflow(wrap)
+pub fn db_fuzz_talk(mut j: Jit, rounds: u64, seed: u64) -> bool needs { std.Unsafe, Host, Pool, std.sys.Stdio } {
+    let d = Db.new()
+    let r = Rng { s: seed * 2 + 1 }
+    let answers: u64 = 0
+    let refused: u64 = 0
+    for n in 0..rounds {
+        let p: Vec<u8> = []
+        if pick(mut r, 8) == 0 {
+            for _ in 0..pick(mut r, 40) { p.push(next(mut r).to_u8()) }
+        } else if pick(mut r, 400) == 0 {
+            for _ in 0..pick(mut r, 0x3000) { p.push(33 + (next(mut r) & 1).to_u8()) }
+        } else {
+            for b in std.bytes.of_str(DB_TALK[pick(mut r, 40).to_u64()]) { p.push(b) }
+            if n % 5 == 0 {
+                // A command for the monitor, itself with mistakes.
+                p = std.bytes.of_str("qRcmd,")
+                for b in std.bytes.of_str(db_fuzz_command(mut r)) { db_add_hex(mut p, (if pick(mut r, 40) == 0 { next(mut r).to_u8() } else { b }).to_u64(), 1) }
+            }
+        }
+        for _ in 0..pick(mut r, 4) {
+            let k = pick(mut r, p.len().to_u32() + 1).to_u64()
+            match pick(mut r, 6) {
+                0 => if k < p.len() { p[k] = next(mut r).to_u8() },
+                1 => if k < p.len() { p[k] = std.bytes.of_str("0f,:;=,x")[pick(mut r, 8).to_u64()] },
+                2 => p.truncate(k),
+                3 => p.push(48 + pick(mut r, 10).to_u8()),
+                4 => for _ in 0..pick(mut r, 20) { p.push(102) },
+                _ => if k + 1 < p.len() { p[k + 1] = p[k] },
+            }
+        }
+        let whole: Vec<u8> = [36]
+        let sum: u32 = 0
+        for b in p {
+            whole.push(b)
+            sum = sum + b.to_u32() & 255
+        }
+        whole.push(35)
+        db_add_hex(mut whole, if pick(mut r, 20) == 0 { 0 } else { sum.to_u64() }, 1)
+        let cut = pick(mut r, whole.len().to_u32() + 1).to_u64()
+        db_feed(mut d, mut j, whole[0..cut])
+        if d.inbox.len() > DB_PACKET + 4 { return false }
+        db_feed(mut d, mut j, whole[cut..])
+        // Each answer must be `$...#xx` with nothing in between but acknowledgements.
+        let o = std.mem.take(mut d.out)
+        let k: u64 = 0
+        while k < o.len() {
+            if o[k] == 43 || o[k] == 45 {
+                if o[k] == 45 { refused += 1 }
+                k += 1
+                continue
+            }
+            let from = k
+            if o[k] != 36 { return false }
+            while k < o.len() && o[k] != 35 { k += 1 }
+            if k + 3 > o.len() || k - from > DB_PACKET || db_digit(o[k + 1]) > 15 || db_digit(o[k + 2]) > 15 { return false }
+            k += 3
+            answers += 1
+        }
+        // Nothing runs here.
+        d.halted = true
+        d.gone = false
+        if n % 1000 == 0 {
+            d.acks = true
+            db_unbreak(mut d, mut j, .None)
+        }
+    }
+    std.sys.Stdio.eprintln("fuzz ok: $answers answers to $rounds messages, $refused refused")
+    true
+}

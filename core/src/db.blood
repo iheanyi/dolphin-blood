@@ -1,0 +1,424 @@
+/// The debugger: stops, steps and watches the game's processor. Ported from what Dolphin's BreakPoints,
+/// PowerPC and GDBStub do.
+///
+/// `db_run` takes the place of `run_jit` while a debugger is there and is the only thing that calls into it.
+/// Everything the debugger knows is in `Db`, never in the machine's state, so nothing of it gets into saves.
+/// Breakpoints need no change to the game's memory: see `db_run`.
+namespace gekko
+
+const DB_READ: u32 = 1
+const DB_WRITE: u32 = 2
+const DB_MOST: u64 = 1024 // breakpoints, and as many watchpoints
+
+/// An address to stop at. `remote` ones belong to the connected debugger, which sees and removes only those.
+struct DbStop { id: u32, at: u32, remote: bool, on: bool, once: bool, halt: bool, log: bool, cond: str, text: str, hits: u64 }
+/// `len` bytes from `at` on to stop at when the processor reads or writes any of them.
+struct DbWatch { id: u32, at: u32, len: u32, how: u32, remote: bool, on: bool, halt: bool, log: bool, cond: str, hits: u64 }
+
+/// Why the machine stands still.
+enum DbWhy { Start, Asked, Step, Break { at: u32 }, Watch { at: u32, how: u32 }, Ended }
+
+pub struct Db {
+    pub on: bool // someone may be debugging: use `db_run`
+    pub gone: bool // the debugger ended the program
+    patient: bool // wait here while the machine stands still, instead of returning
+    halted: bool
+    why: DbWhy
+    told: u32 // PC of the last stop
+    steps: u64 // instructions left to run one by one, 0 for no limit
+    pass: bool // the next instruction runs whatever is set there
+    fresh: bool // the machine stopped, and nobody was told yet
+    turns: u32
+    next: u32 // number of the next breakpoint or watchpoint
+    stops: Vec<DbStop>
+    watches: Vec<DbWatch>
+    // The connection, see db_gdb.blood.
+    door: i32
+    peer: i32
+    pub port: u32
+    inbox: Vec<u8>
+    out: Vec<u8>
+    last: Vec<u8> // the last answer, in case it has to be sent again
+    acks: bool
+    swbreak: bool
+    running: bool // the other side waits for the machine to stop
+    xml: Vec<u8>
+}
+
+pub fn Db.new() -> Db {
+    Db {
+        on: false, gone: false, patient: true, halted: true, why: .Start, told: 0, steps: 0, pass: false, fresh: false, turns: 0, next: 1, stops: [], watches: [],
+        door: -1, peer: -1, port: 0, inbox: [], out: [], last: [], acks: true, swbreak: false, running: false, xml: []
+    }
+}
+
+// ---- Breakpoints and watchpoints ---------------------------------------------------------------
+
+/// Whether running needs anything but `run_jit`'s way.
+fn db_armed(d: Db) -> bool { d.stops.len() != 0 || d.watches.len() != 0 }
+
+fn db_stop_at(d: Db, pc: u32) -> bool {
+    for s in d.stops { if s.at == pc && s.on { return true } }
+    false
+}
+/// Tells the translator about a change to the breakpoints, which are part of the code it makes.
+fn db_changed(d: Db, mut j: Jit) needs { std.Unsafe } {
+    j.stops.clear()
+    for s in d.stops { if s.on && !j.stops.contains(s.at) { j.stops.push(s.at) } }
+    put(j.c, O_FLUSH, 1)
+}
+/// Sets a breakpoint; 0 if there are too many. Setting a remote one twice changes nothing.
+@overflow(wrap)
+fn db_break(mut d: Db, mut j: Jit, at: u32, remote: bool) -> u32 needs { std.Unsafe } {
+    if remote { for s in d.stops { if s.remote && s.at == at { return s.id } } }
+    if d.stops.len() >= DB_MOST { return 0 }
+    let id = d.next
+    d.next += 1
+    d.stops.push(DbStop { id, at, remote, on: true, once: false, halt: true, log: false, cond: "", text: "", hits: 0 })
+    db_changed(d, mut j)
+    id
+}
+@overflow(wrap)
+fn db_watch(mut d: Db, at: u32, len: u32, how: u32, remote: bool) -> u32 {
+    if remote { for w in d.watches { if w.remote && w.at == at && w.len == len && w.how == how { return w.id } } }
+    if len == 0 || d.watches.len() >= DB_MOST { return 0 }
+    let id = d.next
+    d.next += 1
+    d.watches.push(DbWatch { id, at, len, how, remote, on: true, halt: true, log: false, cond: "", hits: 0 })
+    id
+}
+/// Removes the connected debugger's breakpoint at `at`, or all of its breakpoints and watchpoints.
+fn db_unbreak(mut d: Db, mut j: Jit, at: Option<u32>) needs { std.Unsafe } {
+    let left: Vec<DbStop> = []
+    for s in move std.mem.take(mut d.stops) { if !s.remote || (at ?? s.at) != s.at { left.push(s) } }
+    d.stops = left
+    if at is .None {
+        let keep: Vec<DbWatch> = []
+        for w in move std.mem.take(mut d.watches) { if !w.remote { keep.push(w) } }
+        d.watches = keep
+    }
+    db_changed(d, mut j)
+}
+fn db_unwatch(mut d: Db, at: u32, len: u32, how: u32) {
+    let keep: Vec<DbWatch> = []
+    for w in move std.mem.take(mut d.watches) { if !(w.remote && w.at == at && w.len == len && w.how == how) { keep.push(w) } }
+    d.watches = keep
+}
+
+/// What instruction `i` does with memory if it runs now: reads or writes, from where, how many bytes.
+@overflow(wrap)
+fn db_access(c: Cpu, i: u32) -> (u32, u32, u32) needs { std.Unsafe } {
+    let op = i >> 26
+    let x = if op == 31 { i >> 1 & 0x3FF } else { 0u32 }
+    if op == 31 || op >= 32 && op < 46 {
+        if int_access(i) is .Some(a) {
+            return (if a.1 { DB_READ } else { DB_WRITE }, if op == 31 { ea_x(c, i) } else { ea_d(c, i) }, a.0)
+        }
+    }
+    let nb = if rb(i) == 0 { 32 } else { rb(i) }
+    match op {
+        46 => return (DB_READ, ea_d(c, i), (32 - rd(i)) * 4),
+        47 => return (DB_WRITE, ea_d(c, i), (32 - rd(i)) * 4),
+        48 | 49 => return (DB_READ, ea_d(c, i), 4),
+        50 | 51 => return (DB_READ, ea_d(c, i), 8),
+        52 | 53 => return (DB_WRITE, ea_d(c, i), 4),
+        54 | 55 => return (DB_WRITE, ea_d(c, i), 8),
+        56 | 57 | 60 | 61 => {
+            let ea = (if ra(i) == 0 { 0 } else { gpr(c, ra(i)) }) + ((i << 20).to_i32() >> 20).to_u32()
+            return db_pair(c, op < 60, ea, i >> 12 & 7, (i >> 15 & 1) != 0)
+        }
+        4 => {
+            if (i >> 1 & 0x3FF) == 1014 { return (DB_WRITE, ea_x(c, i) & ~31u32, 32) }
+            if (i >> 1 & 30) == 6 { return db_pair(c, (i >> 1 & 1) == 0, ea_x(c, i), i >> 7 & 7, (i >> 10 & 1) != 0) }
+        }
+        31 => match x {
+            20 | 534 | 535 | 567 | 310 => return (DB_READ, ea_x(c, i), 4),
+            790 => return (DB_READ, ea_x(c, i), 2),
+            599 | 631 => return (DB_READ, ea_x(c, i), 8),
+            150 => return (if get(c, O_RES) != 0 { DB_WRITE } else { 0 }, ea_x(c, i), 4),
+            662 | 663 | 695 | 983 | 438 => return (DB_WRITE, ea_x(c, i), 4),
+            918 => return (DB_WRITE, ea_x(c, i), 2),
+            727 | 759 => return (DB_WRITE, ea_x(c, i), 8),
+            1014 => return (DB_WRITE, ea_x(c, i) & ~31u32, 32),
+            533 => return (DB_READ, ea_x(c, i), xer(c) & 127),
+            661 => return (DB_WRITE, ea_x(c, i), xer(c) & 127),
+            597 | 725 => return (if x == 597 { DB_READ } else { DB_WRITE }, if ra(i) == 0 { 0 } else { gpr(c, ra(i)) }, nb),
+            _ => (),
+        },
+        _ => ()
+    }
+    (0, 0, 0)
+}
+fn db_pair(c: Cpu, load: bool, ea: u32, q: u32, one: bool) -> (u32, u32, u32) needs { std.Unsafe } {
+    let g = spr(c, 912 + q)
+    let n = quant_size(if load { g >> 16 & 7 } else { g & 7 })
+    (if load { DB_READ } else { DB_WRITE }, ea, if one { n } else { n * 2 })
+}
+
+/// Index of the watchpoint from number `from` on that the instruction at `pc` is about to hit.
+@overflow(wrap)
+fn db_watched(d: Db, c: Cpu, pc: u32, from: u64) -> Option<u64> needs { std.Unsafe } {
+    let i = db_peek32(c, pc, true) ?? 0
+    let (how, ea, n) = db_access(c, i)
+    if how == 0 || n == 0 { return .None }
+    let k = from
+    while k < d.watches.len() {
+        let on = d.watches[k].on && (d.watches[k].how & how) != 0
+        // Either begins inside the other.
+        if on && (ea - d.watches[k].at < d.watches[k].len || d.watches[k].at - ea < n) { return .Some(k) }
+        k += 1
+    }
+    .None
+}
+
+// ---- Looking at the machine --------------------------------------------------------------------
+
+/// Host address of guest address `ea`, or 0 if no memory is there. Leaves no trace in the machine.
+fn db_host(c: Cpu, ea: u32, code: bool) -> u64 needs { std.Unsafe } {
+    let to = mmu_translate(c, ea, if code { MMU_PEEK_CODE } else { MMU_PEEK })
+    if !to.ok { return 0 }
+    mmu_host(c, to.pa)
+}
+fn db_peek8(c: Cpu, ea: u32) -> Option<u32> needs { std.Unsafe } {
+    let p = db_host(c, ea, false)
+    if p == 0 { .None } else { .Some(ld8(p).to_u32()) }
+}
+fn db_peek32(c: Cpu, ea: u32, code: bool) -> Option<u32> needs { std.Unsafe } {
+    let p = db_host(c, ea & ~3u32, code)
+    if p == 0 { .None } else { .Some(ld32(p).swap_bytes()) }
+}
+/// Up to `n` bytes from `ea` on, fewer if memory ends before.
+@overflow(wrap)
+fn db_bytes(c: Cpu, ea: u32, n: u64) -> Vec<u8> needs { std.Unsafe } {
+    let out: Vec<u8> = []
+    let at = ea
+    let p: u64 = 0
+    while out.len() < n {
+        // Whatever maps memory does so in pages.
+        if p == 0 || (at & 0xFFF) == 0 { p = db_host(c, at, false) }
+        if p == 0 { break }
+        out.push(ld8(p))
+        p += 1
+        at += 1
+        if at == 0 { break }
+    }
+    out
+}
+/// Writes to memory as if the processor had. False, and nothing is written, if it isn't all there.
+@overflow(wrap)
+fn db_poke(c: Cpu, ea: u32, b: [u8]) -> bool needs { std.Unsafe } {
+    if b.len() == 0 { return true }
+    if ea.to_u64() + b.len() > 0x1_0000_0000 { return false }
+    let at = ea.to_u64() & ~0xFFFu64
+    while at < ea.to_u64() + b.len() {
+        if db_host(c, at.to_u32(), false) == 0 { return false }
+        at += 0x1000
+    }
+    for k in 0..b.len() { st8(db_host(c, ea + k.to_u32(), false), b[k]) }
+    put(c, O_FLUSH, 1) // it may be code
+    true
+}
+
+/// Registers beyond the first 71, by the numbers that Dolphin gives them, then our own.
+const DB_SPRS: [(u32, str, u32); 80] = [
+    (71, "sr0", 960), (72, "sr1", 961), (73, "sr2", 962), (74, "sr3", 963), (75, "sr4", 964), (76, "sr5", 965), (77, "sr6", 966), (78, "sr7", 967),
+    (79, "sr8", 968), (80, "sr9", 969), (81, "sr10", 970), (82, "sr11", 971), (83, "sr12", 972), (84, "sr13", 973), (85, "sr14", 974), (86, "sr15", 975),
+    (87, "pvr", 287), (88, "ibat0u", 528), (89, "ibat0l", 529), (90, "ibat1u", 530), (91, "ibat1l", 531), (92, "ibat2u", 532), (93, "ibat2l", 533),
+    (94, "ibat3u", 534), (95, "ibat3l", 535), (96, "dbat0u", 536), (97, "dbat0l", 537), (98, "dbat1u", 538), (99, "dbat1l", 539), (100, "dbat2u", 540),
+    (101, "dbat2l", 541), (102, "dbat3u", 542), (103, "dbat3l", 543), (104, "sdr1", 25), (106, "dar", 19), (107, "dsisr", 18), (108, "sprg0", 272),
+    (109, "sprg1", 273), (110, "sprg2", 274), (111, "sprg3", 275), (112, "srr0", 26), (113, "srr1", 27), (114, "tbl", 284), (115, "tbu", 285), (116, "dec", 22),
+    (117, "dabr", 1013), (118, "ear", 282), (119, "hid0", 1008), (120, "hid1", 1009), (121, "iabr", 1010), (124, "ummcr0", 936), (125, "upmc1", 937),
+    (126, "upmc2", 938), (127, "usia", 939), (128, "ummcr1", 940), (129, "upmc3", 941), (130, "upmc4", 942), (131, "mmcr0", 952), (132, "pmc1", 953),
+    (133, "pmc2", 954), (134, "sia", 955), (135, "mmcr1", 956), (136, "pmc3", 957), (137, "pmc4", 958), (138, "l2cr", 1017), (139, "ictc", 1019),
+    (140, "thrm1", 1020), (141, "thrm2", 1021), (142, "thrm3", 1022), (175, "gqr0", 912), (176, "gqr1", 913), (177, "gqr2", 914), (178, "gqr3", 915),
+    (179, "gqr4", 916), (180, "gqr5", 917), (181, "gqr6", 918), (182, "gqr7", 919), (183, "hid2", 920), (184, "wpar", 921), (185, "dmau", 922),
+]
+const DB_NAMES: [str; 7] = ["pc", "msr", "cr", "lr", "ctr", "xer", "fpscr"]
+const DB_REGS: u32 = 187 // 143 to 174 are the second halves of the float registers, 186 is DMAL
+
+/// The special register that register number `n` stands for.
+fn db_spr(n: u32) -> Option<(str, u32)> {
+    if n == 186 { return .Some(("dmal", 923)) }
+    for q in DB_SPRS { if q.0 == n { return .Some((q.1, q.2)) } }
+    .None
+}
+/// Name and size in bytes of register number `n`; no size if there is none.
+fn db_reg_about(n: u32) -> (str, u64) {
+    if n < 32 { return ("r$n", 4) }
+    if n < 64 { return ("f${n - 32}", 8) }
+    if n < 71 { return (DB_NAMES[(n - 64).to_u64()], 4) }
+    if n >= 143 && n < 175 { return ("ps1_${n - 143}", 8) }
+    if db_spr(n) is .Some(q) { return (q.0, 4) }
+    ("", 0)
+}
+fn db_reg_named(name: str) -> Option<u32> {
+    for n in 0..DB_REGS {
+        let q = db_reg_about(n)
+        if q.1 != 0 && q.0 == name { return .Some(n) }
+    }
+    if name == "sp" { return .Some(1) }
+    .None
+}
+fn db_reg(c: Cpu, n: u32) -> u64 needs { std.Unsafe } {
+    if n < 32 { return gpr(c, n).to_u64() }
+    if n < 64 { return ps0b(c, n - 32) }
+    if n >= 143 && n < 175 { return ps1b(c, n - 143) }
+    (match n {
+        64 => get(c, O_PC),
+        65 => get(c, O_MSR),
+        66 => cr_all(c),
+        67 => get(c, O_LR),
+        68 => get(c, O_CTR),
+        69 => xer(c),
+        70 => get(c, O_FPSCR),
+        // Reading the counters the usual way makes them count.
+        125 | 126 | 129 | 130 | 132 | 133 | 136 | 137 => spr(c, (db_spr(n) ?? ("", 0)).1 | 16),
+        _ => if db_spr(n) is .Some(q) { read_spr(c, q.1) } else { 0 },
+    }).to_u64()
+}
+fn db_set_reg(c: Cpu, n: u32, v: u64) needs { std.Unsafe, Pool } {
+    let w = (v & 0xFFFF_FFFF).to_u32()
+    if n < 32 { set_gpr(c, n, w) } else if n < 64 { set_ps0b(c, n - 32, v) } else if n >= 143 && n < 175 { set_ps1b(c, n - 143, v) } else {
+        match n {
+            64 => put(c, O_PC, w & ~3u32),
+            65 => set_msr(c, w),
+            66 => set_cr_masked(c, w, 0xFF),
+            67 => put(c, O_LR, w),
+            68 => put(c, O_CTR, w),
+            69 => set_xer(c, w),
+            70 => set_fpscr(c, w),
+            87 => (),
+            _ => if db_spr(n) is .Some(q) {
+                if q.1 >= 960 && q.1 < 976 {
+                    set_spr(c, q.1, w)
+                    mmu_segments(c)
+                } else {
+                    // Bit 1 of DMAL begins a transfer, which nobody asked for here.
+                    write_spr(c, q.1, if q.1 == 923 { w & ~2u32 } else { w })
+                }
+            },
+        }
+    }
+}
+
+// ---- Running -----------------------------------------------------------------------------------
+
+fn db_halt(mut d: Db, c: Cpu, move why: DbWhy) needs { std.Unsafe } {
+    d.halted = true
+    d.fresh = true
+    d.why = why
+    d.steps = 0
+    d.told = get(c, O_PC)
+}
+/// Lets the machine go on, for `steps` instructions or until something stops it.
+fn db_go(mut d: Db, c: Cpu, steps: u64) needs { std.Unsafe } {
+    let pc = get(c, O_PC)
+    d.pass = db_stop_at(d, pc) || d.why is .Watch { .. } && d.told == pc
+    d.halted = false
+    d.steps = steps
+}
+
+/// At the start of a slice, as in `run_jit`.
+fn db_slice(mut d: Db, mut j: Jit) needs { std.Unsafe, Host, Pool } {
+    let c = j.c
+    next_slice(c)
+    if get(c, H_LOG) != 0 { drain_log(c) }
+    // Interprets ahead, which would run past anything that is set there.
+    if d.steps == 0 && !db_armed(d) { sp_skip(mut j.idle, c) }
+    d.turns = d.turns + 1 & 15
+    if d.turns == 0 { db_poll(mut d, mut j) }
+}
+
+/// Whether to stop before the instruction at PC. Counts and logs what is hit there.
+fn db_hit(mut d: Db, c: Cpu) -> bool needs { std.Unsafe, Host, Pool, std.sys.Stdio } {
+    let pc = get(c, O_PC)
+    let why = DbWhy.Start
+    let stop = false
+    let k: u64 = 0
+    while k < d.stops.len() {
+        if d.stops[k].at == pc && d.stops[k].on && db_true(d, c, d.stops[k].cond) {
+            d.stops[k].hits += 1
+            if d.stops[k].log { db_log_stop(mut d, c, k) }
+            if d.stops[k].halt {
+                stop = true
+                why = .Break { at: pc }
+            }
+        }
+        k += 1
+    }
+    if d.watches.len() != 0 && !stop {
+        let at = db_watched(d, c, pc, 0)
+        while at is .Some(w) {
+            if db_true(d, c, d.watches[w].cond) {
+                d.watches[w].hits += 1
+                if d.watches[w].log { db_log_watch(mut d, c, w) }
+                if d.watches[w].halt && !stop {
+                    stop = true
+                    why = .Watch { at: d.watches[w].at, how: d.watches[w].how }
+                }
+            }
+            at = db_watched(d, c, pc, w + 1)
+        }
+    }
+    if stop { db_halt(mut d, c, move why) }
+    stop
+}
+
+/// Runs like `run_jit`, with a debugger looking on. Returns once `fields` have passed, or if it isn't `patient`
+/// also when the machine stands still and the debugger had nothing to say for a moment.
+///
+/// The translator ends every block before a breakpoint, and what it makes for the breakpoint's own address is only
+/// a way out of the translated code. So this loop sees the machine arrive there, however it does. The instruction
+/// itself then runs in the interpreter. With watchpoints or while stepping, everything does.
+pub fn db_run(mut d: Db, mut j: Jit, fields: u32) needs { std.Unsafe, Host, Code, Pool, std.sys.Stdio, std.sys.Fs } {
+    let c = j.c
+    while get(c, O_STOP) == 0 && !d.gone && (fields == 0 || get(c, H_FRAMES) < fields) {
+        if d.halted {
+            db_listen(mut d, mut j)
+            if d.halted && !d.patient { return }
+            continue
+        }
+        if d.pass {
+            // Before anything else, or an interrupt might come first and the same stop again after it.
+            d.pass = false
+            step(c)
+            db_stepped(mut d, c)
+            continue
+        }
+        if get(c, O_DOWN).to_i32() <= 0 {
+            db_slice(mut d, mut j)
+            if d.halted { continue }
+        }
+        if db_armed(d) && db_hit(mut d, c) { continue }
+        if d.steps != 0 || d.watches.len() != 0 || db_stop_at(d, get(c, O_PC)) {
+            step(c)
+            db_stepped(mut d, c)
+            continue
+        }
+        if get(c, O_FLUSH) != 0 || j.p - j.base > CODE_SIZE - 0x10_0000 { reset(mut j) }
+        enter(mut j)
+    }
+    if get(c, O_STOP) != 0 && !d.halted {
+        db_halt(mut d, c, .Ended)
+        db_report(mut d, mut j)
+    }
+}
+fn db_stepped(mut d: Db, c: Cpu) needs { std.Unsafe } {
+    if d.steps == 0 { return }
+    d.steps -= 1
+    if d.steps == 0 { db_halt(mut d, c, .Step) }
+}
+
+/// The code for a breakpoint's address: leaves the machine there.
+fn db_way_out(mut j: Jit, pc: u32) needs { std.Unsafe } {
+    all_pairs(mut j, j.forms)
+    imm(mut j, 0, pc)
+    go(mut j, a64.B, j.leave)
+}
+
+/// For a front end that has more to do than to wait: whether the machine stands still, after giving the debugger a moment.
+pub fn db_waits(mut d: Db, mut j: Jit) -> bool needs { std.Unsafe, Host, Pool, std.sys.Stdio, std.sys.Fs } {
+    d.patient = false
+    if d.halted { db_listen(mut d, mut j) }
+    d.halted
+}

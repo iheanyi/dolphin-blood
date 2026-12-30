@@ -7,7 +7,7 @@ first of runs whose samples were compared with Dolphin's, the second only to not
 import collections, gzip, hashlib, os, random, re, struct, subprocess, sys, tempfile, zlib
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, here)
-import check_pe, mkwia, speakers
+import check_db, check_pe, mkwia, speakers
 gekko = os.path.join(here, '..', 'out', 'gekko')
 # Sample programs of devkitPro and others, which aren't in the repository.
 samples = [n + '.dol' for n in ('snd_mp3player', 'snd_oggplayer', 'snd_modplay', 'acube', 'lesson06', 'texturetest', 'triangle', 'gxSprites')]
@@ -167,6 +167,7 @@ back = bytearray(open(os.path.join(tmp, 'out0.gci'), 'rb').read()); back[0x36:0x
 report('save in and out of a card', back == gci and 'could not add' not in first and 'could not add' in again, f'{len(back)} bytes')
 
 check_pe.check(gekko, here, tmp, run, ref, bench, compare, report)
+check_db.check(gekko, here, tmp, report)
 
 # What the apps know of a game before it runs: its code, disc number and title, whatever the image's format.
 def gcz(b, size=0x4000):

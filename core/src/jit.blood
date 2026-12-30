@@ -133,6 +133,7 @@ pub struct Jit {
     gqr: [u32; 8] // load/store types verified so far in this block, or NOREG
     pub compiled: u64
     idle: SpIdle
+    stops: Vec<u32> // where the debugger wants the machine to stop, see db.blood
 }
 
 @inline(always) @overflow(wrap) fn e(mut j: Jit, w: u32) needs { std.Unsafe } {
@@ -2126,6 +2127,12 @@ fn compile(mut j: Jit, from: u32, forms: [u8; 32]) -> u64 needs { std.Unsafe, Ho
     let far_size: u64 = if j.mmu { 256 } else { 240 }
     while !ended && n < MAX_BLOCK && at.to_u64() <= limit && at >= pc && j.p - code + j.far.len() * far_size < MAX_REACH {
         if text == 0 || (at & 31) == 0 || n == 0 { mmu_mark(j.c, at) }
+        if j.stops.len() != 0 && j.stops.contains(at) {
+            if n != 0 { break }
+            db_way_out(mut j, at)
+            ended = true
+            continue
+        }
         // Where there is no memory, the interpreter gets an instruction that doesn't exist.
         let i = if text == 0 { 0 } else { ld32(j.text + at.to_u64()).swap_bytes() }
         n += 1
@@ -2409,7 +2416,7 @@ pub fn Jit.new(c: Cpu) -> Jit needs { std.Unsafe, Host, Sym } fails { BootError 
     let j = Jit {
         c, base, p: base, start: 0, enter: 0, leave: 0, link_exit: 0, dispatch: 0, s_interp: 0, s_load: 0, s_store: 0, s_gather: [0; 3], s_mfcr: 0,
         links: [], blocks: Map.new(), variants: Map.new(), far: [], first: 0, real: 0, text: 0, mmu: false, ending: false, forms: [0; 32], flags: NOREG, fpflags: false,
-        fpu_ok: false, gqr: [NOREG; 8], compiled: 0, idle: SpIdle.new()
+        fpu_ok: false, gqr: [NOREG; 8], compiled: 0, idle: SpIdle.new(), stops: []
     }
     build_stubs(mut j)
     j

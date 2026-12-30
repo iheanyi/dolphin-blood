@@ -1,0 +1,17 @@
+/// The debugger's commands: gdb's `monitor ...` and the prompt of `gekko --debug`.
+namespace gekko
+
+/// Runs a command and returns what it has to say.
+fn db_command(mut d: Db, mut j: Jit, line: str) -> str needs { std.Unsafe, Host, Pool } {
+    let w = line.trim().split(" ")
+    match w[0] {
+        "cycles" => "${cycles(j.c)}\n",
+        _ => "no command ${w[0]}\n",
+    }
+}
+/// Whether a breakpoint's condition holds. None at all does.
+fn db_true(d: Db, c: Cpu, cond: str) -> bool needs { std.Unsafe } { true }
+fn db_log_stop(mut d: Db, c: Cpu, k: u64) needs { std.Unsafe } { }
+fn db_log_watch(mut d: Db, c: Cpu, k: u64) needs { std.Unsafe } { }
+/// A command for `db_fuzz_talk` to spoil.
+fn db_fuzz_command(mut r: Rng) -> str { "cycles" }
