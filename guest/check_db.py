@@ -316,6 +316,13 @@ def checks(gekko, here, tmp, report):
                 g.ask(f'M{at["hot_loop"] + 8:x},4:{0x68630000 | xor:08x}')
                 while g.go()[1] != leave: pass
                 got.append(g.reg(3) == hot(xor))
+            # Where the program itself never says that code has changed: li r3,VALUE in a loop.
+            for a in (*at.values(),): g.ask(f'z0,{a:x},4')
+            g.ask(f'z0,{leave:x},4')
+            loop = 0x81400000
+            g.ask(f'M{loop:x},c:38600001600000004bfffff8'); g.ask(f'Z0,{loop + 8:x},4'); g.ask(f'P40={loop:x}')
+            for v in (1, 1, 2, 3):
+                g.ask(f'M{loop:x},4:3860{v:04x}'); g.go(); got.append(g.reg(3) == v)
         report('code changed by the debugger', all(got), f'{got.count(True)} of {len(got)} results are the changed code\'s')
 
     def commands():
@@ -523,7 +530,10 @@ def checks(gekko, here, tmp, report):
         script = f'sym load {elf}\nbreak middle once\nc\nn\ns 3\nout\nregs pc\nbreak leaf once\nc\nout\ndis pc 1\nbreak outer once\nc\ns 3\nn\nregs pc\nq\n'
         out = subprocess.run([gekko, dol, '--debug'], input=script.encode(), capture_output=True, timeout=60).stdout.decode()
         # A loop that does nothing: time passes instruction by instruction, not to the next event at once.
-        spin = subprocess.run([gekko, dol, '--debug'], input=b'poke u32 0x81400000 0x48000000\nprint pc=0x81400000\ncycles\ns 3000000\ncycles\nq\n', capture_output=True, timeout=60).stdout.decode()
+        # The breakpoint is reached in translated code first, as nothing is skipped before there is any.
+        spin = ''.join(f'poke u32 {0x81400000 + 4 * k:#x} {v:#x}\n' for k, v in enumerate((0x60000000, 0x48000000, 0, 0, 0x4800000D, 0x60000000, 0x4BFFFFF8, 0x7C832378, 0x4E800020)))
+        spin += 'break 0x81400004\nprint pc=0x81400000\nc\nprint pc=0x81400010\n'
+        spin = subprocess.run([gekko, dol, '--debug'], input=spin.encode() + b'cycles\ns 3000000\ncycles\nq\n', capture_output=True, timeout=60).stdout.decode()
         spun = [int(q) for q in re.findall(r'^(\d+)$', spin, re.M)]
         need = [rf'^breakpoint at {at["middle"]:08x}$', r'^middle\+0x4:$', r'^middle\+0x10:$', r'^pc \w+  outer\+0x1c$', r'^breakpoint at %08x$' % at['leaf'], r'^middle\+0x\w+:$']
         gone = [q for q in need if not re.search(q, out, re.M)]
