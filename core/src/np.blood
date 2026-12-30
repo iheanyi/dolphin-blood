@@ -1,0 +1,725 @@
+/// Netplay, third part: the session. Two to four players each run the same machine (np_same.blood) and send each other
+/// only their controllers' buttons (np_wire.blood), as Dolphin's netplay does.
+///
+/// Buttons count `delay` fields after they are pressed, which is the time they have to get to the others. A machine
+/// runs a field only once everybody's buttons for it are there, so all run the same fields with the same buttons, and
+/// the slowest player sets the pace. With each field's buttons goes a hash of the machine a little earlier: players
+/// whose machines went apart learn it, and in which field.
+///
+/// An app calls `np_host` or `np_join`, then `np_pump` often, and does what `stage` says: in NP_LOBBY it shows the players
+/// and the host may call `np_begin`; in NP_SETTING it gives the settings to `np_apply` and calls `np_ready`; in NP_PLAYING
+/// it asks `np_turn` before each field and calls `np_ran` after it. What the player should read is in `says`.
+///
+/// When a player leaves, or is not heard from for NP_SILENCE, their controllers are unplugged from the first field that
+/// nobody has their buttons for, and the others go on. If that was the host, everybody goes on alone.
+namespace gekko
+
+pub const NP_CALLING: u32 = 0 // not connected yet
+pub const NP_LOBBY: u32 = 1
+pub const NP_LOADING: u32 = 2 // the cards are on their way
+pub const NP_SETTING: u32 = 3
+pub const NP_WAITING: u32 = 4 // for the others to be ready
+pub const NP_PLAYING: u32 = 5
+pub const NP_OVER: u32 = 6 // it came to nothing, `why` says how
+
+const NP_RING: u32 = 256 // fields whose buttons and hashes are kept
+const NP_SILENCE: u64 = 10_000 // ms
+const NP_GREET: u64 = 5_000 // ms that a new connection has to say who it is
+const NP_QUEUE: u64 = 0x480_0000 // the most bytes that wait to be sent to one player: two cards that don't shrink
+const NP_CHATS: u64 = 60
+
+/// A connection: to the host, or to each player who joined. `number` is 0 until that is known; `out` waits to be sent, from
+/// `sent` on. Times are in ms.
+struct NpPeer { s: i32, number: u32, into: Vec<u8>, out: Vec<u8>, sent: u64, since: u64, heard: u64, pinged: u64, trip: u32, ready: bool, gone: str }
+
+/// A player, by number; the host is 0. Buttons are known for fields before `until`, and from `left` on there are none.
+/// `hashes` holds the hash after each field modulo NP_RING with the field's number, as far as it was told.
+struct NpPlayer { there: bool, name: str, trip: u32, warn: str, paused: bool, until: u32, left: u32, hashes: Vec<(u32, u64)> }
+
+/// `pads` has buttons for NP_RING fields times four ports, and `resets` whether the console's is pressed. `next` is the
+/// field to run next and `told` the first one that this player's buttons weren't sent for. `apart` is the first field
+/// after which machines were not the same, and whose. `sizes` are the cards that are to come.
+pub struct Np { hosting: bool, me: u32, stage: u32, why: str, hello: NpHello, set: NpSet, sizes: [u32; 2], door: i32, port: u32, peers: Vec<NpPeer>, players: Vec<NpPlayer>, pads: Vec<(u32, u32, bool)>, resets: Vec<bool>, next: u32, told: u32, apart: Option<(u32, u32)>, chats: Vec<str>, says: Vec<str>, changed: bool, paused: bool, hinted: bool, waited: u64, seen: [u32; 4], kept: [u32; 4], pressed: bool }
+
+fn np_now() -> u64 { std.perf.now_ns() / 1_000_000 }
+@overflow(wrap) fn np_since(at: u32) -> u32 { (np_now() & 0xFFFF_FFFF).to_u32() - at }
+
+fn np_new(hosting: bool, move hello: NpHello, move set: NpSet) -> Np {
+    let players: Vec<NpPlayer> = []
+    for _ in 0..4u32 { players.push(np_nobody()) }
+    if hosting {
+        players[0].there = true
+        players[0].name = np_plain(std.bytes.of_str(hello.name), NP_NAME)
+    }
+    let n = (NP_RING * 4).to_u64()
+    Np { hosting, me: 0, stage: if hosting { NP_LOBBY } else { NP_CALLING }, why: "", hello, set, sizes: [0, 0], door: -1, port: 0, peers: [], players: move players, pads: Vec.filled(n, (0x8080u32, 0x8080_0000u32, false)), resets: Vec.filled(NP_RING.to_u64(), false), next: 0, told: 0, apart: .None, chats: [], says: [], changed: true, paused: false, hinted: false, waited: 0, seen: [0; 4], kept: [0; 4], pressed: false }
+}
+fn np_nobody() -> NpPlayer { NpPlayer { there: false, name: "", trip: 0, warn: "", paused: false, until: 0, left: NONE, hashes: Vec.filled(NP_RING.to_u64(), (NONE, 0u64)) } }
+fn np_peer(s: i32, number: u32) -> NpPeer {
+    let now = np_now()
+    NpPeer { s, number, into: [], out: [], sent: 0, since: now, heard: now, pinged: 0, trip: 0, ready: false, gone: "" }
+}
+
+/// What the player called `name` has: the game in `c`, from the file `path`, which has been through `load_file` and no
+/// further, and the renderer that has been started for it.
+pub fn np_hello(c: Cpu, path: str, name: str) -> NpHello needs { std.Unsafe, Host, Pool } {
+    NpHello { version: NP_VERSION, id: rt_game_id(c), revision: if has_disc(c) { ld8(host(c, 0x8000_0007)).to_u32() } else { 0 }, disc: np_disc_hash(c, path), gpu: gl_on(c), linux: !std.os.macos(), scale: if gl_on(c) { ld32(get64(c, GL_AT) + GL_SCALE) & 255 } else { 1 }, name: name.clone() }
+}
+
+/// Opens a session on `port` for the game that `hello` tells of, with the settings `set`.
+pub fn np_host(port: u32, move hello: NpHello, move set: NpSet) -> Np needs { Pool } {
+    let s = np_new(true, move hello, move set)
+    s.port = port
+    s.door = pe_listen(port, true)
+    if s.door < 0 { np_over(mut s, "Port $port is in use by another program") }
+    s
+}
+/// Joins the session at `address`, four numbers and maybe a port after a colon.
+pub fn np_join(address: str, move hello: NpHello) -> Np needs { Pool } {
+    let s = np_new(false, move hello, NpSet { clock: 0, delay: 0, reads: false, hle: true, component: false, language: 0, flags: 0, ports: [NP_NOBODY; 4], sram: [], cards: [[], []], codes: [] })
+    let Some(at) = np_address(address) else {
+        np_over(mut s, "\"$address\" is not an address, which is four numbers with dots")
+        return s
+    }
+    s.port = at.1
+    s.peers.push(np_peer(pe_call(0, at.0, at.1), 0))
+    if s.peers[0].s < 0 { np_over(mut s, "There is no network") }
+    s
+}
+pub fn np_address(text: str) -> Option<(u32, u32)> {
+    let parts = text.trim().split(":")
+    let ip = pe_ip(parts[0])
+    let port = if parts.len() == 2 { std.num.parse_u64(parts[1]) ?? 0 } else { NP_PORT.to_u64() }
+    if ip == 0 || parts.len() > 2 || port == 0 || port > 65535 { .None } else { .Some((ip, port.to_u32())) }
+}
+
+fn np_over(mut s: Np, why: str) needs { Pool } {
+    if s.stage == NP_OVER { return }
+    s.stage = NP_OVER
+    s.why = why.clone()
+    s.says.push(why.clone())
+    s.changed = true
+    np_close(mut s)
+}
+/// Ends the session for this player. The others are told by the connection's end.
+pub fn np_close(mut s: Np) needs { Pool } {
+    for k in 0..s.peers.len() {
+        np_flush(mut s.peers[k])
+        pe_shut(s.peers[k].s)
+    }
+    s.peers = []
+    pe_shut(s.door)
+    s.door = -1
+}
+
+// ---- Connections --------------------------------------------------------------------------------------------------
+
+/// Whether `s` can be read (`what` 1) or written (4) now.
+fn np_can(s: i32, what: u8) -> bool needs { Pool } {
+    let v = s.to_u32()
+    let q: [u8; 8] = [(v & 255).to_u8(), (v >> 8 & 255).to_u8(), (v >> 16 & 255).to_u8(), (v >> 24).to_u8(), what, 0, 0, 0]
+    Pool.pe_poll(mut q, 1, 0) > 0
+}
+/// Sends what waits, as far as that goes without waiting.
+fn np_flush(mut p: NpPeer) needs { Pool } {
+    while p.s >= 0 && p.gone == "" && p.sent < p.out.len() && np_can(p.s, 4) {
+        let n = Pool.pe_send(p.s, p.out[p.sent..std.num.min(p.sent + 0x1_0000, p.out.len())], pe_at_once())
+        if n <= 0 {
+            p.gone = "the connection broke"
+            return
+        }
+        p.sent += n.to_u64()
+    }
+    if p.sent == p.out.len() && p.sent != 0 {
+        p.out = []
+        p.sent = 0
+    }
+}
+fn np_tell(mut p: NpPeer, kind: u32, b: [u8]) needs { Pool } {
+    if p.gone != "" { return }
+    if p.out.len() - p.sent > NP_QUEUE {
+        p.gone = "the connection is too slow"
+        return
+    }
+    np_frame(mut p.out, kind, b)
+}
+/// Sends a message to everybody who was let in, but the player with the number `but`.
+fn np_tell_all(mut s: Np, kind: u32, b: [u8], but: u32) needs { Pool } {
+    for k in 0..s.peers.len() { if !s.hosting || s.peers[k].number != 0 && s.peers[k].number != but { np_tell(mut s.peers[k], kind, b) } }
+}
+
+/// Lets in and out what waits, and does what the messages say. Call often: between fields, and while waiting for them.
+pub fn np_pump(mut s: Np) needs { std.Unsafe, Host, Pool } {
+    if s.stage == NP_OVER { return }
+    let now = np_now()
+    if s.stage == NP_CALLING { np_greet(mut s, now) }
+    if s.door >= 0 { np_answer(mut s) }
+    for k in 0..s.peers.len() {
+        if s.stage == NP_CALLING { break }
+        // Enough for a card in a few rounds, and never more than another message's worth in memory.
+        for _ in 0..16u32 {
+            if s.peers[k].gone != "" || s.peers[k].s < 0 || !np_can(s.peers[k].s, 1) { break }
+            if pe_hear(s.peers[k].s, 0x1_0000, 0) is .Some(b) {
+                s.peers[k].heard = now
+                for v in b { s.peers[k].into.push(v) }
+                np_read(mut s, k)
+            } else if s.peers[k].gone == "" { s.peers[k].gone = "the connection ended" }
+            if s.stage == NP_OVER { return }
+        }
+        np_watch(mut s, k, now)
+    }
+    np_tidy(mut s)
+    if s.stage == NP_OVER { return }
+    if s.hosting && s.changed && s.stage <= NP_LOBBY { np_room(mut s) }
+    for k in 0..s.peers.len() { np_flush(mut s.peers[k]) }
+}
+
+/// Goes on with connecting to the host.
+fn np_greet(mut s: Np, now: u64) needs { std.Unsafe, Host, Pool } {
+    let spare = Host.zeroed(16)
+    let how = pe_called(s.peers[0].s, spare)
+    Host.unmap(spare, 16)
+    if how < 0 || now > s.peers[0].since + NP_SILENCE {
+        np_over(mut s, "Nobody answers there. The host has to be waiting, and its port has to be open to you")
+        return
+    }
+    if how == 0 { return }
+    s.stage = NP_LOBBY
+    s.peers[0].heard = now
+    let b = np_hello_put(s.hello)
+    np_tell(mut s.peers[0], NPM_HELLO, b)
+}
+/// Takes new connections. No more than a few can wait without saying who they are.
+fn np_answer(mut s: Np) needs { Pool } {
+    while true {
+        let n = pe_answer(s.door)
+        if n < 0 { return }
+        if s.peers.len() >= 8 { pe_shut(n) } else {
+            Pool.pe_dont_wait(n)
+            s.peers.push(np_peer(n, 0))
+        }
+    }
+}
+/// Asks how long messages take, and gives up on who isn't there any more.
+fn np_watch(mut s: Np, k: u64, now: u64) needs { Pool } {
+    let n = s.peers[k].number
+    if s.hosting && n == 0 {
+        if now > s.peers[k].since + NP_GREET && s.peers[k].gone == "" { s.peers[k].gone = "it said nothing" }
+        return
+    }
+    // A player with a menu open may not answer at all.
+    if s.players[n.to_u64()].paused || s.paused { s.peers[k].heard = now }
+    if now > s.peers[k].heard + NP_SILENCE && s.peers[k].gone == "" { s.peers[k].gone = "nothing was heard for a while" }
+    if now >= s.peers[k].pinged + 500 {
+        s.peers[k].pinged = now
+        let b: Vec<u8> = []
+        np_put(mut b, now & 0xFFFF_FFFF, 4)
+        np_tell(mut s.peers[k], NPM_PING, b)
+    }
+}
+/// Takes out the connections that ended, and with them the players.
+fn np_tidy(mut s: Np) needs { Pool } {
+    let k: u64 = 0
+    while k < s.peers.len() {
+        if s.peers[k].gone == "" {
+            k += 1
+            continue
+        }
+        let n = s.peers[k].number
+        let why = s.peers[k].gone.clone()
+        np_flush_last(mut s.peers[k])
+        pe_shut(s.peers[k].s)
+        let _ = try { s.peers.remove(k)? } catch { _ => return }
+        if !s.hosting {
+            if s.stage < NP_PLAYING {
+                np_over(mut s, "The host is gone: $why")
+                return
+            }
+            for q in 0..4u32 { if q != s.me { np_gone(mut s, q, s.players[q.to_u64()].until) } }
+            s.says.push("The host is gone ($why), so you go on alone")
+            return
+        }
+        if n == 0 { continue }
+        let name = s.players[n.to_u64()].name.clone()
+        s.says.push("$name left: $why")
+        s.changed = true
+        if s.stage <= NP_LOBBY {
+            s.players[n.to_u64()] = np_nobody()
+            continue
+        }
+        let from = s.players[n.to_u64()].until
+        np_gone(mut s, n, from)
+        let b: Vec<u8> = [n.to_u8()]
+        np_put(mut b, from.to_u64(), 4)
+        np_tell_all(mut s, NPM_LEFT, b, n)
+        if s.stage == NP_WAITING { np_go(mut s) }
+    }
+}
+/// A connection that is refused still gets what was said to it.
+fn np_flush_last(mut p: NpPeer) needs { Pool } {
+    let why = p.gone.clone()
+    p.gone = ""
+    np_flush(mut p)
+    p.gone = why
+}
+fn np_gone(mut s: Np, n: u32, from: u32) {
+    if s.players[n.to_u64()].left == NONE { s.players[n.to_u64()].left = from }
+}
+
+// ---- Messages ------------------------------------------------------------------------------------------------------
+
+/// Does what the messages from connection `k` say, as far as they are there.
+fn np_read(mut s: Np, k: u64) needs { Pool } {
+    let b = s.peers[k].into.clone()
+    let at: u64 = 0
+    while s.stage != NP_OVER && s.peers[k].gone == "" {
+        let Some(end) = np_message(b, at) else {
+            s.peers[k].gone = "it sent something that makes no sense"
+            break
+        }
+        if end == 0 { break }
+        let part: Vec<u8> = []
+        for q in at + 4..end { part.push(b[q]) }
+        let ok = if s.hosting { np_from_player(mut s, k, b[at].to_u32(), part) } else { np_from_host(mut s, b[at].to_u32(), part) }
+        if s.stage == NP_OVER { return }
+        if !ok && s.peers[k].gone == "" { s.peers[k].gone = "it sent something that makes no sense" }
+        at = end
+    }
+    let rest: Vec<u8> = []
+    for q in at..b.len() { rest.push(b[q]) }
+    s.peers[k].into = move rest
+}
+
+/// Messages that both sides get.
+fn np_from_any(mut s: Np, k: u64, kind: u32, b: [u8]) -> bool needs { Pool } {
+    match kind {
+        NPM_PING => np_tell(mut s.peers[k], NPM_PONG, b),
+        NPM_PONG => {
+            let r = np_in(b)
+            let took = np_since(np_get32(mut r))
+            if !np_done(r) { return false }
+            let was = s.peers[k].trip
+            let trip = std.num.min(took, 9999)
+            // Follows a slower line at once and a faster one slowly.
+            s.peers[k].trip = if trip >= was || was == 0 { trip } else { (was * 7 + trip) / 8 }
+            let n = s.peers[k].number.to_u64()
+            if s.peers[k].trip != was { s.changed = true }
+            if s.hosting { s.players[n].trip = s.peers[k].trip }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// A message to the host. False if it makes no sense.
+fn np_from_player(mut s: Np, k: u64, kind: u32, b: [u8]) -> bool needs { Pool } {
+    let n = s.peers[k].number
+    if n == 0 { return kind == NPM_HELLO && np_welcome(mut s, k, b) }
+    match kind {
+        NPM_CHAT => {
+            let r = np_in(b)
+            let text = np_get_text(mut r, NP_CHAT)
+            if !np_done(r) { return false }
+            np_chat_from(mut s, n, text)
+        }
+        NPM_READY => {
+            if s.stage < NP_LOADING || s.stage >= NP_PLAYING { return false }
+            s.peers[k].ready = true
+            np_go(mut s)
+        }
+        NPM_STATUS => {
+            if b.len() != 2 { return false }
+            np_status(mut s, n, b[1] != 0)
+            np_tell_all(mut s, NPM_STATUS, [n.to_u8(), b[1] & 1], n)
+        }
+        NPM_INPUT => {
+            let Some(i) = np_input_get(b) else { return false }
+            if i.from != n || !np_input_take(mut s, i) { return false }
+            np_tell_all(mut s, NPM_INPUT, b, n)
+        }
+        _ => return np_from_any(mut s, k, kind, b),
+    }
+    true
+}
+/// Lets a player in, or not.
+fn np_welcome(mut s: Np, k: u64, b: [u8]) -> bool needs { Pool } {
+    let (protocol, hello) = np_hello_get(b)
+    if protocol == 0 { return false }
+    let why = ""
+    if hello is .Some(h) { why = np_unlike(s.hello, h) } else {
+        if protocol == NP_PROTOCOL { return false }
+        why = "The host's version is ${s.hello.version}, and yours is another"
+    }
+    let n: u32 = 0
+    for q in 1..4u32 { if n == 0 && !s.players[q.to_u64()].there { n = q } }
+    if why == "" && n == 0 { why = "There are four players already" }
+    if s.stage != NP_LOBBY { why = "The game has begun already" }
+    if why != "" {
+        let r: Vec<u8> = []
+        np_put_text(mut r, why, 199)
+        np_tell(mut s.peers[k], NPM_REFUSE, r)
+        s.peers[k].gone = "refused"
+        return true
+    }
+    let Some(h) = hello else { return false }
+    s.peers[k].number = n
+    let p = np_nobody()
+    p.there = true
+    p.name = if h.name == "" { "Player ${n + 1}" } else { h.name.clone() }
+    if s.set.reads && (h.linux != s.hello.linux || h.scale != s.hello.scale) { p.warn = "another GPU or resolution" }
+    s.says.push("${p.name} is here")
+    s.players[n.to_u64()] = move p
+    s.changed = true
+    np_tell(mut s.peers[k], NPM_WELCOME, [n.to_u8()])
+    true
+}
+
+/// A message from the host. False if it makes no sense.
+fn np_from_host(mut s: Np, kind: u32, b: [u8]) -> bool needs { Pool } {
+    let r = np_in(b)
+    if s.me == 0 {
+        if kind == NPM_REFUSE {
+            let why = np_get_text(mut r, 199)
+            if !np_done(r) { return false }
+            np_over(mut s, why)
+            return true
+        }
+        if kind != NPM_WELCOME || b.len() != 1 || b[0] == 0 || b[0] > 3 { return false }
+        s.me = b[0].to_u32()
+        return true
+    }
+    match kind {
+        NPM_ROOM => {
+            if s.stage != NP_LOBBY { return false }
+            return np_room_get(mut s, b)
+        }
+        NPM_CHAT => {
+            let n = np_get8(mut r)
+            let text = np_get_text(mut r, NP_CHAT)
+            if !np_done(r) || n > 3 { return false }
+            np_chat_add(mut s, n, text)
+        }
+        NPM_SET => {
+            if s.stage != NP_LOBBY { return false }
+            let Some(q) = np_set_get(b) else { return false }
+            s.set = q.0
+            s.sizes = q.1
+            s.stage = NP_LOADING
+            np_loaded(mut s)
+        }
+        NPM_CARD => {
+            if s.stage != NP_LOADING || !np_card_get(b, s.sizes, mut s.set.cards) { return false }
+            np_loaded(mut s)
+        }
+        NPM_GO => {
+            if s.stage != NP_WAITING { return false }
+            np_play_starts(mut s)
+        }
+        NPM_INPUT => {
+            let Some(i) = np_input_get(b) else { return false }
+            if i.from == s.me { return false }
+            return np_input_take(mut s, i)
+        }
+        NPM_STATUS => {
+            if b.len() != 2 || b[0] > 3 || b[0].to_u32() == s.me { return false }
+            np_status(mut s, b[0].to_u32(), b[1] != 0)
+        }
+        NPM_LEFT => {
+            let n = np_get8(mut r)
+            let from = np_get32(mut r)
+            if !np_done(r) || n == 0 || n > 3 || n == s.me || from != s.players[n.to_u64()].until { return false }
+            np_gone(mut s, n, from)
+            s.says.push("${s.players[n.to_u64()].name} left")
+        }
+        _ => return np_from_any(mut s, 0, kind, b),
+    }
+    true
+}
+
+/// Tells everybody who is there.
+fn np_room(mut s: Np) needs { Pool } {
+    s.changed = false
+    let b: Vec<u8> = [s.set.delay.to_u8()]
+    for p in s.set.ports { b.push(p) }
+    for n in 0..4u64 {
+        b.push(if s.players[n].there { 1 } else { 0 })
+        np_put(mut b, s.players[n].trip.to_u64(), 2)
+        np_put_text(mut b, s.players[n].name, NP_NAME)
+        np_put(mut b, if s.players[n].warn == "" { 0 } else { 1 }, 1)
+    }
+    np_tell_all(mut s, NPM_ROOM, b, 0)
+}
+fn np_room_get(mut s: Np, b: [u8]) -> bool {
+    let r = np_in(b)
+    let delay = np_get8(mut r)
+    let ports: [u8; 4] = [NP_NOBODY; 4]
+    for k in 0..4u64 {
+        ports[k] = np_get8(mut r).to_u8()
+        if ports[k] > 3 && ports[k] != NP_NOBODY { return false }
+    }
+    for n in 0..4u64 {
+        let there = np_get8(mut r) != 0
+        let trip = np_get(mut r, 2).to_u32()
+        let name = np_get_text(mut r, NP_NAME)
+        let warn = np_get8(mut r) != 0
+        if !r.ok { return false }
+        s.players[n].there = there
+        s.players[n].trip = trip
+        s.players[n].name = name
+        s.players[n].warn = if warn { "another GPU or resolution" } else { "" }
+    }
+    if !np_done(r) || delay == 0 || delay > NP_DELAY { return false }
+    s.set.delay = delay
+    s.set.ports = ports
+    s.changed = true
+    true
+}
+
+/// Says something to all players.
+pub fn np_chat(mut s: Np, text: str) needs { Pool } {
+    let t = np_plain(std.bytes.of_str(text.trim()), NP_CHAT)
+    if t == "" || s.stage == NP_OVER || s.stage == NP_CALLING { return }
+    if s.hosting {
+        np_chat_from(mut s, 0, t)
+        return
+    }
+    if s.peers.len() == 0 { return }
+    let b: Vec<u8> = []
+    np_put_text(mut b, t, NP_CHAT)
+    np_tell(mut s.peers[0], NPM_CHAT, b)
+}
+fn np_chat_from(mut s: Np, n: u32, text: str) needs { Pool } {
+    let b: Vec<u8> = [n.to_u8()]
+    np_put_text(mut b, text, NP_CHAT)
+    np_tell_all(mut s, NPM_CHAT, b, 0)
+    np_chat_add(mut s, n, text)
+}
+fn np_chat_add(mut s: Np, n: u32, text: str) {
+    let l = "${s.players[n.to_u64()].name}: $text"
+    if s.chats.len() >= NP_CHATS { let _ = try { s.chats.remove(0)? } catch { _ => "" } }
+    s.chats.push(l.clone())
+    if s.stage >= NP_PLAYING { s.says.push(l) }
+    s.changed = true
+}
+
+// ---- Before the game ------------------------------------------------------------------------------------------------
+
+/// Which player has each port, for the host to say. Someone with several has their first controller on the first.
+pub fn np_give(mut s: Np, port: u32, player: u8) {
+    if !s.hosting || s.stage != NP_LOBBY || port > 3 || player > 3 && player != NP_NOBODY { return }
+    s.set.ports[port.to_u64()] = player
+    s.changed = true
+}
+pub fn np_delay(mut s: Np, fields: u32) {
+    if !s.hosting || s.stage != NP_LOBBY { return }
+    s.set.delay = std.num.clamp(fields, 1, NP_DELAY)
+    s.changed = true
+}
+/// The delay that the line between the players is fast enough for: a field to spare after the way from the player who is
+/// furthest from the host to the next one, and half a field for the host to pass on.
+pub fn np_suggest(s: Np) -> u32 {
+    let far: u32 = 0
+    let next: u32 = 0
+    for p in s.players { if p.there {
+        if p.trip > far {
+            next = far
+            far = p.trip
+        } else if p.trip > next { next = p.trip }
+    } }
+    np_fields_for(far, next)
+}
+fn np_fields_for(far: u32, next: u32) -> u32 { std.num.clamp((far + next) * 500 / 16_683 + 2, 2, NP_DELAY) }
+/// How many players there are.
+pub fn np_count(s: Np) -> u32 {
+    let n: u32 = 0
+    for p in s.players { if p.there && p.left == NONE { n += 1 } }
+    n
+}
+/// The host sends a player away.
+pub fn np_remove(mut s: Np, n: u32) needs { Pool } {
+    if !s.hosting || s.stage != NP_LOBBY && s.stage != NP_PLAYING { return }
+    for k in 0..s.peers.len() { if n != 0 && s.peers[k].number == n {
+        s.peers[k].gone = "sent away by the host"
+    } }
+    np_tidy(mut s)
+}
+
+/// The host starts the game with everybody who is there. `s.set` has to have the cards by now.
+pub fn np_begin(mut s: Np) needs { Pool } {
+    if !s.hosting || s.stage != NP_LOBBY { return }
+    pe_shut(s.door)
+    s.door = -1
+    // Ports of nobody have nothing plugged in.
+    for k in 0..4u64 { if s.set.ports[k] != NP_NOBODY && !s.players[s.set.ports[k].to_u64()].there { s.set.ports[k] = NP_NOBODY } }
+    let b = np_set_put(s.set)
+    let all: Vec<u8> = []
+    np_frame(mut all, NPM_SET, b)
+    for k in 0..2u64 { np_card_put(mut all, k.to_u32(), s.set.cards[k]) }
+    np_room(mut s)
+    for k in 0..s.peers.len() { if s.peers[k].number == 0 { s.peers[k].gone = "it said nothing" } else { for v in all { s.peers[k].out.push(v) } } }
+    s.stage = NP_SETTING
+}
+fn np_loaded(mut s: Np) {
+    if s.set.cards[0].len() == s.sizes[0].to_u64() && s.set.cards[1].len() == s.sizes[1].to_u64() { s.stage = NP_SETTING }
+}
+/// This player's machine is set up.
+pub fn np_ready(mut s: Np) needs { Pool } {
+    if s.stage != NP_SETTING { return }
+    s.stage = NP_WAITING
+    if s.hosting { np_go(mut s) } else { np_tell(mut s.peers[0], NPM_READY, []) }
+}
+/// Starts once all are ready.
+fn np_go(mut s: Np) needs { Pool } {
+    if s.stage != NP_WAITING { return }
+    for p in s.peers { if p.number != 0 && p.gone == "" && !p.ready { return } }
+    np_tell_all(mut s, NPM_GO, [], 0)
+    np_play_starts(mut s)
+}
+/// Nobody's buttons are known for the first fields, so in those nothing is pressed.
+fn np_play_starts(mut s: Np) {
+    s.stage = NP_PLAYING
+    s.told = s.set.delay
+    for k in 0..4u64 { s.players[k].until = std.num.max(s.players[k].until, s.set.delay) }
+    for f in 0..s.set.delay.to_u64() { for k in 0..4u64 { if s.set.ports[k] != NP_NOBODY { s.pads[f * 4 + k].2 = true } } }
+    s.waited = np_now()
+}
+
+// ---- The game ----------------------------------------------------------------------------------------------------------
+
+/// Takes a player's buttons for the next field that they weren't known for. False if they are for another, or for ports
+/// that aren't the player's.
+fn np_input_take(mut s: Np, i: NpInput) -> bool {
+    let n = i.from.to_u64()
+    if s.stage != NP_PLAYING || !s.players[n].there || s.players[n].left != NONE || i.field != s.players[n].until || i.field >= s.next + NP_RING / 2 { return false }
+    for k in 0..4u64 {
+        if (i.mask >> k.to_u32() & 1) == 0 { continue }
+        if s.set.ports[k].to_u32() != i.from { return false }
+        s.pads[(i.field % NP_RING).to_u64() * 4 + k] = (i.pads[k].0, i.pads[k].1, (i.there >> k.to_u32() & 1) != 0)
+    }
+    if i.reset { s.resets[(i.field % NP_RING).to_u64()] = true }
+    s.players[n].until = i.field + 1
+    if i.of != NONE {
+        if i.of > i.field { return false }
+        s.players[n].hashes[(i.of % NP_RING).to_u64()] = (i.of, i.hash)
+        if i.of < s.next { np_compare(mut s, i.of) }
+    }
+    true
+}
+/// Compares the hashes after field `f` of everybody who told theirs.
+fn np_compare(mut s: Np, f: u32) {
+    if s.apart is .Some(_) { return }
+    let own = s.players[s.me.to_u64()].hashes[(f % NP_RING).to_u64()]
+    if own.0 != f { return }
+    for n in 0..4u32 {
+        let h = s.players[n.to_u64()].hashes[(f % NP_RING).to_u64()]
+        if n == s.me || h.0 != f || h.1 == own.1 { continue }
+        s.apart = .Some((f, n))
+        s.says.push("Out of step with ${s.players[n.to_u64()].name} at field $f: from here on you see different games")
+        return
+    }
+}
+fn np_status(mut s: Np, n: u32, paused: bool) {
+    if s.players[n.to_u64()].paused == paused { return }
+    s.players[n.to_u64()].paused = paused
+    s.says.push("${s.players[n.to_u64()].name} ${if paused { "stopped the game for a moment" } else { "goes on" }}")
+    s.changed = true
+}
+/// Tells the others that this player's app stops for a while, or goes on. Nobody can run on without its buttons, so
+/// that is all there is to pausing.
+pub fn np_pause(mut s: Np, on: bool) needs { Pool } {
+    if s.paused == on || s.stage != NP_PLAYING { return }
+    s.paused = on
+    np_tell_all(mut s, NPM_STATUS, [s.me.to_u8(), if on { 1 } else { 0 }], 0)
+    for k in 0..s.peers.len() {
+        np_flush(mut s.peers[k])
+        s.peers[k].heard = np_now()
+    }
+}
+
+/// Call before each field, with this player's controllers in their order, what is plugged in, and whether the console's
+/// button was pressed. True if the field can run, and the machine then has everybody's buttons for it; if not, call it
+/// again soon. Buttons that are pressed and let go of while the game waits still count, in the next field that is sent.
+pub fn np_turn(mut s: Np, c: Cpu, own: [(u32, u32, bool); 4], reset: bool) -> bool needs { std.Unsafe, Host, Pool } {
+    for k in 0..4u64 {
+        let now = own[k].0 & 0x1F7F_0000
+        s.kept[k] |= now & ~s.seen[k]
+        s.seen[k] = now
+    }
+    if reset { s.pressed = true }
+    if s.told == s.next + s.set.delay {
+        let mine: [(u32, u32, bool); 4] = own
+        for k in 0..4u64 { mine[k].0 |= s.kept[k] }
+        np_own(mut s, mine, s.pressed)
+        s.kept = [0; 4]
+        s.pressed = false
+    }
+    np_pump(mut s)
+    let f = s.next
+    for p in s.players { if p.there && f >= p.until && f < p.left { return false } }
+    for k in 0..4u32 {
+        let who = s.set.ports[k.to_u64()]
+        let p = s.pads[(f % NP_RING * 4 + k).to_u64()]
+        let there = who != NP_NOBODY && f < s.players[who.to_u64()].left
+        plug_pad(c, k, there && p.2)
+        if there { set_pad(c, k, p.0, p.1, 0) } else { set_pad(c, k, 0x8080, 0x8080_0000, 0) }
+    }
+    if s.resets[(f % NP_RING).to_u64()] { press_reset(c) }
+    s.resets[(f % NP_RING).to_u64()] = false
+    s.waited = np_now()
+    true
+}
+/// Sends this player's buttons for the field after the delay, with the hash of the last field that ran.
+fn np_own(mut s: Np, own: [(u32, u32, bool); 4], reset: bool) needs { Pool } {
+    let i = NpInput { from: s.me, field: s.told, reset, mask: 0, there: 0, pads: [(0x8080, 0x8080_0000); 4], of: NONE, hash: 0 }
+    let mine: u64 = 0
+    for k in 0..4u64 { if s.set.ports[k].to_u32() == s.me {
+        i.mask |= 1u32 << k.to_u32()
+        i.pads[k] = (own[mine].0, own[mine].1)
+        if own[mine].2 { i.there |= 1u32 << k.to_u32() }
+        mine += 1
+    } }
+    if s.next != 0 {
+        i.of = s.next - 1
+        i.hash = s.players[s.me.to_u64()].hashes[(i.of % NP_RING).to_u64()].1
+    }
+    s.told += 1
+    let b = np_input_put(i)
+    np_tell_all(mut s, NPM_INPUT, b, 0)
+    let _ = np_input_take(mut s, i)
+}
+/// Call after each field.
+pub fn np_ran(mut s: Np, c: Cpu) needs { std.Unsafe } {
+    let f = s.next
+    let h = np_hash(c, f)
+    s.players[s.me.to_u64()].hashes[(f % NP_RING).to_u64()] = (f, h)
+    s.next += 1
+    np_compare(mut s, f)
+    if s.apart is .Some(_) && !s.hinted {
+        s.hinted = true
+        if get(c, NP_WROTE) != 0 && gl_on(c) { s.says.push("The GPU's pictures went into the game's memory ${get(c, NP_WROTE)} times, which may be why: the software renderer has no such trouble") }
+    }
+}
+/// Which of this player's own controllers each port has: 0 to 3, or nothing if it is somebody else's. For rumble.
+pub fn np_port_of(s: Np, port: u32) -> Option<u32> {
+    if s.set.ports[port.to_u64()].to_u32() != s.me { return .None }
+    let n: u32 = 0
+    for k in 0..port { if s.set.ports[k.to_u64()].to_u32() == s.me { n += 1 } }
+    .Some(n)
+}
+/// Waits up to `ms` for something from the others.
+pub fn np_rest(s: Np, ms: i32) needs { Pool } {
+    let q: Vec<u8> = []
+    for p in s.peers { if p.s >= 0 {
+        np_put(mut q, p.s.to_u32().to_u64(), 4)
+        np_put(mut q, 1, 4)
+    } }
+    let n = (q.len() / 8).to_u32()
+    let _ = Pool.pe_poll(mut q, n, ms)
+}
+/// Whom the game waits for, once that takes longer than a moment; "" if for nobody.
+pub fn np_wait_text(s: Np) -> str {
+    if s.stage != NP_PLAYING || np_now() < s.waited + 700 { return "" }
+    let out = ""
+    for p in s.players { if p.there && s.next >= p.until && s.next < p.left { out = "$out${if out == "" { "" } else { ", " }}${p.name}${if p.paused { " (paused)" } else { "" }}" } }
+    if out == "" { "" } else { "Waiting for $out" }
+}

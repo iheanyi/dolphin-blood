@@ -17,7 +17,7 @@ extern void gekko_app(int32_t what, const uint8_t *path, size_t, const uint8_t *
 
 static JavaVM *vm;
 static jobject screen;  // the GameActivity
-static jmethodID m_say, m_rumble, m_want_disc, m_shape;
+static jmethodID m_say, m_rumble, m_want_disc, m_shape, m_page;
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
 static ANativeWindow *window;
@@ -32,6 +32,10 @@ static uint64_t asked, down;
 static int paused, resting;  // resting: the machine was told that it is paused
 static uint8_t keys[256];
 static int next_disc = -1;  // the file of the disc to change to
+// What the player did in netplay, each with a byte 0 at its end. The machine's thread never rests once there was any.
+static char told[4096];
+static size_t told_len;
+static int playing;
 static pthread_t runner;
 static int running;
 
@@ -45,7 +49,7 @@ static JNIEnv *env_here(void) {
 
 uint64_t front_poll(uint64_t out) {
   pthread_mutex_lock(&lock);
-  while (paused && resting && !asked) pthread_cond_wait(&changed, &lock);
+  while (paused && resting && !asked && !playing) pthread_cond_wait(&changed, &lock);
   memcpy((void *)out, pads, sizeof pads);
   for (int k = 0; k < 4; k++) ((uint32_t *)out)[k * 3 + 1] |= tapped[k], tapped[k] = 0;
   memcpy((char *)out + sizeof pads, &down, sizeof down);
@@ -92,6 +96,28 @@ void front_shape(float across) {
   was = across;
   JNIEnv *e = env_here();
   (*e)->CallVoidMethod(e, screen, m_shape, (jfloat)across);
+}
+void front_page(const uint8_t *s, size_t n) {
+  JNIEnv *e = env_here();
+  // Plain characters only, so this is what Java takes for text.
+  char *b = malloc(n + 1);
+  if (!b) return;
+  memcpy(b, s, n);
+  b[n] = 0;
+  jstring t = (*e)->NewStringUTF(e, b);
+  free(b);
+  (*e)->CallVoidMethod(e, screen, m_page, t);
+  (*e)->DeleteLocalRef(e, t);
+}
+int32_t front_net(uint64_t to, uint32_t most) {
+  pthread_mutex_lock(&lock);
+  size_t n = strnlen(told, told_len), all = told_len ? n + 1 : 0;
+  if (n > most) n = most;
+  memcpy((void *)to, told, n);
+  memmove(told, told + all, told_len - all);
+  told_len -= all;
+  pthread_mutex_unlock(&lock);
+  return (int32_t)n;
 }
 static _Thread_local uint8_t *answer;
 static _Thread_local size_t answer_len;
@@ -225,6 +251,7 @@ static void j_start(JNIEnv *e, jobject self, jstring path, jstring saves, jstrin
   m_rumble = (*e)->GetMethodID(e, k, "rumble", "(IZ)V");
   m_want_disc = (*e)->GetMethodID(e, k, "wantDisc", "(I)V");
   m_shape = (*e)->GetMethodID(e, k, "shape", "(F)V");
+  m_page = (*e)->GetMethodID(e, k, "page", "(Ljava/lang/String;)V");
   struct job *j = malloc(sizeof *j);
   *j = (struct job){text(e, path), text(e, saves), text(e, name)};
   pthread_attr_t a;
@@ -277,6 +304,16 @@ static void j_pause(JNIEnv *e, jobject self, jboolean on) {
   pthread_cond_broadcast(&changed);
   pthread_mutex_unlock(&lock);
 }
+static void j_net(JNIEnv *e, jobject self, jstring s) {
+  char *t = text(e, s);
+  size_t n = strlen(t) + 1;
+  pthread_mutex_lock(&lock);
+  if (told_len + n <= sizeof told) memcpy(told + told_len, t, n), told_len += n;
+  playing = 1;
+  pthread_cond_broadcast(&changed);
+  pthread_mutex_unlock(&lock);
+  free(t);
+}
 static void j_key(JNIEnv *e, jobject self, jint scan, jboolean on) { keys[scan & 255] = on; }
 static void j_disc(JNIEnv *e, jobject self, jint fd) {
   pthread_mutex_lock(&lock);
@@ -307,7 +344,8 @@ int32_t front_on_load(uint64_t v) {
   static const JNINativeMethod m[] = {
       {"start", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V", j_start}, {"stop", "()V", j_stop},
       {"surface", "(Landroid/view/Surface;)V", j_surface}, {"resized", "(II)V", j_resized}, {"pad", "(IZII)V", j_pad},
-      {"keys", "(JJ)V", j_keys}, {"pause", "(Z)V", j_pause}, {"disc", "(I)V", j_disc}, {"key", "(IZ)V", j_key}};
+      {"keys", "(JJ)V", j_keys}, {"pause", "(Z)V", j_pause}, {"disc", "(I)V", j_disc}, {"key", "(IZ)V", j_key},
+      {"net", "(Ljava/lang/String;)V", j_net}};
   jclass k = (*e)->FindClass(e, "org/dolphinblood/GameActivity");
   if (!k || (*e)->RegisterNatives(e, k, m, sizeof m / sizeof *m) != 0) return -1;
   static const JNINativeMethod call = {"call", "(ILjava/lang/String;[BI)[B", j_call};

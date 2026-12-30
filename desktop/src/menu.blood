@@ -10,15 +10,16 @@ const APP_ROWS: u64 = 24
 extern service AppSym { @c_symbol("app_on_file") fn on_file() -> std.ffi.CFn<fn(u64, u64, i32)>; }
 
 /// `picks` has room for the file that a dialog answers with: u32 done, then the path from byte 8 on. `small` are files of
-/// small pictures, one for each choice, to show beside them. `closed` once the window was.
-struct Menu { pixels: u64, ren: u64, tex: u64, picks: u64, event: u64, pads: Gamepads, small: Vec<str>, closed: bool }
+/// small pictures, one for each choice, to show beside them. `closed` once the window was, and `net` once the player wants
+/// to play with others. `keyed` counts the --key options that netplay is done with.
+struct Menu { pixels: u64, ren: u64, tex: u64, picks: u64, event: u64, pads: Gamepads, small: Vec<str>, closed: bool, net: bool, keyed: u64 }
 
 fn open_menu(s: Screen) -> Menu needs { std.Unsafe, gekko.Host, Sdl } {
     let pixels = gekko.Host.zeroed((APP_W * APP_H * 4).to_u64())
     let ren = Sdl.SDL_CreateSoftwareRenderer(Sdl.SDL_CreateSurfaceFrom(APP_W, APP_H, RGBA, pixels, APP_W * 4))
     let tex = if s.ren != 0 { Sdl.SDL_CreateTexture(s.ren, RGBA, STREAMING, APP_W, APP_H) } else { 0 }
     let pads = Gamepads { keys: Sdl.SDL_GetKeyboardState(0), pads: [], names: [], ports: [-1; 4], taps: [], mute: [], map: gekko.in_map(["", "", "", ""], ""), was: gekko.InWas { held: 0, waits: 0, spoilt: 0 } }
-    Menu { pixels, ren, tex, picks: gekko.Host.zeroed(0x4000), event: gekko.Host.zeroed(4096), pads, small: [], closed: false }
+    Menu { pixels, ren, tex, picks: gekko.Host.zeroed(0x4000), event: gekko.Host.zeroed(4096), pads, small: [], closed: false, net: false, keyed: 0 }
 }
 
 fn menu_text(m: Menu, x: i32, y: i32, text: str) needs { std.Unsafe, Sdl } {
@@ -167,7 +168,7 @@ fn menu(c: gekko.Cpu, s: Screen, mut m: Menu, o: Options, mut g: gekko.InPlay, m
     } else {
         let at: u64 = 0
         while true {
-            let items = ["Back to the game", "Save a state", "Load a state", "Controls", "Settings", "Cheats", "Change the disc", "Press reset", "Quit"]
+            let items = ["Back to the game", "Save a state", "Load a state", "Controls", "Settings", "Cheats", "Change the disc", "Press reset", "Netplay (the game starts again)", "Quit"]
             let Some(k) = menu_pick(c, s, mut m, o, g.cf, "dolphin-blood", items, at) else { break }
             at = k
             let over = k == 0
@@ -182,6 +183,10 @@ fn menu(c: gekko.Cpu, s: Screen, mut m: Menu, o: Options, mut g: gekko.InPlay, m
                     over = true
                 }
                 8 => {
+                    m.net = true
+                    over = true
+                }
+                9 => {
                     stay = false
                     over = true
                 }

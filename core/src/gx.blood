@@ -226,11 +226,14 @@ pub fn gx_read(c: Cpu, o: u32) -> Option<u32> needs { std.Unsafe, Pool } {
         0x0004 => .Some(0),
         0x0064 => .Some(4),
         0x1010 | 0x1012 | 0x1014 | 0x1016 => {
+            // All of the picture.
+            if np_kept(c) { return .Some(if o == 0x1012 { 639 } else if o == 0x1016 { 527 } else { 0 }) }
             gpu_wait(c)
             if gl_on(c) { gl_ask(c, false) }
             .Some(get(c, G_BBOX + ((o - 0x1010) * 2).to_u64()))
         }
         k if k >= 0x1018 && k <= 0x102E => {
+            if np_kept(c) { return .Some(0) }
             gpu_wait(c)
             if gl_on(c) { gl_ask(c, true) }
             let v = get(c, G_PERF + ((o - 0x1018) / 4 * 4).to_u64()) / 3

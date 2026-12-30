@@ -1,0 +1,293 @@
+/// Netplay, second part: what goes over the line. The protocol is this project's own and has nothing to do with
+/// Dolphin's: the two emulators' timing differs, so their machines could never stay the same.
+///
+/// It runs over TCP, with the host in the middle. A field can't run before everybody's buttons for it are there, so
+/// nothing would be gained by going on without a lost packet; cards have to arrive whole; and only the host needs a
+/// port that others can reach. What UDP would do better, sending the buttons of several fields each time so that a
+/// lost packet costs nothing, shows on bad wireless networks as a short wait.
+///
+/// A message is a byte that says what it is, its length in three bytes, and that many bytes; all numbers have their low
+/// byte first. Nothing that comes in is trusted: every message has a greatest length, `NpIn` never reads past its end,
+/// and one that makes no sense ends the connection. No name of a file is ever sent.
+namespace gekko
+
+pub const NP_PROTOCOL: u32 = 1
+/// Two versions of the emulator are two different machines. The same as in AndroidManifest.xml, which check_np.py looks at.
+pub const NP_VERSION: str = "0.15"
+pub const NP_PORT: u32 = 26403
+const NP_MAGIC: u32 = 0x504E_4244 // "DBNP"
+
+const NPM_HELLO: u32 = 1 // to the host: who wants to join, with what
+const NPM_WELCOME: u32 = 2 // from the host: the player's number
+const NPM_REFUSE: u32 = 3 // from the host: why not
+const NPM_ROOM: u32 = 4 // from the host: the players, the delay
+const NPM_CHAT: u32 = 5
+const NPM_SET: u32 = 6 // from the host: an NpSet without its cards
+const NPM_CARD: u32 = 7 // from the host: some of a card
+const NPM_READY: u32 = 8 // to the host: the machine is set up
+const NPM_GO: u32 = 9 // from the host: so are all
+const NPM_INPUT: u32 = 10 // a player's controllers for a field, passed on by the host
+const NPM_STATUS: u32 = 11 // a player stops for a menu, or goes on; passed on by the host
+const NPM_LEFT: u32 = 12 // from the host: a player is gone from a field on
+const NPM_PING: u32 = 13
+const NPM_PONG: u32 = 14
+const NPM_LAST: u32 = 14
+
+/// The most bytes that each may have.
+const NP_MOST: [u32; 15] = [0, 80, 1, 200, 160, 140, 0xF000, 0x8010, 0, 0, 56, 2, 5, 4, 4]
+const NP_PIECE: u64 = 0x8000 // of a card, in a message
+const NP_NAME: u64 = 16
+const NP_CHAT: u64 = 120
+/// The longest delay. Players can be this far ahead of each other, twice over, so NP_RING has to have room for that.
+pub const NP_DELAY: u32 = 30
+
+/// A message being read. Past its end there are only zeros, and `ok` is false from then on.
+struct NpIn { b: Vec<u8>, at: u64, ok: bool }
+
+fn np_get(mut r: NpIn, n: u64) -> u64 {
+    if !r.ok || n > r.b.len() - r.at {
+        r.ok = false
+        return 0
+    }
+    let v: u64 = 0
+    for k in 0..n { v |= r.b[r.at + k].to_u64() << (k * 8) }
+    r.at += n
+    v
+}
+fn np_get8(mut r: NpIn) -> u32 { np_get(mut r, 1).to_u32() }
+fn np_get32(mut r: NpIn) -> u32 { np_get(mut r, 4).to_u32() }
+/// A text of at most `most` bytes, of which anything but plain characters becomes a question mark.
+fn np_get_text(mut r: NpIn, most: u64) -> str {
+    let n = np_get(mut r, 1)
+    if n > most { r.ok = false }
+    let out: Vec<u8> = []
+    if r.ok && n <= r.b.len() - r.at {
+        for k in 0..n { out.push(r.b[r.at + k]) }
+        r.at += n
+    } else { r.ok = false }
+    np_plain(out, most)
+}
+/// The whole message was read, and there was no less of it.
+fn np_done(r: NpIn) -> bool { r.ok && r.at == r.b.len() }
+
+fn np_plain(b: [u8], most: u64) -> str {
+    let out: Vec<u8> = []
+    for v in b { if out.len() < most { out.push(if v < 32 || v > 126 { 63 } else { v }) } }
+    std.text.from_utf8_lossy(out)
+}
+
+fn np_put(mut out: Vec<u8>, v: u64, n: u32) { for k in 0..n { out.push((v >> (k * 8) & 255).to_u8()) } }
+fn np_put_text(mut out: Vec<u8>, t: str, most: u64) {
+    let b = std.bytes.of_str(np_plain(std.bytes.of_str(t), most))
+    out.push(b.len().to_u8())
+    for v in b { out.push(v) }
+}
+/// Adds a message to what is to be sent.
+fn np_frame(mut out: Vec<u8>, kind: u32, b: [u8]) {
+    np_put(mut out, kind.to_u64() | b.len() << 8, 4)
+    for v in b { out.push(v) }
+}
+
+/// Where the first message in `b`, from `at` on, ends: 0 if it isn't all there, or nothing if it isn't a message.
+fn np_message(b: [u8], at: u64) -> Option<u64> {
+    if b.len() - at < 4 { return .Some(0) }
+    let kind = b[at].to_u64()
+    let n = b[at + 1].to_u64() | b[at + 2].to_u64() << 8 | b[at + 3].to_u64() << 16
+    if kind == 0 || kind > NPM_LAST.to_u64() || n > NP_MOST[kind].to_u64() { return .None }
+    if b.len() - at - 4 < n { .Some(0) } else { .Some(at + 4 + n) }
+}
+
+// ---- What the messages hold -------------------------------------------------------------------------------------
+
+/// What a player has. Everything but the name and `linux` and `scale` has to be the same for all.
+pub struct NpHello { version: str, id: str, revision: u32, disc: u64, gpu: bool, linux: bool, scale: u32, name: str }
+
+fn np_hello_put(h: NpHello) -> Vec<u8> {
+    let b: Vec<u8> = []
+    np_put(mut b, NP_MAGIC.to_u64(), 4)
+    np_put(mut b, NP_PROTOCOL.to_u64(), 2)
+    np_put_text(mut b, h.version, NP_NAME)
+    np_put_text(mut b, h.id, 6)
+    np_put(mut b, h.revision.to_u64(), 1)
+    np_put(mut b, h.disc, 8)
+    np_put(mut b, (if h.gpu { 1u64 } else { 0 }) | (if h.linux { 2 } else { 0 }), 1)
+    np_put(mut b, h.scale.to_u64(), 1)
+    np_put_text(mut b, h.name, NP_NAME)
+    b
+}
+/// The protocol comes first, and with another one nothing after it means anything.
+fn np_hello_get(b: [u8]) -> (u32, Option<NpHello>) {
+    let r = np_in(b)
+    if np_get32(mut r) != NP_MAGIC { return (0, .None) }
+    let protocol = np_get(mut r, 2).to_u32()
+    if !r.ok || protocol != NP_PROTOCOL { return (if r.ok { protocol } else { 0 }, .None) }
+    let version = np_get_text(mut r, NP_NAME)
+    let id = np_get_text(mut r, 6)
+    let revision = np_get8(mut r)
+    let disc = np_get(mut r, 8)
+    let bits = np_get8(mut r)
+    let scale = np_get8(mut r)
+    let name = np_get_text(mut r, NP_NAME)
+    if !np_done(r) { return (protocol, .None) }
+    (protocol, .Some(NpHello { version, id, revision, disc, gpu: (bits & 1) != 0, linux: (bits & 2) != 0, scale, name }))
+}
+fn np_in(b: [u8]) -> NpIn {
+    let own: Vec<u8> = []
+    for v in b { own.push(v) }
+    NpIn { b: move own, at: 0, ok: true }
+}
+/// Why the host `h` can't have the player `p`, or "".
+fn np_unlike(h: NpHello, p: NpHello) -> str {
+    if p.version != h.version { return "The host has version ${h.version} and you have ${p.version}" }
+    if p.id != h.id { return "The host plays another game: ${if h.id == "" { "a program" } else { h.id.clone() }}" }
+    if p.revision != h.revision { return "The host's disc is revision ${h.revision} and yours ${p.revision}" }
+    if p.disc != h.disc { return "The host's copy of the game is not the same as yours" }
+    if p.gpu != h.gpu { return if h.gpu { "The host draws with the GPU: set Drawing to GPU" } else { "The host draws without the GPU: set Drawing to No GPU" } }
+    ""
+}
+
+/// The settings, without the cards but with their sizes.
+fn np_set_put(s: NpSet) -> Vec<u8> {
+    let b: Vec<u8> = []
+    np_put(mut b, s.clock.to_u64(), 4)
+    np_put(mut b, s.delay.to_u64(), 1)
+    np_put(mut b, (if s.reads { 1u64 } else { 0 }) | (if s.hle { 2 } else { 0 }) | (if s.component { 4 } else { 0 }), 1)
+    np_put(mut b, s.language.to_u64(), 1)
+    np_put(mut b, s.flags.to_u64(), 2)
+    for p in s.ports { b.push(p) }
+    np_put(mut b, s.sram.len(), 1)
+    for v in s.sram { b.push(v) }
+    for k in 0..2u64 { np_put(mut b, s.cards[k].len(), 4) }
+    np_put(mut b, s.codes.len(), 2)
+    for x in s.codes {
+        np_put(mut b, (if x.gecko { 1u64 } else { 0 }) | (if x.patch { 2 } else { 0 }), 1)
+        np_put_text(mut b, x.name, 40)
+        np_put(mut b, x.lines.len(), 2)
+        for l in x.lines { np_put(mut b, l.0.to_u64() | l.1.to_u64() << 32, 8) }
+    }
+    b
+}
+/// The settings, and the sizes of the cards to come. Nothing if any of it can't be.
+fn np_set_get(b: [u8]) -> Option<(NpSet, [u32; 2])> {
+    let r = np_in(b)
+    let clock = np_get32(mut r)
+    let delay = np_get8(mut r)
+    let bits = np_get8(mut r)
+    let language = np_get8(mut r)
+    let flags = np_get(mut r, 2).to_u32()
+    let ports: [u8; 4] = [NP_NOBODY; 4]
+    for k in 0..4u64 {
+        ports[k] = np_get8(mut r).to_u8()
+        if ports[k] >= 4 && ports[k] != NP_NOBODY { return .None }
+    }
+    let sram: Vec<u8> = []
+    let n = np_get(mut r, 1)
+    if n != 0 && n != SRAM_LEN { return .None }
+    for _ in 0..n { sram.push(np_get8(mut r).to_u8()) }
+    let sizes: [u32; 2] = [0; 2]
+    for k in 0..2u64 {
+        sizes[k] = np_get32(mut r)
+        if sizes[k] != 0 && !app_card_size(sizes[k].to_u64()) { return .None }
+    }
+    let codes: Vec<RtCheat> = []
+    let count = np_get(mut r, 2)
+    let left = NP_LINES
+    if count > NP_CODES { return .None }
+    for _ in 0..count {
+        let kind = np_get8(mut r)
+        let name = np_get_text(mut r, 40)
+        let lines = np_get(mut r, 2)
+        if !r.ok || lines > left { return .None }
+        left -= lines
+        let all: Vec<(u32, u32)> = []
+        for _ in 0..lines {
+            let a = np_get32(mut r)
+            all.push((a, np_get32(mut r)))
+        }
+        codes.push(RtCheat { name, gecko: (kind & 1) != 0, patch: (kind & 2) != 0, on: true, lines: move all })
+    }
+    if !np_done(r) || delay == 0 || delay > NP_DELAY || language > 5 || flags >> NP_FLAGS.len().to_u32() != 0 || bits > 7 { return .None }
+    .Some((NpSet { clock, delay, reads: (bits & 1) != 0, hle: (bits & 2) != 0, component: (bits & 4) != 0, language, flags, ports, sram: move sram, cards: [[], []], codes: move codes }, sizes))
+}
+pub const NP_NOBODY: u8 = 255
+
+/// Adds a card as messages: a stretch of one value as that, anything else as it is.
+fn np_card_put(mut out: Vec<u8>, slot: u32, card: [u8]) {
+    let at: u64 = 0
+    while at < card.len() {
+        let same = at + 1
+        while same < card.len() && card[same] == card[at] { same += 1 }
+        let b: Vec<u8> = []
+        np_put(mut b, slot.to_u64(), 1)
+        np_put(mut b, at, 4)
+        if same - at >= 64 {
+            np_put(mut b, 1, 1)
+            np_put(mut b, same - at, 4)
+            b.push(card[at])
+            at = same
+        } else {
+            // Up to where the next long stretch begins.
+            np_put(mut b, 0, 1)
+            let end = at
+            let run: u64 = 0
+            while end < card.len() && end - at < NP_PIECE && run < 64 {
+                run = if end > at && card[end] == card[end - 1] { run + 1 } else { 1 }
+                end += 1
+            }
+            if run == 64 { end -= 64 }
+            for k in at..end { b.push(card[k]) }
+            at = end
+        }
+        np_frame(mut out, NPM_CARD, b)
+    }
+}
+/// Takes such a message. The pieces have to come in order: `sizes` says how long the cards get. False if it is wrong.
+fn np_card_get(b: [u8], sizes: [u32; 2], mut cards: Vec<Vec<u8>>) -> bool {
+    let r = np_in(b)
+    let slot = np_get(mut r, 1)
+    let at = np_get(mut r, 4)
+    let kind = np_get8(mut r)
+    if !r.ok || slot > 1 || kind > 1 || at != cards[slot].len() { return false }
+    let room = sizes[slot].to_u64() - at
+    if kind == 1 {
+        let n = np_get(mut r, 4)
+        let v = np_get8(mut r).to_u8()
+        if !np_done(r) || n == 0 || n > room { return false }
+        for _ in 0..n { cards[slot].push(v) }
+        return true
+    }
+    let n = r.b.len() - r.at
+    if n == 0 || n > room { return false }
+    for k in r.at..r.b.len() { cards[slot].push(r.b[k]) }
+    true
+}
+
+/// A player's controllers for field `field`: `mask` has the ports, `there` those with something plugged in, `pads` their
+/// buttons. `reset` presses the console's button. `hash` is the player's machine after field `of`, if that isn't NONE.
+struct NpInput { from: u32, field: u32, reset: bool, mask: u32, there: u32, pads: [(u32, u32); 4], of: u32, hash: u64 }
+
+fn np_input_put(i: NpInput) -> Vec<u8> {
+    let b: Vec<u8> = []
+    np_put(mut b, i.from.to_u64() | (if i.reset { 0x80 } else { 0 }), 1)
+    np_put(mut b, i.field.to_u64(), 4)
+    np_put(mut b, (i.mask | i.there << 4).to_u64(), 1)
+    for k in 0..4u32 { if (i.mask >> k & 1) != 0 { np_put(mut b, i.pads[k].0.to_u64() | i.pads[k].1.to_u64() << 32, 8) } }
+    np_put(mut b, i.of.to_u64(), 4)
+    np_put(mut b, i.hash, 8)
+    b
+}
+fn np_input_get(b: [u8]) -> Option<NpInput> {
+    let r = np_in(b)
+    let from = np_get8(mut r)
+    let field = np_get32(mut r)
+    let mask = np_get8(mut r)
+    let pads: [(u32, u32); 4] = [(0x8080, 0x8080_0000); 4]
+    for k in 0..4u64 { if (mask >> k.to_u32() & 1) != 0 {
+        let hi = np_get32(mut r)
+        pads[k] = (hi, np_get32(mut r))
+    } }
+    let of = np_get32(mut r)
+    let hash = np_get(mut r, 8)
+    if !np_done(r) || (from & 0x7F) > 3 || (mask >> 4 & ~mask) != 0 { return .None }
+    .Some(NpInput { from: from & 3, field, reset: (from & 0x80) != 0, mask: mask & 15, there: mask >> 4, pads, of, hash })
+}

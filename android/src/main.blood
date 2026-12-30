@@ -26,6 +26,9 @@ extern service Front {
     fn keys() -> u64 = "front_keys";
     /// Has the microphone on at `rate`, or off if that is 0, and gives up to `most` new samples.
     fn listen(rate: u32, to: u64, most: u32) -> u32 = "front_listen";
+    /// The next thing the player did in netplay, of up to `most` bytes, and how many it has; or shows a page. See net.blood.
+    fn net(to: u64, most: u32) -> i32 = "front_net";
+    fn page(text: [u8]) = "front_page";
 }
 
 @export("JNI_OnLoad") pub fn loaded(vm: u64, reserved: u64) -> i32 { provide { Front } { Front.on_load(vm) } }
@@ -88,13 +91,16 @@ fn game_text(path: str) -> str needs { std.Unsafe, gekko.Host } {
 
 fn play(path: str, saves: str, name: str) -> i32 needs { std.Unsafe, gekko.Host, gekko.Code, gekko.Sym, gekko.Pool, gekko.PoolSym, Front, AuDevice, AuSym } {
     let cf = gekko.in_open(saves, "", "")
+    let pads = gekko.Host.zeroed(4096)
+    let playing = net_told(pads) == "start"
     let j = try {
-        let c = gekko.power_on(gekko.in_number(cf, "Core.FallbackRegion") == 2)?
+        let c = gekko.power_on(!playing && gekko.in_number(cf, "Core.FallbackRegion") == 2)?
+        if playing { gekko.np_before(c) }
         gekko.load_file(c, path)?
         let _ = gekko.Host.make_dir(std.bytes.of_str(saves))
         // The menus ask about the game by its file of codes, so they are told the rest here.
         let _ = gekko.Host.file_write(std.bytes.of_str("$saves/playing"), std.bytes.of_str("${gekko.rt_game_id(c)}${gekko.ld8(gekko.host(c, 0x8000_0007))}"))
-        if gekko.has_disc(c) { gekko.pg_user(c, std.text.from_utf8_lossy(gekko.read_file("$saves/${gekko.rt_game_id(c)}.ini"))) }
+        if gekko.has_disc(c) && !playing { gekko.pg_user(c, std.text.from_utf8_lossy(gekko.read_file("$saves/${gekko.rt_game_id(c)}.ini"))) }
         gekko.Jit.new(c)?
     } catch {
         e => {
@@ -103,12 +109,16 @@ fn play(path: str, saves: str, name: str) -> i32 needs { std.Unsafe, gekko.Host,
         }
     }
     let c = j.machine()
-    gekko.load_sram(c, gekko.read_file("$saves/sram.raw"))
     let id = gekko.rt_game_id(c)
     cf = gekko.in_open(saves, id, "")
-    gekko.in_apply(c, cf)
     let g = gekko.in_play(c, cf, name)
-    let lost = gekko.pe_start(c, saves)
+    let lost = ""
+    if !playing {
+        // With netplay all of this is for the host to say.
+        gekko.load_sram(c, gekko.read_file("$saves/sram.raw"))
+        gekko.in_apply(c, cf)
+        lost = gekko.pe_start(c, saves)
+    }
     if lost != "" { Front.say(std.bytes.of_str("Could not use this: $lost")) }
     // Only discs have codes to name the file by.
     let codes = "$saves/$id.ini"
@@ -121,7 +131,7 @@ fn play(path: str, saves: str, name: str) -> i32 needs { std.Unsafe, gekko.Host,
         let _ = gekko.Host.make_dir(std.bytes.of_str(programs))
         let scale = gekko.in_number(cf, "Video_Settings.InternalResolution").to_u32()
         let vulkan = gekko.in_text(cf, "Core.GFXBackend") == "Vulkan"
-        let mode: u32 = (if renderer == "exact" { 0u32 } else { 6 }) | (if vulkan { 8 } else { 0 }) | (if gekko.in_on(cf, "App.CpuVertices") { 32 } else { 0 }) | gekko.gl_first(cf)
+        let mode: u32 = (if renderer == "exact" && !playing { 0u32 } else { 6 }) | (if vulkan { 8 } else { 0 }) | (if gekko.in_on(cf, "App.CpuVertices") { 32 } else { 0 }) | gekko.gl_first(cf)
         let ready = gekko.gl_start(c, 0, scale, mode, std.bytes.of_str(programs))
         if !ready && vulkan && gekko.gl_start(c, 0, scale, mode & ~8u32, std.bytes.of_str(programs)) {
             Front.say(std.bytes.of_str("This device's Vulkan can't be used, so drawing with OpenGL"))
@@ -131,13 +141,26 @@ fn play(path: str, saves: str, name: str) -> i32 needs { std.Unsafe, gekko.Host,
     gekko.gl_folders(c, "$saves/Load/Textures", "$saves/Dump/Textures", name)
     gekko.gl_apply(c, cf)
     if !gekko.gl_alone(c) { gekko.gpu_threads(c, 0) }
-    let pads = gekko.Host.zeroed(4096)
     let sound = au_begin()
     gekko.au_apply(sound.mixer, g.cf)
     let skipped: u32 = 0
     // The loading screen, as on the desktop: the machine starts under it and waits once it has a picture.
-    gekko.in_resume(mut g, c)
-    let cover = if gekko.gl_alone(c) { gekko.splash_open() } else { 0 }
+    let page = NetPage { shown: "", open: true }
+    let net: Vec<gekko.NpUi> = []
+    let waits = ""
+    if playing {
+        net = [gekko.np_ui(c, cf, path, if gekko.has_disc(c) { std.text.from_utf8_lossy(gekko.read_file(codes)) } else { "" }, "")]
+        let _ = gekko.in_told(mut g.cf.run, "App.Speed=100")
+        if !net_begin(mut page, mut net[0], c, mut sound, pads) {
+            gekko.np_ui_close(mut net[0])
+            net_end(c, mut sound)
+            return 0
+        }
+        if net[0].codes is .Some(x) { cheats = x.clone() }
+        // It translates for the settings that are the machine's now.
+        j = gekko.Jit.new(c) catch { _ => return 1 }
+    } else { gekko.in_resume(mut g, c) }
+    let cover = if gekko.gl_alone(c) && !playing { gekko.splash_open() } else { 0 }
     let from = gekko.Host.millis()
     let ready = false
     let left: u32 = 20
@@ -168,15 +191,24 @@ fn play(path: str, saves: str, name: str) -> i32 needs { std.Unsafe, gekko.Host,
         early = 0
         if (ask & gekko.IN_ASK_QUIT) != 0 { break }
         if (ask & gekko.IN_ASK_SETTINGS) != 0 {
-            g.cf = gekko.in_open(saves, id, "")
+            g.cf = gekko.in_open(saves, id, if playing { g.cf.run.clone() } else { "" })
             gekko.gl_apply(c, g.cf)
             gekko.au_apply(sound.mixer, g.cf)
+        }
+        if playing {
+            if net[0].go == gekko.NP_UI_LEAVE { break }
+            if !net_turn(mut page, mut net[0], c, ask, pads, mut waits) {
+                if (ask & gekko.IN_ASK_WAIT) == 0 { gekko.au_set(sound.mixer, gekko.AU_RUNNING, if waits == "" { 1 } else { 0 }) }
+                continue
+            }
+            // No states, other speeds or discs: only what everybody's machine does.
+            ask = 0
         }
         // States have a picture, which is drawn where the window is.
         let drawn = gekko.gl_alone(c) && (ask & ~gekko.IN_ASK_WAIT) != 0
         let window = if drawn { Front.window() } else { 0 }
         if drawn { gekko.gl_to_window(c, window) }
-        gekko.in_play_keys(mut g, c, ask, gekko.ld64(pads + 48))
+        if !playing { gekko.in_play_keys(mut g, c, ask, gekko.ld64(pads + 48)) }
         if drawn {
             // Vulkan let go of the window for that; and the player sees what was loaded, menu or not.
             gekko.gl_to_window(c, window)
@@ -198,20 +230,23 @@ fn play(path: str, saves: str, name: str) -> i32 needs { std.Unsafe, gekko.Host,
             let _ = Front.pace(16_666_667)
             continue
         }
-        for k in 0..4u32 {
+        if !playing { for k in 0..4u32 {
             let p = pads + k.to_u64() * 12
             gekko.plug_pad(c, k, gekko.ld32(p) != 0)
             gekko.set_pad(c, k, gekko.ld32(p + 4), gekko.ld32(p + 8), 0)
             Front.rumble(k, if gekko.rumbling(c, k) { 1 } else { 0 })
+        } }
+        if !playing {
+            plugged(c, pads + 0x100)
+            gekko.in_play_mic(c, gekko.ld64(pads + 48))
         }
-        plugged(c, pads + 0x100)
-        gekko.in_play_mic(c, gekko.ld64(pads + 48))
         let lost = gekko.app_cheats_run(c, mut cheats)
         if lost != "" { Front.say(std.bytes.of_str("The cheat \"$lost\" uses something that isn't supported, so it is off")) }
         gekko.run_jit(mut j, gekko.get(c, gekko.H_FRAMES) + 1)
         gekko.log_field(c)
+        if playing { gekko.np_ran(mut net[0].net[0], c) }
         unsaved(gekko.pe_cards_sync(c))
-        if gekko.app_disc_due(c, mut wait) { Front.want_disc(gekko.app_disc_number(c)) }
+        if gekko.app_disc_due(c, mut wait) { if playing { Front.say(std.bytes.of_str("The game asks for another disc, which netplay can't change")) } else { Front.want_disc(gekko.app_disc_number(c)) } }
         au_play(mut sound, c)
         Front.shape(gekko.gl_shape(c))
         // Pacing says when the machine is behind; a few pictures are then not shown.
@@ -230,6 +265,11 @@ fn play(path: str, saves: str, name: str) -> i32 needs { std.Unsafe, gekko.Host,
         let (at, w, h, stride) = gekko.display(c)
         if w != 0 && h != 0 && at + stride * h <= gekko.RAM_SIZE { Front.present(gekko.host(c, at), w, h, stride) }
     }
+    if playing {
+        gekko.np_ui_close(mut net[0])
+        net_end(c, mut sound)
+        return 0
+    }
     if gekko.gl_alone(c) { gekko.gl_to_window(c, Front.window()) }
     gekko.in_leave(mut g, c)
     gekko.ub_stop(c)
@@ -240,6 +280,13 @@ fn play(path: str, saves: str, name: str) -> i32 needs { std.Unsafe, gekko.Host,
     if sound.stream != 0 { let _ = AuDevice.close(sound.stream) }
     let _ = gekko.vk_close(c)
     0
+}
+/// The end of netplay, which leaves nothing to be saved. Java closes the game if it wasn't Java that did.
+fn net_end(c: gekko.Cpu, mut sound: AuOut) needs { std.Unsafe, gekko.Host, gekko.Pool, Front, AuDevice } {
+    gekko.ub_stop(c)
+    if sound.stream != 0 { let _ = AuDevice.close(sound.stream) }
+    let _ = gekko.vk_close(c)
+    Front.page(std.bytes.of_str("leave"))
 }
 /// Has the hardware renderer draw to the window until `window_done`.
 fn to_window(c: gekko.Cpu) needs { std.Unsafe, gekko.Pool, Front } {

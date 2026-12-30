@@ -7,7 +7,7 @@ first of runs whose samples were compared with Dolphin's, the second only to not
 import collections, gzip, hashlib, os, random, re, struct, subprocess, sys, tempfile, zlib
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, here)
-import check_db, check_pe, mkwia, speakers
+import check_db, check_np, check_pe, mkwia, speakers
 gekko = os.path.join(here, '..', 'out', 'gekko')
 # Sample programs of devkitPro and others, which aren't in the repository.
 samples = [n + '.dol' for n in ('snd_mp3player', 'snd_oggplayer', 'snd_modplay', 'acube', 'lesson06', 'texturetest', 'triangle', 'gxSprites')]
@@ -168,6 +168,7 @@ report('save in and out of a card', back == gci and 'could not add' not in first
 
 check_pe.check(gekko, here, tmp, run, ref, bench, compare, report)
 check_db.check(gekko, here, tmp, report)
+check_np.check(gekko, here, tmp, report)
 
 # What the apps know of a game before it runs: its code, disc number and title, whatever the image's format.
 def gcz(b, size=0x4000):
@@ -196,7 +197,7 @@ files = sorted(os.listdir(out))
 report('saves in and out of the Mac app', move.count('added') == 2 and 'already' in move and 'not a .gci' in move and files == ['GPXJ01-a save-2.gci', 'GZZE01-a save-1.gci']
        and same(open(os.path.join(out, files[1]), 'rb').read(), gci) and same(open(os.path.join(out, files[0]), 'rb').read(), open(japan, 'rb').read())
        and sorted(f for f in os.listdir(cards_dir) if 'card' in f) == ['card-a.jp.59.raw', 'card-a.raw'], str(files))
-t = subprocess.run(['blood', 'test', 'core/src/app_tests.blood', 'core/src/input_tests.blood'], cwd=os.path.join(here, '..'), capture_output=True, text=True, env={**os.environ, 'PATH': os.path.expanduser('~/.blood/bin') + ':' + os.environ['PATH']})
+t = subprocess.run(['blood', 'test', 'core/src/app_tests.blood', 'core/src/input_tests.blood', 'core/src/np_tests.blood'], cwd=os.path.join(here, '..'), capture_output=True, text=True, env={**os.environ, 'PATH': os.path.expanduser('~/.blood/bin') + ':' + os.environ['PATH']})
 report('lists of cheats and games, settings, controls and slots', t.returncode == 0, (t.stdout + t.stderr).strip().splitlines()[-1][:120])
 # Dead zones, gates, calibration and thresholds against Dolphin's own code: see padref.sh. A diagonal exactly between two
 # bytes may come out as the other one, because of the last bit of a sine.

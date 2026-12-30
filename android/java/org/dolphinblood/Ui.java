@@ -17,7 +17,7 @@ import java.io.InputStream;
 
 /** Working the app with a gamepad: showing what it is on, which the system's themes hardly do, and its buttons. */
 class Ui {
-    private static Drawable mark(Context c) {
+    static Drawable mark(Context c) {
         GradientDrawable g = new GradientDrawable();
         g.setColor(0x40E04040);
         g.setStroke(Math.round(3 * c.getResources().getDisplayMetrics().density), 0xFFE04040);

@@ -1,0 +1,267 @@
+namespace gekko
+
+fn npt_hello(name: str) -> NpHello { NpHello { version: "1", id: "GALE01", revision: 2, disc: 77, gpu: true, linux: false, scale: 2, name: name.clone() } }
+@overflow(wrap)
+fn npt_roll(mut seed: u64, n: u64) -> u64 {
+    seed = seed * 6364136223846793005 + 1442695040888963407
+    (seed >> 33) % n
+}
+/// A card with some of everything: long stretches, noise, and stretches just too short to count.
+fn npt_card(mut seed: u64, size: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    while out.len() < size {
+        let n = [70u64, 63, 64, 1, 40000, 3000][npt_roll(mut seed, 6)]
+        let v = npt_roll(mut seed, 256).to_u8()
+        let noise = npt_roll(mut seed, 2) == 0
+        for _ in 0..std.num.min(n, size - out.len()) { out.push(if noise { npt_roll(mut seed, 256).to_u8() } else { v }) }
+    }
+    out
+}
+fn npt_set(mut seed: u64) -> NpSet {
+    let sram: Vec<u8> = []
+    for k in 0..SRAM_LEN { sram.push(k.to_u8()) }
+    let codes: Vec<RtCheat> = [RtCheat { name: "One", gecko: true, patch: false, on: true, lines: [(1, 2), (0xFFFF_FFFF, 4)] }, RtCheat { name: "Two", gecko: false, patch: true, on: true, lines: [] }]
+    NpSet { clock: 5, delay: 3, reads: false, hle: true, component: false, language: 1, flags: 0x7F, ports: [0, 1, 2, 0], sram: move sram, cards: [npt_card(mut seed, 0x8_0000), []], codes: move codes }
+}
+/// Hands over what two ends have for each other; `line` is the host's connection to that player.
+fn npt_carry(mut h: Np, line: u64, mut p: Np) needs { std.Unsafe, Host, Pool } {
+    for _ in 0..4u32 {
+        if line < h.peers.len() && p.peers.len() != 0 {
+            for v in h.peers[line].out { p.peers[0].into.push(v) }
+            h.peers[line].out = []
+            np_read(mut p, 0)
+        }
+        if line < h.peers.len() && p.peers.len() != 0 {
+            for v in p.peers[0].out { h.peers[line].into.push(v) }
+            p.peers[0].out = []
+            np_read(mut h, line)
+        }
+        np_pump(mut h)
+        np_pump(mut p)
+    }
+}
+fn npt_joiner(name: str) -> Np needs { Pool } {
+    let p = np_new(false, npt_hello(name), NpSet { clock: 0, delay: 0, reads: false, hle: true, component: false, language: 0, flags: 0, ports: [NP_NOBODY; 4], sram: [], cards: [[], []], codes: [] })
+    p.peers.push(np_peer(-1, 0))
+    p.stage = NP_LOBBY
+    let b = np_hello_put(p.hello)
+    np_tell(mut p.peers[0], NPM_HELLO, b)
+    p
+}
+
+test "netplay messages come out as they went in" {
+    let seed: u64 = 1
+    let h = npt_hello("Ada")
+    assert np_hello_get(np_hello_put(h)).1 is .Some(g) && g.name == "Ada" && g.disc == 77 && g.gpu && !g.linux && g.scale == 2 && g.id == "GALE01"
+    let s = npt_set(mut seed)
+    let Some(q) = np_set_get(np_set_put(s)) else { assert false }
+    assert q.0.clock == 5 && q.0.delay == 3 && q.0.flags == 0x7F && q.0.hle && q.0.language == 1 && q.0.ports[2] == 2
+    assert q.0.sram == s.sram && q.1[0] == 0x8_0000 && q.1[1] == 0
+    assert q.0.codes.len() == 2 && q.0.codes[0].name == "One" && q.0.codes[0].gecko && q.0.codes[0].lines[1].0 == 0xFFFF_FFFF && q.0.codes[1].patch
+    let i = NpInput { from: 2, field: 1000, reset: true, mask: 5, there: 4, pads: [(1, 2), (0x8080, 0x8080_0000), (3, 0xFFFF_FFFF), (0x8080, 0x8080_0000)], of: 990, hash: 0xFEDC_BA98_7654_3210 }
+    let Some(j) = np_input_get(np_input_put(i)) else { assert false }
+    assert j.from == 2 && j.field == 1000 && j.reset && j.mask == 5 && j.there == 4 && j.pads[0].1 == 2 && j.pads[2].1 == 0xFFFF_FFFF && j.of == 990 && j.hash == i.hash
+}
+
+test "a name can't bring anything but plain characters" {
+    assert np_plain([65, 10, 27, 200, 66], 16) == "A???B"
+    assert np_plain([65, 66, 67], 2) == "AB"
+}
+
+test "addresses" {
+    assert np_address("192.168.1.20") is .Some(a) && a.0 == 0xC0A8_0114 && a.1 == NP_PORT
+    assert np_address(" 10.0.0.1:99 ") is .Some(a) && a.1 == 99
+    for wrong in ["", "10.0.0", "10.0.0.256", "a.b.c.d", "1.2.3.4:0", "1.2.3.4:70000", "1.2.3.4:5:6"] { assert np_address(wrong) is .None }
+}
+
+test "the delay follows the line" {
+    assert np_fields_for(0, 0) == 2
+    assert np_fields_for(40, 0) == 3
+    assert np_fields_for(100, 60) == 6
+    assert np_fields_for(9999, 9999) == NP_DELAY
+}
+
+test "a session from joining to leaving" {
+    provide { std.Unsafe } { provide { Host, Pool } {
+        let seed: u64 = 7
+        let h = np_new(true, npt_hello("Host"), npt_set(mut seed))
+        let a = npt_joiner("Ada")
+        let b = npt_joiner("Bob")
+        h.peers.push(np_peer(-1, 0))
+        h.peers.push(np_peer(-1, 0))
+        npt_carry(mut h, 0, mut a)
+        npt_carry(mut h, 1, mut b)
+        npt_carry(mut h, 0, mut a)
+        assert a.me == 1 && b.me == 2 && np_count(h) == 3 && np_count(a) == 3 && a.players[2].name == "Bob"
+        np_chat(mut a, "hello")
+        for _ in 0..2u32 {
+            npt_carry(mut h, 0, mut a)
+            npt_carry(mut h, 1, mut b)
+        }
+        assert h.chats.len() == 1 && a.chats.len() == 1 && b.chats[0] == "Ada: hello"
+        np_begin(mut h)
+        npt_carry(mut h, 0, mut a)
+        npt_carry(mut h, 1, mut b)
+        assert a.stage == NP_SETTING && b.stage == NP_SETTING && a.set.cards[0] == h.set.cards[0] && b.set.cards[0] == h.set.cards[0]
+        np_ready(mut h)
+        np_ready(mut a)
+        npt_carry(mut h, 0, mut a)
+        assert h.stage == NP_WAITING && a.stage == NP_WAITING
+        np_ready(mut b)
+        for _ in 0..2u32 {
+            npt_carry(mut h, 1, mut b)
+            npt_carry(mut h, 0, mut a)
+        }
+        assert h.stage == NP_PLAYING && a.stage == NP_PLAYING && b.stage == NP_PLAYING && a.players[2].until == 3
+        // The host has ports 1 and 4, Ada the second, Bob the third.
+        np_own(mut h, [(1, 1, true), (2, 2, true), (0, 0, false), (0, 0, false)], false)
+        np_own(mut a, [(3, 3, true), (0, 0, true), (0, 0, false), (0, 0, false)], true)
+        np_own(mut b, [(4, 4, false), (0, 0, true), (0, 0, false), (0, 0, false)], false)
+        for _ in 0..2u32 {
+            npt_carry(mut h, 0, mut a)
+            npt_carry(mut h, 1, mut b)
+        }
+        for s in [h.pads.clone(), a.pads.clone(), b.pads.clone()] { assert s[12].0 == 1 && s[13].0 == 3 && s[14].0 == 4 && s[15].0 == 2 && s[12].2 && !s[14].2 }
+        assert h.resets[3] && a.resets[3] && b.resets[3] && b.players[1].until == 4
+        // Ada's machine is another one after field 1.
+        for q in 0..3u32 { for f in 0..2u32 {
+            let v = if q == 1 && f == 1 { 9u64 } else { f.to_u64() }
+            match q { 0 => h.players[0].hashes[f.to_u64()] = (f, v), 1 => a.players[1].hashes[f.to_u64()] = (f, v), _ => b.players[2].hashes[f.to_u64()] = (f, v) }
+        } }
+        for f in 1..3u32 {
+            h.next = f
+            a.next = f
+            b.next = f
+            np_own(mut h, [(0, 0, true); 4], false)
+            np_own(mut a, [(0, 0, true); 4], false)
+            np_own(mut b, [(0, 0, true); 4], false)
+            for _ in 0..2u32 {
+                npt_carry(mut h, 0, mut a)
+                npt_carry(mut h, 1, mut b)
+            }
+            assert (h.apart is .Some(_)) == (f == 2)
+        }
+        assert h.apart is .Some(x) && x.0 == 1 && x.1 == 1
+        assert a.apart is .Some(y) && y.0 == 1 && y.1 == 0
+        assert b.apart is .Some(z) && z.0 == 1 && z.1 == 1
+        // Ada leaves; her port is empty from the first field that nobody has her buttons for.
+        h.peers[0].gone = "test"
+        npt_carry(mut h, 0, mut b)
+        assert h.peers.len() == 1 && h.players[1].left == 6 && b.players[1].left == 6 && np_count(b) == 2
+        // The host does, too.
+        b.peers[0].gone = "test"
+        np_pump(mut b)
+        assert b.stage == NP_PLAYING && np_count(b) == 1
+    } }
+}
+
+test "who doesn't fit is told why" {
+    let h = npt_hello("x")
+    for k in 0..6u32 {
+        let p = npt_hello("y")
+        match k {
+            0 => p.version = "2",
+            1 => p.id = "GM8E01",
+            2 => p.revision = 0,
+            3 => p.disc = 1,
+            4 => p.gpu = false,
+            _ => p.scale = 9,
+        }
+        assert (np_unlike(h, p) == "") == (k == 5)
+    }
+}
+
+/// Feeds spoilt messages to both ends in every stage. Anything that traps fails the test; and nothing may grow past
+/// what was announced.
+test "nothing that comes in can hurt" {
+    provide { std.Unsafe } { provide { Host, Pool } {
+        let seed: u64 = 42
+        let set = npt_set(mut seed)
+        set.cards = [[], []]
+        let card: Vec<u8> = []
+        np_card_put(mut card, 0, npt_card(mut seed, 0x1000))
+        let good: Vec<(u32, Vec<u8>)> = [(NPM_HELLO, np_hello_put(npt_hello("Eve"))), (NPM_WELCOME, [1]), (NPM_REFUSE, [2, 65, 66]), (NPM_CHAT, [2, 65, 66]), (NPM_CHAT, [1, 2, 65, 66]), (NPM_READY, []), (NPM_GO, []), (NPM_STATUS, [2, 1]), (NPM_LEFT, [2, 0, 0, 0, 0]), (NPM_LEFT, [2, 3, 0, 0, 0]), (NPM_PING, [1, 2, 3, 4]), (NPM_PONG, [1, 2, 3, 4])]
+        let sized = npt_set(mut seed)
+        good.push((NPM_SET, np_set_put(sized)))
+        good.push((NPM_SET, np_set_put(set)))
+        for f in 0..6u32 { good.push((NPM_INPUT, np_input_put(NpInput { from: 1 + f % 2, field: f, reset: false, mask: 2 << f % 2, there: 0, pads: [(0, 0); 4], of: if f == 0 { NONE } else { f - 1 }, hash: 1 }))) }
+        let host_room = np_new(true, npt_hello("Host"), set.clone())
+        host_room.peers.push(np_peer(-1, 1))
+        np_room(mut host_room)
+        let room = host_room.peers[0].out.clone()
+        let c = power_on(false)?
+        let u = np_ui(c, in_run(""), "", "", "")
+        u.net = [np_new(true, npt_hello("Host"), set.clone())]
+        let ran: u64 = 0
+        let tries: u64 = 0
+        while tries < 60_000 {
+            let h = np_new(tries % 2 == 0, npt_hello("Host"), set.clone())
+            h.peers.push(np_peer(-1, if h.hosting { npt_roll(mut seed, 3).to_u32() } else { 0 }))
+            h.stage = [NP_LOBBY, NP_LOBBY, NP_LOADING, NP_SETTING, NP_WAITING, NP_PLAYING, NP_PLAYING][npt_roll(mut seed, 7)]
+            h.sizes = [0x8_0000, 0]
+            if !h.hosting { h.me = npt_roll(mut seed, 3).to_u32() }
+            for k in 1..3u64 { h.players[k].there = true }
+            for _ in 0..12u32 {
+                tries += 1
+                let b: Vec<u8> = []
+                let g = npt_roll(mut seed, good.len() + 2)
+                if g < good.len() { np_frame(mut b, good[g].0, good[g].1) } else { b = if g == good.len() { room.clone() } else { card.clone() } }
+                // Most are spoilt: a byte changed, some added in the middle, cut short, or noise.
+                match npt_roll(mut seed, 6) {
+                    0 => (),
+                    1 => b.truncate(npt_roll(mut seed, b.len() + 1)),
+                    2 => {
+                        let more: Vec<u8> = []
+                        let at = npt_roll(mut seed, b.len())
+                        for k in 0..b.len() {
+                            if k == at { for _ in 0..npt_roll(mut seed, 20) { more.push(npt_roll(mut seed, 256).to_u8()) } }
+                            more.push(b[k])
+                        }
+                        b = move more
+                    }
+                    3 => for k in 0..b.len() { if k > 3 { b[k] = npt_roll(mut seed, 256).to_u8() } },
+                    _ => for _ in 0..1 + npt_roll(mut seed, 3) {
+                        let at = npt_roll(mut seed, b.len())
+                        b[at] = [0u8, 1, 127, 128, 255, npt_roll(mut seed, 256).to_u8()][npt_roll(mut seed, 6)]
+                    },
+                }
+                if h.peers.len() == 0 { break }
+                for v in b { h.peers[0].into.push(v) }
+                np_read(mut h, 0)
+                np_pump(mut h)
+                if h.stage == NP_OVER { break }
+                // What is made of it on the screen, and in the game.
+                u.net[0] = h.clone()
+                u.page = [NPU_LOBBY, NPU_PORT, NPU_PLAYER + 1, NPU_GAME][npt_roll(mut seed, 4)]
+                assert np_ui_page(u).rows.len() != 0
+                if h.stage == NP_PLAYING && np_turn(mut h, c, [(0, 0, true); 4], false) {
+                    h.players[h.me.to_u64()].hashes[(h.next % NP_RING).to_u64()] = (h.next, 1)
+                    h.next += 1
+                    ran += 1
+                }
+                for k in 0..2u64 { assert h.set.cards[k].len() <= h.sizes[k].to_u64() }
+                for p in h.players { assert p.until <= h.next + NP_RING / 2 && p.name.len() <= NP_NAME }
+                assert h.set.delay <= NP_DELAY && h.chats.len() <= NP_CHATS
+            }
+        }
+        assert ran > 1000
+    } }
+}
+
+/// The host's codes run on everybody's machine, whatever is in them.
+test "codes that make no sense" {
+    provide { std.Unsafe } { provide { Host, Pool } {
+        let c = power_on(false)?
+        let seed: u64 = 3
+        for _ in 0..250u32 {
+            let lines: Vec<(u32, u32)> = []
+            for _ in 0..1 + npt_roll(mut seed, 6) {
+                let kind = npt_roll(mut seed, 256).to_u32() << 24
+                lines.push((kind | [0u32, 0x3100, 0xFF_FFFF, npt_roll(mut seed, 0x100_0000).to_u32()][npt_roll(mut seed, 4)], [0u32, 1, 0xFFFF_FFFF, 0x8000_3000, npt_roll(mut seed, 0x1_0000_0000).to_u32()][npt_roll(mut seed, 5)]))
+            }
+            let one = RtCheat { name: "x", gecko: npt_roll(mut seed, 2) == 0, patch: false, on: true, lines: move lines }
+            let all = RtCheats { list: [move one], installed: false }
+            for _ in 0..2u32 { let _ = app_cheats_run(c, mut all) }
+        }
+    } }
+}

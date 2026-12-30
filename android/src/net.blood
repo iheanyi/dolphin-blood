@@ -1,0 +1,84 @@
+/// Netplay on Android. Java shows the pages of core/src/np_ui.blood and says what the player did with them:
+///   "start"         play this game with others; the only one that comes before the game does
+///   "open"          show the page during the game
+///   "pick PAGE ROW", "back PAGE", "type PAGE TEXT"   on the page with that number
+/// It gets a page as lines: the first has the page's number, the most characters to type or 0, the row to begin at, the
+/// title, the text so far and the characters to choose from, between tabs; the others are the rows. Nothing at all closes
+/// it, and "leave" ends the game.
+namespace droid
+
+/// Asks Java's side what the player did; "" if nothing.
+fn net_told(room: u64) -> str needs { std.Unsafe, Front } {
+    let n = Front.net(room, 1024)
+    let b: Vec<u8> = []
+    for k in 0..std.num.max(n, 0).to_u64() { b.push(gekko.ld8(room + k)) }
+    std.text.from_utf8_lossy(b)
+}
+
+/// `shown` is the page that Java has, "" for none, and `open` whether there should be one.
+struct NetPage { shown: str, open: bool }
+
+/// Goes on with netplay as far as the pages are concerned: what the player did, and what to show now.
+fn net_page(mut p: NetPage, mut u: gekko.NpUi, c: gekko.Cpu, room: u64) needs { std.Unsafe, gekko.Host, gekko.Pool, Front } {
+    gekko.np_ui_tick(mut u, c)
+    while true {
+        let what = net_told(room)
+        if what == "" { break }
+        let parts = what.split(" ")
+        if parts[0] == "open" { p.open = true }
+        // What was meant for a page that is gone by now is nothing.
+        if parts.len() < 2 || !p.open || (std.num.parse_u64(parts[1]) ?? 99) != u.page.to_u64() { continue }
+        let rest = what[std.num.min(parts[0].len() + parts[1].len() + 2, what.len())..].clone()
+        match parts[0] {
+            "pick" => if gekko.np_ui_pick(mut u, c, std.num.parse_u64(rest) ?? 99) { p.open = false },
+            "back" => if gekko.np_ui_back(mut u) { p.open = false },
+            "type" => gekko.np_ui_typed(mut u, rest),
+            _ => (),
+        }
+    }
+    let now = ""
+    if p.open {
+        let q = gekko.np_ui_page(u)
+        now = "${q.number}\t${q.most}\t${q.at}\t${q.title}\t${q.text}\t${if q.most == 0 { "" } else { gekko.np_ui_keys(q) }}"
+        for r in q.rows { now.push("\n$r") }
+    }
+    if now != p.shown { Front.page(std.bytes.of_str(now)) }
+    p.shown = now
+}
+
+/// Shows the pages until the game starts. False if the player doesn't want it any more.
+fn net_begin(mut p: NetPage, mut u: gekko.NpUi, c: gekko.Cpu, mut sound: AuOut, pads: u64) -> bool needs { std.Unsafe, gekko.Host, gekko.Pool, Front, AuDevice } {
+    while u.go == gekko.NP_UI_STAY {
+        if (au_poll(mut sound, pads) & gekko.IN_ASK_QUIT) != 0 { return false }
+        net_page(mut p, mut u, c, pads + 0x200)
+        if u.net.len() != 0 { gekko.np_rest(u.net[0], 5) } else { let _ = Front.pace(16_666_667) }
+    }
+    p.open = false
+    net_page(mut p, mut u, c, pads + 0x200)
+    u.go == gekko.NP_UI_PLAY
+}
+
+/// Has the machine ready for the next field, if everybody's buttons for it are there. `ask` is what Java asked for.
+fn net_turn(mut p: NetPage, mut u: gekko.NpUi, c: gekko.Cpu, ask: u64, pads: u64, mut waits: str) -> bool needs { std.Unsafe, gekko.Host, gekko.Pool, Front } {
+    net_page(mut p, mut u, c, pads + 0x200)
+    let still = (ask & gekko.IN_ASK_WAIT) != 0
+    gekko.np_pause(mut u.net[0], still)
+    let ready = false
+    if !still {
+        let own: [(u32, u32, bool); 4] = [(0x8080, 0x8080_0000, false); 4]
+        for k in 0..4u64 { own[k] = (gekko.ld32(pads + k * 12 + 4), gekko.ld32(pads + k * 12 + 8), gekko.ld32(pads + k * 12) != 0) }
+        ready = gekko.np_ui_turn(mut u, c, own, (ask >> gekko.IN_RESET & 1) != 0)
+    }
+    for t in u.net[0].says { Front.say(std.bytes.of_str(t)) }
+    u.net[0].says = []
+    let late = if still { "" } else { gekko.np_wait_text(u.net[0]) }
+    if late != waits && late != "" { Front.say(std.bytes.of_str(late)) }
+    waits = late
+    if !ready {
+        gekko.np_rest(u.net[0], if still { 10 } else { 1 })
+        return false
+    }
+    // Every port that is this player's shakes the controller that is on it.
+    for k in 0..4u32 { if gekko.np_port_of(u.net[0], k) is .Some(n) { Front.rumble(n, if gekko.rumbling(c, k) { 1 } else { 0 }) } }
+    true
+}

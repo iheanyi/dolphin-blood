@@ -66,6 +66,8 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     native void key(int scan, boolean down);
     /** Changes to the disc image open as `fd`. */
     native void disc(int fd);
+    /** What the player did in netplay, see Netplay.java. */
+    native void net(String what);
 
     private static final int MENU = 0, PAUSE = 1, SHOT = 3, RESET = 4, EXIT = 5, SLOWER = 6, FASTER = 7, FAST = 9, MIC = 39, ADVANCE = 10, UNDO_LOAD = 17, UNDO_SAVE = 18, LOAD_SLOT = 19, SAVE_SLOT = 29,
         CHEATS = 57, SETTINGS = 59, LEAVE = 60, OLD_STATE = 62;
@@ -91,6 +93,10 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
     private File oldState;
     /** Whether the game that runs has a microphone; the setting is for the next one. */
     private boolean speaking;
+    /** Shows netplay's pages, or null if this is a game of one's own. */
+    private Netplay netplay;
+    /** One of them was asked for, and the game waits for it as for a dialog. */
+    private boolean awaited;
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
@@ -134,7 +140,8 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         oldState = new File(Core.folder(this), name + ".state");
         Settings.migrate(this);
         in = new Inputs(this);
-        speaking = microphone();
+        // With others, nobody's microphone is heard.
+        speaking = microphone() && !getIntent().getBooleanExtra("netplay", false);
         controls();
         String wrong = Core.mapWrong(this, game);
         if (!wrong.isEmpty()) say("Not understood in the controls: " + wrong.split("\n")[0]);
@@ -143,9 +150,13 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
             @Override public void onInputDeviceChanged(int id) {}
             @Override public void onInputDeviceRemoved(int id) { in.assign(); step(); }
         }, null);
-        if (microphone() && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
+        if (speaking && checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, 0);
         share();
+        if (getIntent().getBooleanExtra("netplay", false)) {
+            netplay = new Netplay(this);
+            net("start");
+        }
         start("fd:" + file, Core.folder(this), name);
     }
 
@@ -181,6 +192,14 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
 
     /** Called from the machine's thread. */
     void say(String text) { runOnUiThread(() -> Toast.makeText(this, text, Toast.LENGTH_SHORT).show()); }
+    void page(String text) {
+        runOnUiThread(() -> {
+            if (isFinishing() || isDestroyed()) return;
+            if (text.equals("leave")) finish(); else netplay.show(text);
+            if (awaited) closed();
+            awaited = false;
+        });
+    }
     void shape(float to) {
         runOnUiThread(() -> {
             across = to;
@@ -222,7 +241,7 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
         hold();
     }
     private void closed() { dialogs--; hold(); }
-    private AlertDialog show(AlertDialog.Builder b) {
+    AlertDialog show(AlertDialog.Builder b) {
         opened();
         // A choice that opens another dialog has done so by the time this one reports its end.
         return Ui.show(b.setOnDismissListener(d -> closed()));
@@ -233,6 +252,20 @@ public class GameActivity extends Activity implements SurfaceHolder.Callback {
 
     void menu() { if (dialogs == 0) openMenu(); }
     private void openMenu() {
+        if (netplay != null) {
+            choose("The others wait while this is open", new String[] {"Netplay: players, chat, reset, leaving", "Settings and controls", "Take a picture", "Share the log", "Close game"}, i -> {
+                if (i == 0) {
+                    opened();
+                    awaited = true;
+                    net("open");
+                }
+                if (i == 1) settings();
+                if (i == 2) shot();
+                if (i == 3) Log.share(this);
+                if (i == 4) finish();
+            });
+            return;
+        }
         choose(null, new String[] {"Save state", "Load state", "Speed and pause", "Disc, cheats and reset", "Settings and controls", "Take a picture", "Share the log", "Close game"}, i -> {
             if (i == 0) saveState();
             if (i == 1) loadState();

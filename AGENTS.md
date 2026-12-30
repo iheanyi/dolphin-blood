@@ -7,7 +7,9 @@ Port what Dolphin does and check it against Dolphin; say plainly what is uncheck
 - A worktree lacks the ignored test programs (`guest/*.dol`, `guest/disctest.iso`): copy them from the main checkout.
 - Never commit games, keystores, or devkitPro's samples. Never use `rm -rf`; use `trash`.
 - The Android signing key is `~/.android/dolphin-blood.keystore`. Another key would cost people their saves.
-- Raise `versionCode` and `versionName` in `android/AndroidManifest.xml` for every APK that is given out.
+- Raise `versionCode` and `versionName` in `android/AndroidManifest.xml` for every APK that is given out, and `NP_VERSION` in
+  `core/src/np_wire.blood` with it: netplay only lets the same version in.
+- Whatever can make two players' machines differ (a setting, a clock, an answer from the GPU) has to go through `np_same.blood`.
 - `note(c, KIND, a, b)` in `log.blood` records something missing or odd, once per value. Use it for every such case.
 
 Blood 0.0.23, from experience:
