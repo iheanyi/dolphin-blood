@@ -2,14 +2,15 @@
 /// options have to be given to every player's, but for those about the host's own things.
 namespace gekko
 
-const NP_USAGE: str = "usage: gekko --netplay --alone|--host PORT|--join ADDRESS:PORT [--fields N] [--press FIELD COUNT BUTTONS+STICK]... [--renderer software|gl-fast|metal-fast|vulkan-fast] [--scale N] [--threads N] [--interp] [--trail FILE] [--plant FIELD] [--reads] [--clock SECONDS] [--card-a FILE] [--sram FILE] [--cheats FILE.ini] [--set NAME=VALUE]... [--saves DIR] FILE"
+const NP_USAGE: str = "usage: gekko --netplay --alone|--host PORT|--join ADDRESS:PORT [--name TEXT] [--players N] [--delay N] [--ports 0,1,-,-] [--chat TEXT] [--stop-at FIELD MS] [--reset FIELD] [--slow MS] [--fields N] [--press FIELD COUNT BUTTONS+STICK]... [--renderer software|gl-fast|metal-fast|vulkan-fast] [--scale N] [--threads N] [--interp] [--trail FILE] [--plant FIELD] [--reads] [--clock SECONDS] [--card-a FILE] [--sram FILE] [--cheats FILE.ini] [--set NAME=VALUE]... [--saves DIR] FILE"
 
 /// What the command line says. `trail` is a file for the hash after each field, and `plant` a field after which a byte
-/// of memory is changed, as if the machines weren't the same.
-struct NpArgs { path: str, how: str, fields: u32, presses: Vec<(u32, u32, u32)>, renderer: str, scale: u32, threads: u32, interp: bool, trail: str, plant: u32, reads: bool, clock: u32, card: str, sram: str, cheats: str, told: str, saves: str }
+/// of memory is changed, as if the machines weren't the same. A host starts once there are `players`. `stop` pauses at a
+/// field for some ms, and `slow` makes every field take that much longer.
+struct NpArgs { path: str, how: str, fields: u32, presses: Vec<(u32, u32, u32)>, renderer: str, scale: u32, threads: u32, interp: bool, trail: str, plant: u32, reads: bool, clock: u32, card: str, sram: str, cheats: str, told: str, saves: str, address: str, name: str, players: u32, delay: u32, ports: str, chat: str, stop: (u32, u32), reset: u32, slow: u32 }
 
 fn np_args(args: [str]) -> Option<NpArgs> {
-    let o = NpArgs { path: "", how: "", fields: 0, presses: [], renderer: "software", scale: 1, threads: 1, interp: false, trail: "", plant: 0, reads: false, clock: 800_000_000, card: "", sram: "", cheats: "", told: "", saves: "" }
+    let o = NpArgs { path: "", how: "", fields: 0, presses: [], renderer: "software", scale: 1, threads: 1, interp: false, trail: "", plant: 0, reads: false, clock: 800_000_000, card: "", sram: "", cheats: "", told: "", saves: "", address: "", name: "", players: 2, delay: 0, ports: "", chat: "", stop: (NONE, 0), reset: NONE, slow: 0 }
     let k: u64 = 1
     while k < args.len() {
         let a = args[k].clone()
@@ -39,6 +40,22 @@ fn np_args(args: [str]) -> Option<NpArgs> {
         k += 1
         match a {
             "--fields" => o.fields = n,
+            "--host" | "--join" => {
+                o.how = a[2..].clone()
+                o.address = v
+            }
+            "--name" => o.name = v,
+            "--players" => o.players = n,
+            "--delay" => o.delay = n,
+            "--ports" => o.ports = v,
+            "--chat" => o.chat = v,
+            "--reset" => o.reset = n,
+            "--slow" => o.slow = n,
+            "--stop-at" => {
+                if k >= args.len() { return .None }
+                o.stop = (n, (std.num.parse_u64(args[k]) ?? 0).to_u32())
+                k += 1
+            }
             "--press" => {
                 if k + 1 >= args.len() { return .None }
                 o.presses.push((n, (std.num.parse_u64(args[k]) ?? 0).to_u32(), base16(args[k + 1])))
@@ -90,33 +107,105 @@ fn np_main(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.Unsafe, Hos
     if o.card != "" { s.cards[0] = np_card_of(c, 0, o.card) }
     let warning = np_warning(c, s)
     if warning != "" { std.sys.Stdio.eprintln(warning) }
-    np_play(c, o, s)
+    if o.how == "alone" {
+        let n = np_new(true, np_hello(c, o.path, ""), move s)
+        return np_play(c, o, mut n)
+     }
+    let hello = np_hello(c, o.path, if o.name == "" { o.how.clone() } else { o.name.clone() })
+    let n = if o.how == "host" { np_host((std.num.parse_u64(o.address) ?? 0).to_u32(), move hello, move s) } else { np_join(o.address, move hello) }
+    let q = o.ports.split(",")
+    for k in 0..4u32 { if o.ports != "" && k.to_u64() < q.len() { np_give(mut n, k, (std.num.parse_u64(q[k.to_u64()]) ?? 255).to_u8()) } }
+    let chatted = false
+    while n.stage != NP_SETTING {
+        np_pump(mut n)
+        np_said(mut n)
+        if n.stage == NP_OVER { return 4 }
+        if n.stage == NP_LOBBY && !chatted && o.chat != "" && np_count(n) >= 2 {
+            np_chat(mut n, o.chat)
+            chatted = true
+        }
+        // The lines have been measured by the time everybody has answered twice.
+        let measured = true
+        for p in n.peers { if now_since(p.since) < 1100 { measured = false } }
+        if n.hosting && np_count(n) >= o.players && measured {
+            np_delay(mut n, if o.delay != 0 { o.delay } else { np_suggest(n) })
+            std.sys.Stdio.eprintln("delay ${n.set.delay}, suggested ${np_suggest(n)}")
+            np_begin(mut n)
+        }
+        np_rest(n, 5)
+    }
+    np_play(c, o, mut n)
+}
+fn now_since(at: u64) -> u64 { std.num.max(np_now(), at) - at }
+fn np_said(mut n: Np) needs { std.sys.Stdio } {
+    for t in n.says { std.sys.Stdio.eprintln(t) }
+    n.says = []
 }
 
-fn np_play(c: Cpu, o: NpArgs, s: NpSet) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.Unsafe, Host, Code, Sym, Pool } {
-    let Some(codes) = np_apply(c, s, if o.saves == "" { "" } else { "${o.saves}/netplay" }) else {
+fn np_play(c: Cpu, o: NpArgs, mut n: Np) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.Unsafe, Host, Code, Sym, Pool } {
+    let Some(codes) = np_apply(c, n.set, if o.saves == "" { "" } else { "${o.saves}/netplay" }) else {
         std.sys.Stdio.eprintln("the cards could not be written")
         return 1
     }
     let j = Jit.new(c) catch { _ => return 1 }
     let trail: Vec<u8> = []
     let f: u32 = 0
+    let alone = o.how == "alone"
+    if !alone { np_ready(mut n) }
+    while n.stage == NP_WAITING {
+        np_pump(mut n)
+        np_rest(n, 5)
+    }
     while !stopped(c) && (o.fields == 0 || f < o.fields) {
         let now: u32 = 0x8080
         for q in o.presses { if f >= q.0 && f < q.0 + q.1 { now = q.2 } }
-        set_pad(c, 0, now, 0x8080_0000, 0)
+        if alone { set_pad(c, 0, now, 0x8080_0000, 0) } else {
+            if f == o.stop.0 {
+                np_pause(mut n, true)
+                std.sys.Stdio.eprintln("stopped at $f")
+                np_doze(o.stop.1)
+                np_pause(mut n, false)
+            }
+            let pads: [(u32, u32, bool); 4] = [(now, 0x8080_0000, true); 4]
+            while !np_turn(mut n, c, pads, f == o.reset) { np_rest(n, 1) }
+            np_said(mut n)
+            if o.slow != 0 { np_doze(o.slow) }
+        }
         let _ = app_cheats_run(c, mut codes)
         let to = get(c, H_FRAMES) + 1
         if o.interp { run_interp(c, to) } else { run_jit(mut j, to) }
         if o.plant != 0 && f == o.plant { st8(c.mem + 0x120_0000, ld8(c.mem + 0x120_0000) ^ 1) }
         if o.trail != "" { for b in std.bytes.of_str("$f ${np_hash(c, f)}\n") { trail.push(b) } }
+        if !alone { np_ran(mut n, c) }
         f += 1
     }
+    // What the others still wait for, and their last hashes.
+    if !alone { np_linger(mut n, c) }
+    np_said(mut n)
+    np_close(mut n)
     gpu_finish(c)
     ub_stop(c)
     if o.trail != "" { std.sys.Fs.write(o.trail, trail) catch { _ => std.sys.Stdio.eprintln("could not write ${o.trail}") } }
     std.sys.Stdio.eprintln("fields $f, the GPU was asked ${get(c, NP_ASKED)} times and wrote ${get(c, NP_WROTE)} copies")
     std.sys.Stdio.eprintln("state ${state_hash(c)}")
     let _ = vk_close(c)
-    0
+    if n.apart is .Some(_) { 5 } else { 0 }
+}
+/// Sleeps by waiting for nothing.
+fn np_doze(ms: u32) needs { Pool } {
+    let q: Vec<u8> = []
+    let _ = Pool.pe_poll(mut q, 0, ms.to_i32())
+}
+/// At the end: sends the last hash, and stays until everybody has or is gone.
+fn np_linger(mut n: Np, c: Cpu) needs { std.Unsafe, Host, Pool } {
+    let from = np_now()
+    let pads: [(u32, u32, bool); 4] = [(0x8080, 0x8080_0000, true); 4]
+    while np_count(n) > 1 && now_since(from) < 3000 {
+        if n.told == n.next + n.set.delay { np_own(mut n, pads, false) }
+        np_pump(mut n)
+        let all = true
+        for p in n.players { if p.there && p.left == NONE && p.until < n.told { all = false } }
+        if all { return }
+        np_rest(n, 5)
+    }
 }
