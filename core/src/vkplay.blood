@@ -4,7 +4,7 @@
 namespace gekko
 
 // Operations: a word with the code and the length in 64-bit words, then 32-bit arguments.
-const VKC_DRAW: u32 = 1 // pipeline, that of the marks + 1, that of the constant alpha + 1, query + 1, vertices, how many, uniforms, depth, rectangles, how many indices or 0, where they are, the vertex program's numbers; the textures at 12, rectangles at 28
+const VKC_DRAW: u32 = 1 // pipeline, that of the marks + 1, that of the constant alpha + 1, query + 1, vertices, how many, uniforms, depth, rectangles, how many indices or 0, where they are, the vertex program's numbers or a general one's key, or 0; the textures at 12, rectangles at 28
 const VKC_IMAGE: u32 = 2 // image, size and further levels, where from, size of the texels, their row, entry at 10, levels at 26
 const VKC_CLEAR: u32 = 3 // x, y, w, h, colour, depth, what
 const VKC_STORE: u32 = 4
@@ -497,7 +497,15 @@ fn vk_settle(v: u64, t: u64) needs { std.Unsafe, Pool } {
 fn vk_bind(v: u64, n: u32) -> bool needs { std.Unsafe, Pool } {
     if n == NONE { return false }
     let e = v + VKO_PIPE + n.to_u64() * VK_PIPE_SIZE
-    while Pool.load(e + VKJ_STATE) == 1 { Pool.wait(e + VKJ_STATE, 1) }
+    if Pool.load(e + VKJ_STATE) == 1 {
+        let from = std.perf.now_ns()
+        while Pool.load(e + VKJ_STATE) == 1 { Pool.wait(e + VKJ_STATE, 1) }
+        let ns = std.perf.now_ns() - from
+        let w = v + UB_VK_WAITS
+        Pool.store(w, ld64(w) + 1)
+        Pool.store(w + 8, ld64(w + 8) + ns)
+        Pool.store(w + 16, std.num.max(ld64(w + 16), ns))
+    }
     if Pool.load(e + VKJ_STATE) != 2 { return false }
     let r = v + VKO_REC
     let h = ld64(e + VKJ_HANDLE)
@@ -533,9 +541,10 @@ fn vk_sampler_for(v: u64, t: u64, w: u32) -> u64 needs { std.Unsafe, Pool } {
     }
     ld64(v + VKO_PLAIN)
 }
-/// Binds the images and samplers at `p`: image + 1 and the sampler's word for each of eight units.
+/// Binds the images and samplers at `p`: image + 1 and the sampler's word for each of eight units. Those without one
+/// get some picture, as a general program names them all; it alone needs that if there is none at all.
 @overflow(wrap)
-fn vk_textures(v: u64, t: u64, p: u64) needs { std.Unsafe, Pool } {
+fn vk_textures(v: u64, t: u64, p: u64, general: bool) needs { std.Unsafe, Pool } {
     let r = v + VKO_REC
     let same = ld32(r + VKR_SAME) != 0
     let any = false
@@ -543,18 +552,17 @@ fn vk_textures(v: u64, t: u64, p: u64) needs { std.Unsafe, Pool } {
         if ld64(p + k * 8) != ld64(r + VKR_WORDS + k * 8) { same = false }
         if ld32(p + k * 8) != 0 { any = true }
     }
-    if same || !any { return }
+    if same || !any && !general { return }
     blit(r + VKR_WORDS, p, 64)
     st32(r + VKR_SAME, 1)
     // Sampler, view and layout of each, as Vulkan wants them.
     let h: u64 = 1
     let infos = t + 0x400
     for k in 0..8u64 {
-        let _ = vk_put(infos + k * 24, [0, 0, 0])
-        if ld32(p + k * 8) == 0 { continue }
-        let e = vk_image_at(v, (ld32(p + k * 8) - 1).to_u64())
-        if ld64(e) == 0 { e = vk_image_at(v, VKI_COLOR + (1 - ld32(r + VKR_HALF)).to_u64()) }
-        let _ = vk_put(infos + k * 24, [vk_sampler_for(v, t, ld32(p + k * 8 + 4)), ld64(e + VKE_VIEW), if ld32(e + VKE_KIND) >> 8 == VKK_DEPTH { 4 } else { 5 }])
+        let none = ld32(p + k * 8) == 0
+        let e = vk_image_at(v, if none { 0 } else { (ld32(p + k * 8) - 1).to_u64() })
+        if none || ld64(e) == 0 { e = vk_image_at(v, VKI_COLOR + (1 - ld32(r + VKR_HALF)).to_u64()) }
+        let _ = vk_put(infos + k * 24, [if none { ld64(v + VKO_PLAIN) } else { vk_sampler_for(v, t, ld32(p + k * 8 + 4)) }, ld64(e + VKE_VIEW), if ld32(e + VKE_KIND) >> 8 == VKK_DEPTH { 4 } else { 5 }])
         h = stir(stir(h, ld64(infos + k * 24) ^ k), ld64(infos + k * 24 + 8))
     }
     let s = ld64(r + VKR_SLOT)
@@ -575,13 +583,8 @@ fn vk_textures(v: u64, t: u64, p: u64) needs { std.Unsafe, Pool } {
     if vk_dev(v, VKF_SETS, vk_put(t, [34, 0, ld64(pool), 1, v + VKO_SET1]), t + 0x40, 0) != 0 { return }
     st32(s + VKS_TAKEN, n + 1)
     let set = ld64(t + 0x40)
-    let count: u64 = 0
-    for k in 0..8u64 {
-        if ld32(p + k * 8) == 0 { continue }
-        let _ = vk_put(t + 0x80 + count * 64, [35, 0, set, k, vk_two(1, 1), infos + k * 24, 0, 0])
-        count += 1
-    }
-    let _ = vk_run(v, VKF_WRITE_SETS, ld64(v + VKO_DEVICE), count, t + 0x80, 0, 0, 0, 0, 0)
+    for k in 0..8u64 { let _ = vk_put(t + 0x80 + k * 64, [35, 0, set, k, vk_two(1, 1), infos + k * 24, 0, 0]) }
+    let _ = vk_run(v, VKF_WRITE_SETS, ld64(v + VKO_DEVICE), 8, t + 0x80, 0, 0, 0, 0, 0)
     if entry != 0 { let _ = vk_put(entry, [h, set, serial]) }
     vk_bind_textures(v, t, set)
 }
@@ -601,7 +604,7 @@ fn vk_flat_draw(v: u64, t: u64, pipe: u32, a: u64, how_a: u32, b: u64, x: i32, y
     // Those have a depth test of their own, which undoes the one set before.
     st32(v + VKO_REC + VKR_Z, NONE)
     let words = vk_put(t + 0x300, [vk_two(a.to_u32() + 1, how_a), if b != 0 { vk_two(b.to_u32() + 1, 1 << 31) } else { 0 }, 0, 0, 0, 0, 0, 0])
-    if a != 0 { vk_textures(v, t, words) }
+    if a != 0 { vk_textures(v, t, words, false) }
     vk_cut(v, t, x, y, w, h)
     let _ = vk_run(v, VKF_CMD_PUSH, ld64(v + VKO_REC + VKR_CB), ld64(v + VKO_LAYOUT), 17, 0, 48, v + VKO_REC + VKR_PUSH, 0, 0)
     vk_cmd(v, VKF_CMD_DRAW, 3, 1, 0, 0)
@@ -634,13 +637,14 @@ fn vk_play_draw(v: u64, t: u64, p: u64, end: u64) needs { std.Unsafe, Pool } {
     let o = p + 8
     let z = ld32(o + 28)
     let hard = ld32(o + 36) != 0
+    let general = !hard && ld32(o + 44) != 0
     let all = if hard { ld32(o + 36) } else { ld32(o + 20) }
     st64(t, ld64(s + VKS_STREAM))
     st64(t + 8, ld32(o + 16).to_u64())
     vk_cmd(v, VKF_CMD_VERTICES, 0, 1, t, t + 8)
     if hard { vk_cmd(v, VKF_CMD_INDICES, ld64(s + VKS_STREAM), ld32(o + 40).to_u64(), 0, 0) }
-    if ld32(r + VKR_UNI) != ld32(o + 24) || hard && ld32(r + VKR_NUM) != ld32(o + 44) {
-        if hard { st32(r + VKR_NUM, ld32(o + 44)) }
+    if ld32(r + VKR_UNI) != ld32(o + 24) || ld32(o + 44) != 0 && ld32(r + VKR_NUM) != ld32(o + 44) {
+        if ld32(o + 44) != 0 { st32(r + VKR_NUM, ld32(o + 44)) }
         st32(r + VKR_UNI, ld32(o + 24))
         st64(t, ld64(s + VKS_SETS + ld32(r + VKR_HALF).to_u64() * 8))
         st32(t + 8, ld32(o + 24))
@@ -655,13 +659,13 @@ fn vk_play_draw(v: u64, t: u64, p: u64, end: u64) needs { std.Unsafe, Pool } {
         st32(r + VKR_IN, VKD_MARKS + 1)
         if vk_bind(v, ld32(o + 4) - 1) {
             vk_test(v, z & 0xFF)
-            vk_textures(v, t, o + 48)
+            vk_textures(v, t, o + 48, general)
             vk_rects(v, t, o, 0, all)
         }
     }
     if vk_apart(v) { vk_leave_pass(v) }
     vk_enter_efb(v, t, p, end)
-    vk_textures(v, t, o + 48)
+    vk_textures(v, t, o + 48, general)
     if ld32(o + 8) != 0 && vk_bind(v, ld32(o + 8) - 1) {
         // A pixel gets the constant alpha if any triangle passes, which is known before depths change.
         vk_test(v, z & 0xFF)

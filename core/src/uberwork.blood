@@ -13,6 +13,11 @@ pub fn ub_start(c: Cpu, mode: u32, threads: u32, dir: [u8]) needs { std.Unsafe, 
     if g == 0 || ld64(g + UB_AT) == 0 { return }
     let u = ld64(g + UB_AT)
     ub_choose(c, mode)
+    st64(u + UB_BEGAN, std.perf.now_ns())
+    if ld64(g + GL_VK) != 0 {
+        if mode != UBM_WAIT && mode != UBM_SKIP { ub_prepare(g, u) }
+        return
+    }
     let metal = mtl_on(g)
     if mode == UBM_WAIT && dir.len() == 0 { return }
     // As many as Dolphin has for this. OpenGL's drivers mostly take one at a time anyway.
@@ -48,19 +53,29 @@ pub fn ub_stop(c: Cpu) needs { std.Unsafe, Pool } {
     }
 }
 /// Whether a loading screen can let the game start: the general programs are there or, with `all`, everything on
-/// the game's list as well.
+/// the game's list as well. After a while it can in any case.
+@overflow(wrap)
 pub fn ub_ready(c: Cpu, all: bool) -> bool needs { std.Unsafe, Pool } {
+    let g = get64(c, GL_AT)
+    if g == 0 || ld64(g + UB_AT) == 0 { return true }
+    let u = ld64(g + UB_AT)
+    // A game that starts slowly is better than one that doesn't.
+    if std.perf.now_ns() - ld64(u + UB_BEGAN) > (if all { 60_000_000_000u64 } else { 20_000_000_000 }) { return true }
     let left: u32 = 0
+    if ld64(g + GL_VK) != 0 { ub_vk_waiting(g, u, all) { _ => left += 1 } }
     ub_each_waiting(c) { u, id => if all || id <= ld32(u + UB_FIRST) { left += 1 } }
     ub_each_small(c) { at => if Pool.load(at) == 1 { left += 1 } }
     left == 0
 }
 /// Waits for everything asked for so far.
+@overflow(wrap)
 pub fn ub_warm(c: Cpu) needs { std.Unsafe, Pool } {
     ub_each_waiting(c) { u, id => for seen in 0..2u64 { Pool.wait(ub_job(u, id) + UBJ_STEP, seen) } }
     ub_each_small(c) { at => Pool.wait(at, 1) }
     let g = get64(c, GL_AT)
-    if g != 0 { ub_poll(g) }
+    if g == 0 || ld64(g + UB_AT) == 0 { return }
+    if ld64(g + GL_VK) != 0 { ub_vk_waiting(g, ld64(g + UB_AT), true) { n => Pool.wait(ld64(g + GL_VK) + VKO_PIPE + n.to_u64() * VK_PIPE_SIZE + VKJ_STATE, 1) } }
+    ub_poll(g)
 }
 /// Calls `f` for each key whose program is still being made.
 @inline(always)
@@ -91,11 +106,12 @@ fn ub_each_small(c: Cpu, f: (u64) -> ()) needs { std.Unsafe, Pool } {
 fn ub_prepare(g: u64, u: u64) needs { std.Unsafe, Pool } {
     let caps = ld32(g + GL_CAPS)
     let metal = (caps & GLC_METAL) != 0
-    let flags = caps & GLC_ES | (if metal { GLF_METAL | ld32(g + GL_SCALE) << 8 } else { 0 }) | (if ld32(g + GL_FAST) == 0 || (caps & GLC_CLAMP) == 0 { GLF_DEPTH } else { 0 }) | (if (caps & GLC_CLAMP) == 0 { GLF_LEVEL } else { 0 })
+    let vk = ld64(g + GL_VK) != 0
+    let flags = (if vk { GLF_ZERO } else { 0 }) | caps & GLC_ES | (if metal { GLF_METAL | ld32(g + GL_SCALE) << 8 } else { 0 }) | (if ld32(g + GL_FAST) == 0 || (caps & GLC_CLAMP) == 0 { GLF_DEPTH } else { 0 }) | (if (caps & GLC_CLAMP) == 0 { GLF_LEVEL } else { 0 })
     let two = (caps & (GLC_FETCH | GLC_DUAL)) == GLC_DUAL
     // For each: coordinates, whether it changes depths or, with Metal, marks pixels, and the source factor `ub_fold` has to leave to OpenGL.
     for q in [(1u32, 0u32, 1u32), (0, 0, 1), (2, 0, 1), (1, GLF_DEPTH, 1), (3, 0, 1), (4, 0, 1), (5, 0, 1), (6, 0, 1), (7, 0, 1), (8, 0, 1), (1, GLF_BOX, 1), (0, GLF_BOX, 1), (2, GLF_BOX, 1), (3, GLF_BOX, 1), (1, GLF_BOX | GLF_DEPTH, 1), (1, 0, 0x307), (1, 0, 0x306), (2, 0, 0x307), (2, 0, 0x306)] {
-        if q.2 != 1 && !two || (q.1 & GLF_BOX) != 0 && !metal { continue }
+        if q.2 != 1 && !two || (q.1 & GLF_BOX) != 0 && !metal && !vk { continue }
         let n = u + UB_KEYED
         for i in 0..GLR_UNI / 2 { st64(n + i * 8, 0) }
         gl_put(n, GLR_MASK, if (caps & GLC_FETCH) != 0 { 3 } else { 1 })
@@ -105,11 +121,17 @@ fn ub_prepare(g: u64, u: u64) needs { std.Unsafe, Pool } {
         } else if two {
             ub_fold(n)
         }
+        if vk {
+            // Its marks have programs of their own.
+            ub_static(u + UB_STATIC, caps, q.0, flags | (if (q.1 & GLF_BOX) != 0 { q.1 & ~GLF_BOX | GLF_MARK } else { q.1 }))
+            ub_vk_prepare(g, u, u + UB_STATIC, n)
+            continue
+        }
         ub_static(u + UB_STATIC, caps, q.0, flags | q.1)
         let id = ub_key(g, u, u + UB_STATIC, n)
         if id != 0 { ub_ask(u, id, false) }
     }
-    st32(u + UB_FIRST, ld32(u + UB_COUNT))
+    if !vk { st32(u + UB_FIRST, ld32(u + UB_COUNT)) }
 }
 
 /// Queues key `id` with the thread it belongs to, unless it already is, or was.

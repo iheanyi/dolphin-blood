@@ -91,7 +91,7 @@ if((y.z>>6&1)!=0){raw=LOOK;tex=swizzle(raw,Y[17][y.y>>2&3]);}
 int chan=y.z>>7&7;
 ras=chan<2?(chan<(Y[0].x>>4&15)?swizzle(chan==0?O0:O1,Y[17][y.y&3]):ivec4(0)):chan==5?ivec4(bump):chan==6?ivec4(bump|bump>>5):ivec4(0);
 int ks=y.z>>10&31;
-kc=ks<12?ivec3(part(ks)):ks<16?K[ks-12].rgb:ivec3(K[ks&3][ks>>2&3]);
+kc=ks<12?ivec3(part(ks)):ks<16?K[ks&3].rgb:ivec3(K[ks&3][ks>>2&3]);
 ks=y.z>>15&31;
 ka=ks<16?part(ks):K[ks&3][ks>>2&3];
 a=ivec4(color(y.x>>12&15),alpha(y.y>>13&7))&255;b=ivec4(color(y.x>>8&15),alpha(y.y>>10&7))&255;

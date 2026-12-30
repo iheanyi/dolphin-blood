@@ -1,6 +1,6 @@
 /// Compiles the shaders that `glsl.blood` writes to SPIR-V, so that the generator stays the only place that
 /// knows how the console draws. It takes the part of GLSL used there and no more: scalars and vectors of int,
-/// float and bool, arrays of them, functions, `if` and `return`, but no loops, structures or implicit conversions. Both sides
+/// float and bool, arrays of them, functions, `if`, `return` and loops that count up by one, but no structures or implicit conversions. Both sides
 /// of `?:`, `&&` and `||` are always worked out, which is fine for expressions without side effects.
 /// Anything it doesn't know makes the result empty; `spirv-val` checks the rest, see README.
 namespace gekko
@@ -144,7 +144,7 @@ fn vk_lex(s: [u8]) -> Vec<VkToken> {
             out.push(VkToken { kind: VKX_FLOAT, v: v.to_f32().to_bits().to_u64() })
         } else {
             // <<= >>= then two characters, then one.
-            let two = i + 1 < n && (s[i + 1] == 61 && (b == 43 || b == 45 || b == 42 || b == 47 || b == 38 || b == 124 || b == 94 || b == 33 || b == 60 || b == 62 || b == 61) || s[i + 1] == b && (b == 60 || b == 62 || b == 38 || b == 124))
+            let two = i + 1 < n && (s[i + 1] == 61 && (b == 43 || b == 45 || b == 42 || b == 47 || b == 38 || b == 124 || b == 94 || b == 33 || b == 60 || b == 62 || b == 61) || s[i + 1] == b && (b == 60 || b == 62 || b == 38 || b == 124 || b == 43))
             let size: u64 = if !two { 1 } else if (b == 60 || b == 62) && s[i + 1] == b && i + 2 < n && s[i + 2] == 61 { 3 } else { 2 }
             out.push(VkToken { kind: VKX_SIGN, v: vk_name_of(s[i..i + size]) })
             i += size
@@ -695,7 +695,7 @@ fn vk_array(mut p: VkSpv, v: u64, class: u32, t: u32, n: u32) -> u32 {
     let id = vk_id(mut p)
     if class == 7 { vk_op(mut p.vars, 59, [ty, id, class]) } else {
         vk_op(mut p.decls, 59, [ty, id, class])
-        p.faces.push(id)
+        if class != 6 { p.faces.push(id) }
     }
     p.names.push(VkName { v, kind: VKN_ARRAY, t, id, extra: class })
     id
@@ -731,6 +731,41 @@ fn vk_statement(mut p: VkSpv) {
         if vk_skip(mut p, "else") { vk_statement(mut p) }
         if !p.done { vk_op(mut p.body, 249, [end]) }
         vk_label(mut p, end)
+        return
+    }
+    if vk_skip(mut p, "for") {
+        let had = p.names.len()
+        vk_want(mut p, "(")
+        vk_statement(mut p)
+        let head = vk_id(mut p)
+        let check = vk_id(mut p)
+        let body = vk_id(mut p)
+        let next = vk_id(mut p)
+        let end = vk_id(mut p)
+        vk_op(mut p.body, 249, [head])
+        vk_label(mut p, head)
+        vk_op(mut p.body, 246, [end, next, 0])
+        vk_op(mut p.body, 249, [check])
+        vk_label(mut p, check)
+        let c = vk_expr(mut p)
+        vk_want(mut p, ";")
+        if c.t != VKT_BOOL { vk_fail(mut p) }
+        vk_op(mut p.body, 250, [c.id, body, end])
+        let n = vk_find(p, vk_take(mut p).v)
+        if n.kind != VKN_VAR || n.t != VKT_INT { vk_fail(mut p) }
+        vk_want(mut p, "++")
+        vk_want(mut p, ")")
+        vk_label(mut p, body)
+        vk_statement(mut p)
+        if !p.done { vk_op(mut p.body, 249, [next]) }
+        vk_label(mut p, next)
+        let old = vk_load(mut p, VKT_INT, n.id)
+        let one = vk_const(mut p, VKT_INT, 1)
+        let sum = vk_binary(mut p, 0x2B, old, one)
+        vk_store(mut p, n.id, sum)
+        vk_op(mut p.body, 249, [head])
+        vk_label(mut p, end)
+        p.names.truncate(had)
         return
     }
     if vk_skip(mut p, "return") {
@@ -782,11 +817,8 @@ fn vk_statement(mut p: VkSpv) {
     if n.kind == VKN_ARRAY {
         p.at += 1
         let at = vk_element(mut p, n)
-        vk_want(mut p, "=")
-        let v = vk_expr(mut p)
+        vk_assign(mut p, VkName { v: 0, kind: VKN_VAR, t: n.t, id: at, extra: 0 })
         vk_want(mut p, ";")
-        if v.t != n.t { vk_fail(mut p) }
-        vk_store(mut p, at, v)
         return
     }
     if n.kind != VKN_VAR {
@@ -927,7 +959,7 @@ fn vk_declare(mut p: VkSpv) {
     let where = if vk_skip(mut p, "centroid") { 16u32 } else if vk_skip(mut p, "sample") { 17 } else { 0 }
     let how = vk_take(mut p).v
     if how == vk_name("uniform") {
-        if vk_is(p, "U") || vk_is(p, "W") {
+        if vk_is(p, "U") || vk_is(p, "W") || vk_is(p, "KEY") {
             let place: u32 = if vk_take(mut p).v == vk_name("U") { 0 } else { 2 }
             vk_block(mut p, place)
             return
@@ -1099,10 +1131,19 @@ pub fn vk_compile(text: [u8], fragment: bool) -> Vec<u32> {
         } else if vk_type_named(x) is .Some(t) {
             p.at += 1
             if vk_peek(p, 1).v == vk_name("(") { vk_function(mut p, t) } else {
-                let v = vk_take(mut p).v
-                let id = vk_global(mut p, 6, t)
-                p.names.push(VkName { v, kind: VKN_VAR, t, id, extra: 0 })
-                vk_want(mut p, ";")
+                while !p.failed {
+                    let v = vk_take(mut p).v
+                    if vk_skip(mut p, "[") {
+                        let count = vk_take(mut p).v.to_u32()
+                        vk_want(mut p, "]")
+                        let _ = vk_array(mut p, v, 6, t, count)
+                    } else {
+                        let id = vk_global(mut p, 6, t)
+                        p.names.push(VkName { v, kind: VKN_VAR, t, id, extra: 0 })
+                    }
+                    if vk_skip(mut p, ";") { break }
+                    vk_want(mut p, ",")
+                }
             }
         } else { vk_declare(mut p) }
     }

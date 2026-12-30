@@ -321,12 +321,6 @@ for r in ['gl-fast'] + ['metal-fast'] * (sys.platform == 'darwin'):
             if vertices == 'gpu' and k == 0: continue
             bad = [k for k in want if want[k] != got.get(k)]
             report(f'{mode[0] if vertices == "cpu" else "listed"} programs, {r}', len(want) == 12500 and not bad, f'{len(want)} hashes, {len(bad)} differ from those of special ones {bad[:6]}')
-    # Nor with the settings that filter otherwise; the fourth scene is a floor.
-    def floor(mode, *how):
-        run('--renderer', r, '--scale', 2, '--shaders', mode, *how, '--shot', os.path.join(folder, 'floor'), 150, '--fields', 150, dol('nicetest.dol'), GEKKO_VERTICES='cpu')
-        return open(os.path.join(folder, 'floor150.bmp'), 'rb').read()
-    a, b, plain = floor('wait', '--anisotropy', 16), floor('general', '--anisotropy', 16), floor('general')
-    report(f'general program with anisotropic filtering, {r}', a == b != plain, 'as the special ones')
     folder = tempfile.mkdtemp()
     def listed():
         t = run('--renderer', r, '--shaders', 'background', '--warm', '--programs', folder, '--fields', 900, dol('gltest.dol'), MTL_DEBUG_LAYER='1')
@@ -347,9 +341,9 @@ for r in ['gl-fast'] + ['metal-fast'] * (sys.platform == 'darwin'):
 # The same with Vulkan, watched by its validation layers if they are installed: a complaint ends the emulator with 3.
 # "fetch" blends in the program by reading the framebuffer, as on a phone that does so in order; elsewhere it draws
 # one triangle at a time.
-def vulkan(renderer, name, vk, **env):
+def vulkan(renderer, name, vk, *how, **env):
     for v in vk + ',validate', vk:
-        t = run('--renderer', renderer, dol(name), vk=v, **env)
+        t = run('--renderer', renderer, *how, dol(name), vk=v, **env)
         if 'vulkan: no instance' not in t: break
     said = [l for l in t.splitlines() if l.startswith('vulkan: ')][2:]
     return t, said, 'watched' if 'validate' in v else 'not watched: no validation layers'
@@ -363,6 +357,33 @@ else:
     t, said, how = vulkan('vulkan-fast', 'gltest.dol', '')
     bad = [k for k in sw if not near(vk.get(k, 0), bench(t).get(k, 99))]
     report('framebuffer access, fast Vulkan', not bad and not said, f'{len(bad)} differ by more than one step {bad[:6]}; {how}, {len(said)} complaints {said[:1]}')
+    # The files with pipelines for the next run, if they are damaged or another driver's. They have to be whole again after.
+    folder = tempfile.mkdtemp()
+    def kept():
+        t, said, _ = vulkan('vulkan-fast', 'gltest.dol', '', '--programs', folder)
+        return bench(t), said, [open(os.path.join(folder, 'vulkan.' + f), 'rb').read() for f in ('cache', 'keys')]
+    first, said, whole = kept()
+    good = len(first) == 236 and not said and min(map(len, whole)) > 1000
+    for k, f in enumerate(('cache', 'keys')):
+        w = whole[k]
+        for harm in w[:len(w) * 2 // 3], w[:len(w) // 2] + bytes([w[len(w) // 2] ^ 1]) + w[len(w) // 2 + 1:], w[:4] + b'\1\2\3\4' + w[8:], b'':
+            open(os.path.join(folder, 'vulkan.' + f), 'wb').write(harm)
+            again, said, now = kept()
+            good = good and again == first and len(said) == (k == 0 and harm != b'') and now[1] == whole[1] and len(now[0]) == len(whole[0])
+            again, said, _ = kept()
+            good = good and again == first and not said
+    report('kept pipelines, Vulkan', good, f'{len(whole[0])} bytes, the same after damage')
+    # The general programs, as above. Lists are only for the GPU's vertices, and the first run with one makes it.
+    folder = tempfile.mkdtemp()
+    listed = ['background', '--warm', '--programs', folder]
+    for vk, vertices, modes in ('fetch', 'cpu', [['general'], ['background']]), ('nofetch', 'cpu', [['general'], ['background']]), ('nofetch', 'gpu', [listed] * 3):
+        want = lines(vulkan('vulkan-fast', 'gxtest.dol', vk, GEKKO_VERTICES=vertices)[0])
+        for k, mode in enumerate(modes):
+            t, said, how = vulkan('vulkan-fast', 'gxtest.dol', vk, '--shaders', *mode, GEKKO_VERTICES=vertices)
+            if mode == listed and k < 2: continue
+            got = lines(t)
+            bad = [k for k in want if want[k] != got.get(k)]
+            report(f'{mode[0] if vertices == "cpu" else "listed"} programs, vulkan-fast {vk}', len(want) == 12500 and not bad and not said, f'{len(want)} hashes, {len(bad)} differ from those of special ones {bad[:6]}; {how}, {len(said)} complaints {said[:1]}')
     # Without reading the framebuffer, logic operations need the driver's help. MoltenVK offers none, which spoils
     # 32 scenes; one that does has OpenGL's 27.
     # "Vertices too" adds what it does on Metal, see above.
@@ -397,6 +418,10 @@ for r in ['gl'] + ['metal'] * (sys.platform == 'darwin') + ['vulkan'] * (scene('
     own = [scene(r + '-fast', k) for k in (1, 3)]
     sharp = [scene(r + '-fast', k, '--anisotropy', 16) for k in (1, 3)]
     report('anisotropic filtering, ' + r, None not in own and own[0] == sharp[0] and own[1] != sharp[1], 'changes the floor and leaves unfiltered textures alone')
+    # The general program filters like the special ones.
+    twice = lambda mode, *how: scene(r + '-fast', 3, '--scale', 2, '--shaders', mode, *how, GEKKO_VERTICES='cpu')
+    a, b, plain = twice('wait', '--anisotropy', 16), twice('general', '--anisotropy', 16), twice('general')
+    report('general program with anisotropic filtering, ' + r, None not in (a, plain) and a == b != plain, 'as the special ones')
     wide = [scene(r + '-fast', k, '--aspect', '16:9') for k in (4, 5)]
     auto = [scene(r + '-fast', k, '--aspect', 'auto') for k in (4, 5)]
     more = scene(r + '-fast', 4, '--aspect', '16:9', '--widescreen-hack', 'on')
@@ -481,14 +506,13 @@ for r in ['gl'] + ['metal'] * (sys.platform == 'darwin') + ['vulkan'] * (scene('
     show = lambda p, how='wait': scene(r + '-fast', 3, *p, GEKKO_TEXTURES=how)
     a, b = show(red), show(near)
     report('texture packs, ' + r, own is not None and show(same) == show(bad) == own != a != b and show(bc1) == show(bc1, 'unpack') == a and show(bc7) == show(bc7, 'unpack') == b, 'PNG and compressed ones, unpacked by the GPU or by us')
-    if r != 'vulkan':
-        # Twice the size, with every level the other way round in brightness.
-        def double(w, h, t):
-            rows = [b''.join(bytes(255 - v for v in t[k:k + 3]) + t[k + 3:k + 4] for k in range(y * w * 4, (y + 1) * w * 4, 4) for _ in range(2)) for y in range(h)]
-            return '.png', png(2 * w, 2 * h, b''.join(row * 2 for row in rows))
-        large = pack('large', double)
-        seen = [[scene(r + how, k, '--shaders', m, *large, GEKKO_VERTICES='cpu', GEKKO_TEXTURES='wait') for k in (0, 3)] for how in ('', '-fast') for m in ('wait', 'general')]
-        report('general program with texture packs, ' + r, None not in seen[0] and seen[0] == seen[1] and seen[2] == seen[3] and own != seen[2][1], 'as the special ones')
+    # Twice the size, with every level the other way round in brightness.
+    def double(w, h, t):
+        rows = [b''.join(bytes(255 - v for v in t[k:k + 3]) + t[k + 3:k + 4] for k in range(y * w * 4, (y + 1) * w * 4, 4) for _ in range(2)) for y in range(h)]
+        return '.png', png(2 * w, 2 * h, b''.join(row * 2 for row in rows))
+    large = pack('large', double)
+    seen = [[scene(r + how, k, '--shaders', m, *large, GEKKO_VERTICES='cpu', GEKKO_TEXTURES='wait') for k in (0, 3)] for how in ('', '-fast') for m in ('wait', 'general')]
+    report('general program with texture packs, ' + r, None not in seen[0] and seen[0] == seen[1] and seen[2] == seen[3] and own != seen[2][1], 'as the special ones')
 
 for n in 'mp3player', 'oggplayer', 'modplay':
     wav = os.path.join(tmp, n + '.wav')
