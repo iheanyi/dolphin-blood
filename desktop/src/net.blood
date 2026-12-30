@@ -4,7 +4,8 @@
 namespace desktop
 
 priv extern service Again {
-    fn execvp(file: u64, args: u64) -> i32 = "execvp";
+    fn execv(file: u64, args: u64) -> i32 = "execv";
+    fn own_path(to: u64, size: u64) -> i32 = "_NSGetExecutablePath";
     fn SDL_StartTextInput(window: u64) -> bool = "SDL_StartTextInput";
     fn SDL_StopTextInput(window: u64) -> bool = "SDL_StopTextInput";
     fn SDL_GetClipboardText() -> u64 = "SDL_GetClipboardText";
@@ -232,13 +233,18 @@ fn net_again(how: str) needs { std.Unsafe, gekko.Host, Again, std.sys.Env, std.s
         }
     }
     if how != "" { all.push(how.clone()) }
-    let list = gekko.Host.zeroed(all.len() * 8 + 8)
+    // The program's own name comes first, and `args` doesn't have it.
+    let own = gekko.Host.zeroed(4096)
+    let list = gekko.Host.zeroed(all.len() * 8 + 16)
+    gekko.st32(own, 4000)
+    if Again.own_path(own + 8, own) != 0 { return }
+    gekko.st64(list, own + 8)
     for i in 0..all.len() {
         let b = std.bytes.of_str(all[i])
         let to = gekko.Host.zeroed(b.len() + 1)
         for n in 0..b.len() { gekko.st8(to + n, b[n]) }
-        gekko.st64(list + i * 8, to)
+        gekko.st64(list + i * 8 + 8, to)
     }
-    let _ = Again.execvp(gekko.ld64(list), list)
+    let _ = Again.execv(own + 8, list)
     std.sys.Stdio.eprintln("the app could not start itself again")
 }
