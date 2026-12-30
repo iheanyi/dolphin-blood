@@ -13,7 +13,7 @@ namespace gekko
 
 pub const NP_PROTOCOL: u32 = 1
 /// Two versions of the emulator are two different machines. The same as in AndroidManifest.xml, which check_np.py looks at.
-pub const NP_VERSION: str = "0.15"
+pub const NP_VERSION: str = "0.18"
 pub const NP_PORT: u32 = 26403
 const NP_MAGIC: u32 = 0x504E_4244 // "DBNP"
 
