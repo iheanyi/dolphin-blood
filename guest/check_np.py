@@ -192,6 +192,33 @@ def check(gekko, here, tmp, report):
     # One that is killed is noticed as well.
     b.p.kill(); b.end(); a.end()
     report('port closed during the game, and a player who is killed', shut and a.code == 0 and 'left' in a.said and len(a.hashes) == 4000, 'the other plays on' if shut else a.said[-300:])
+
+    # The Mac app, in windows: hosting with the menu, typing an address with a gamepad's buttons, chatting and pausing during
+    # the game, and the same picture at the end. Nobody's own cards or console settings are written.
+    app = os.path.join(here, '..', 'out', 'desktop')
+    if os.path.exists(app):
+        UP, DOWN, LEFT, RIGHT, SOUTH, START, F1, keys = 1011, 1012, 1013, 1014, 1000, 1006, 58, '1234567890.:'
+        joins, at = [DOWN, SOUTH], 0
+        for ch in f'127.0.0.1:{HOST}':
+            to = keys.index(ch)
+            joins += [RIGHT if to > at else LEFT] * abs(to - at) + [SOUTH]
+            at = to
+        # First tenths of a second, then fields, then tenths since the menu opened.
+        plays = [(20, SOUTH), (300, F1), (3, DOWN), (5, SOUTH), (8, SOUTH), (12, START), (15, UP), (17, SOUTH)], [(5 + k, key) for k, key in enumerate(joins + [START, SOUTH])]
+        pair, dirs = [], [os.path.join(tmp, f'npapp{k}') for k in range(2)]
+        for d, name, press in zip(dirs, ('Ada', 'Bob'), plays):
+            os.makedirs(d)
+            open(os.path.join(d, 'netplay.ini'), 'w').write(f'[Netplay]\nPort = {HOST}\nName = {name}\n')
+            pair.append(subprocess.Popen([app, '--renderer', 'software', '--saves', d, '--netplay', '--players', '2', '--shot', os.path.join(d, 'shot.bmp'), '600', *(x for p in press for x in ('--key', str(p[0]), str(p[1]))), dol('gxSprites.dol')],
+                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env={**os.environ, 'SDL_AUDIO_DRIVER': 'dummy'}))
+        said = []
+        for p in pair:
+            try: said.append(p.communicate(timeout=90)[0].decode('latin-1'))
+            except subprocess.TimeoutExpired: p.kill(); said.append(p.communicate()[0].decode('latin-1') + 'stopped after 90 s')
+        shots = [open(os.path.join(d, 'shot.bmp'), 'rb').read() if os.path.exists(os.path.join(d, 'shot.bmp')) else b'' for d in dirs]
+        own = [n for d in dirs for n in os.listdir(d) if n.endswith('.raw')]
+        good = shots[0] == shots[1] != b'' and 'Ada stopped the game' in said[1] and 'Ada: A' in said[1] and 'Ada goes on' in said[1] and 'Out of step' not in ''.join(said) and not own
+        report('netplay in the Mac app', good, 'an address typed with a gamepad, chat, a pause, and the same picture after 600 fields' if good else f'{own} ' + ' / '.join(x[-300:] for x in said))
     turn.close()
 
     # Two versions of the emulator don't fit together, so netplay has to know its own.
