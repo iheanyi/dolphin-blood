@@ -1,0 +1,65 @@
+/// Writes the DSP's instructions as text, in the way of Dolphin's DSPDisassembler.cpp. Its tables are in db_dspdata.blood.
+namespace gekko
+
+fn db_hex4(v: u32) -> str { hex8(v)[4..8].clone() }
+fn db_dsp_name(v: u32) -> str {
+    for q in DB_DSP_IO { if q.0 == v { return q.1.clone() } }
+    "0x${db_hex4(v)}"
+}
+@overflow(wrap)
+fn db_dsp_args(p: str, one: u32, two: u32) -> str {
+    let out = ""
+    let b = std.bytes.of_str(p)
+    let k: u64 = 0
+    while k + 9 <= b.len() {
+        if k != 0 { out.push(", ") }
+        let mask: u32 = 0
+        for q in 5..9u64 { mask = mask << 4 | db_digit(b[k + q]) }
+        let v = (if b[k + 3] == 48 { one } else { two }) & mask
+        let by = b[k + 4].to_u32()
+        v = if by >= 97 { v << (by - 97) } else { v >> (by - 48) }
+        let first = db_digit(b[k + 1]) << 4 | db_digit(b[k + 2])
+        out.push(match b[k] {
+            114 => "$$${DB_DSP_REGS[(v | first).to_u64()]}",
+            110 => "$$${DB_DSP_REGS[(v & 1 ^ 1 | first).to_u64()]}",
+            112 => "@$$${DB_DSP_REGS[v.to_u64()]}",
+            // The shifts take a signed number.
+            105 => if mask == 0x3F { "#${if (v & 32) != 0 { db_signed(v - 64) } else { "$v" }}" } else { "#0x${hex8(v)[6..8]}" },
+            73 => "#0x${db_hex4(v)}",
+            77 => "@${db_dsp_name(v)}",
+            109 => "@${db_dsp_name(((v << 24).to_i32() >> 24).to_u32() & 0xFFFF)}",
+            _ => db_dsp_name(v),
+        })
+        k += 9
+    }
+    out
+}
+/// The instruction whose words are `one` and, if it has two, `two`: its text and how many it has.
+fn db_dsp_text(one: u32, two: u32) -> (str, u32) {
+    let name = "CW"
+    let args = db_dsp_name(one)
+    let n: u32 = 1
+    let known = false
+    for q in DB_DSP {
+        if (one & q.1) == q.0 {
+            name = q.3.clone()
+            args = db_dsp_args(q.4, one, two)
+            n = q.2
+            known = true
+            break
+        }
+    }
+    let beside = if one >> 12 == 3 { one & 0x7F } else { one & 0xFF }
+    let more = ""
+    if known && one >= 0x3000 && beside != 0 {
+        for q in DB_DSP_MORE {
+            if (beside & q.1) == q.0 {
+                name = "$name'${q.3}"
+                more = "${if args == "" { "" } else { " " }}: ${db_dsp_args(q.4, one, two)}"
+                break
+            }
+        }
+    }
+    while name.len() < 12 { name.push(" ") }
+    ("$name$args$more${if known { "" } else { " ; unknown" }}", n)
+}

@@ -1,0 +1,91 @@
+/// Bad commands, expressions and files of symbols for the debugger, for `gekko --fuzz-debugger`. See `db_fuzz_talk`.
+namespace gekko
+
+const DB_FUZZ: [str; 52] = [
+    "help", "cycles", "print r3+0x10*(4-2)", "print (r1&0xffff)>>3 || f1<2.5 && !lr", "print read_u32(0x80000000)+u8(-1)", "print streq(80000000,\"GALE\")", "print callstack(\"main\")", "print ((((((((1))))))))", "p r5=7,2",
+    "regs", "regs all", "regs float", "regs ps1_3", "dis 80003100 4", "dis pc-8 3", "dis", "dsp", "dsp 8000 5", "dsp 0 3", "bt", "bt 80000000", "threads", "thread", "thread 0xffffffff", "mem 80000000 100", "mem 0xfffffff0 64", "poke f64 0x81000000 1.5",
+    "poke s8 0x81000000 -3", "poke u32 0 1", "fill 0x81000000 64 0xff", "break 80003100 log go if r3 == 4", "break main once", "watch rw 0x81000000 8 log if read_u16(r4) != 0", "watch w r1 0", "breaks", "delete all", "delete 3", "enable 2",
+    "disable all", "search new u32 0x81000000 4096", "search new f32 any 0x81000100 77", "search = 0", "search <", "search list 5", "search end", "dump ram x", "dump 0x81000000 16 x", "gfx bp GEN", "gfx xf VIEW", "hw VI", "sym list a", "profile list 3 runs",
+]
+fn db_fuzz_command(mut r: Rng) -> str { DB_FUZZ[pick(mut r, 52).to_u64()].clone() }
+
+const DB_FUZZ_MAP: str = ".text section layout\n  Starting        Virtual\n  address  Size   address\n  -----------------------\n  00000000 000040 80003100  1 .text \tos.a start.c\n  00000000 000020 80003100  4 start \tos.a start.c\n  00000020 000020 80003120  4 stop (entry of start) \tos.a start.c\n  UNUSED   000020 ........ gone os.a start.c\n\n.data section layout\n  00000000 000040 81000000 00000100  4 table \tos.a start.c\n"
+
+/// `rounds` damaged files of symbols; what comes of them must be in order and findable.
+@overflow(wrap)
+fn db_fuzz_files(c: Cpu, rounds: u64, mut r: Rng) -> bool needs { std.Unsafe, Host, Pool } {
+    let d = Db.new()
+    d.mild = true
+    // An ELF file with a table of symbols and one of names, and a file of two signatures.
+    let elf: Vec<u8> = [0x7F, 0x45, 0x4C, 0x46, 1, 2, 1]
+    while elf.len() < 52 + 3 * 40 + 3 * 16 + 16 { elf.push(0) }
+    let set = [(16u64, 2u64), (18, 20), (34, 52), (46, 40), (48, 3)]
+    for q in set {
+        elf[q.0] = (q.1 >> 8).to_u8()
+        elf[q.0 + 1] = (q.1 & 255).to_u8()
+    }
+    let small = [(52u64 + 40 + 7, 2u8), (52 + 40 + 19, 172), (52 + 40 + 23, 48), (52 + 40 + 27, 2), (52 + 80 + 7, 3), (52 + 80 + 19, 220), (52 + 80 + 23, 16)]
+    for q in small { elf[q.0] = q.1 }
+    for k in 0..3u64 {
+        let e = 172 + k * 16
+        elf[e + 3] = (k * 4).to_u8()
+        elf[e + 4] = 0x80
+        elf[e + 6] = 0x31
+        elf[e + 7] = (k * 16).to_u8()
+        elf[e + 11] = 16
+        elf[e + 12] = 2
+        elf[e + 15] = 1
+        for q in 0..3u64 { elf[220 + k * 4 + q] = 97 + (k + q).to_u8() }
+    }
+    let signs: Vec<u8> = [2, 0, 0, 0]
+    while signs.len() < 4 + 2 * 136 { signs.push(if signs.len() % 136 < 40 { 65 } else { 0 }) }
+    for n in 0..rounds {
+        let kind = if n % 64 == 63 { 2u32 } else { pick(mut r, 2) }
+        let b: Vec<u8> = match kind {
+            0 => std.bytes.of_str(DB_FUZZ_MAP),
+            1 => elf.clone(),
+            _ => signs.clone(),
+        }
+        for _ in 0..pick(mut r, 8) {
+            let k = pick(mut r, b.len().to_u32() + 1).to_u64()
+            match pick(mut r, 5) {
+                0 | 1 => if k < b.len() { b[k] = next(mut r).to_u8() },
+                2 => if k < b.len() { b[k] = std.bytes.of_str("0f \n\t(")[pick(mut r, 6).to_u64()] },
+                3 => if k < b.len() { b[k] = 255 },
+                _ => if kind != 2 && pick(mut r, 4) == 0 { b.truncate(k) },
+            }
+        }
+        // Finding every function each time would take too long, and needs none.
+        let _ = if kind == 2 { db_signatures(d, c).len().to_u32() } else { db_syms_from(mut d, c, b, pick(mut r, 4) == 0).len().to_u32() }
+        for k in 0..d.syms.len() {
+            if k != 0 && d.syms[k - 1].at >= d.syms[k].at { return false }
+            if db_sym_at(d, d.syms[k].at) != .Some(k) { return false }
+        }
+        if n == 0 { if db_signed_by(mut d, c, signs) == "" { return false } }
+        let _ = db_map_text(d)
+        d.syms.clear()
+    }
+    true
+}
+
+/// Checksums of the text of all 65536 words of the sound processor's code and of 200,000 of the game's. `check_db.py` has
+/// what they were when the texts were compared with those of Dolphin's disassembler and of GNU objdump.
+@overflow(wrap)
+fn db_text_sums() -> str {
+    let a: u32 = 0x811C_9DC5
+    for v in 0..65536u32 {
+        let q = db_dsp_text(v, v * 40503 >> 3 & 0xFFFF)
+        for b in std.bytes.of_str(q.0) { a = (a ^ b.to_u32()) * 0x100_0193 }
+        a = (a ^ q.1) * 0x100_0193
+    }
+    let e: u32 = 0x811C_9DC5
+    let s: u32 = 1
+    for k in 0..200_000u32 {
+        s = s * 1_664_525 + 1_013_904_223
+        // Every primary opcode, and those with many below them more often.
+        let i = s >> 6 | (if (k & 1) == 0 { k >> 1 & 63 } else { [4u32, 19, 31, 59, 63, 31, 31, 4][(k >> 1 & 7).to_u64()] }) << 26
+        let q = db_ppc(i, 0x8000_0000)
+        for t in [q.0, q.1] { for b in std.bytes.of_str(t) { e = (e ^ b.to_u32()) * 0x100_0193 } }
+    }
+    "texts ${hex8(a)} ${hex8(e)}"
+}

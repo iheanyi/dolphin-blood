@@ -1,0 +1,250 @@
+/// Expressions for the debugger: conditions of breakpoints, addresses and values in commands. After Dolphin's
+/// Expression.cpp and the small language it uses: C's operators over doubles, registers and functions by name.
+/// Names of symbols are ours. A plain 80003100 is an address, as nobody means the decimal number.
+namespace gekko
+
+struct DbText { b: Vec<u8>, at: u64, bad: bool, depth: u32, mute: u32 }
+
+/// Whole number in `v`, 0 if there is none that fits.
+fn db_int(v: f64) -> i64 { if v > -9.2e18 && v < 9.2e18 { v.to_i64() } else if v >= 9.2e18 && v < 1.8e19 { v.to_u64().cast_signed() } else { 0 } }
+fn db_u32(v: f64) -> u32 { (db_int(v) & 0xFFFF_FFFF).to_u32() }
+fn db_flag(on: bool) -> f64 { if on { 1.0 } else { 0.0 } }
+
+/// The value of `s`; none if it isn't an expression.
+fn db_value(d: Db, c: Cpu, s: str) -> Option<f64> needs { std.Unsafe, Pool } {
+    let t = DbText { b: std.bytes.of_str(s), at: 0, bad: false, depth: 0, mute: 0 }
+    if t.b.len() > 1000 { return .None }
+    let v = db_level(mut t, d, c, 0)
+    db_blank(mut t)
+    if t.bad || t.at != t.b.len() { .None } else { .Some(v) }
+}
+/// Whether a breakpoint's condition holds. None at all does.
+fn db_true(d: Db, c: Cpu, cond: str) -> bool needs { std.Unsafe, Pool } { cond == "" || (db_value(d, c, cond) ?? 0.0) != 0.0 }
+
+fn db_blank(mut t: DbText) { while t.at < t.b.len() && t.b[t.at] <= 32 { t.at += 1 } }
+fn db_is(mut t: DbText, s: str) -> bool {
+    db_blank(mut t)
+    let w = std.bytes.of_str(s)
+    if t.b.len() - t.at < w.len() { return false }
+    for k in 0..w.len() { if t.b[t.at + k] != w[k] { return false } }
+    t.at += w.len()
+    true
+}
+const DB_OPS: [(u32, str); 19] = [
+    (0, "||"), (1, "&&"), (5, "=="), (5, "!="), (7, "<<"), (7, ">>"), (6, "<="), (6, ">="), (6, "<"), (6, ">"),
+    (2, "|"), (3, "^"), (4, "&"), (8, "+"), (8, "-"), (10, "**"), (9, "*"), (9, "/"), (9, "%"),
+]
+/// Operators that bind at least as tightly as `least`.
+fn db_level(mut t: DbText, d: Db, c: Cpu, least: u32) -> f64 needs { std.Unsafe, Pool } {
+    t.depth += 1
+    if t.depth > 60 { t.bad = true }
+    let a = if t.bad { 0.0 } else { db_unary(mut t, d, c) }
+    while !t.bad {
+        let from = t.at
+        let op = ""
+        let how: u32 = 0
+        for q in DB_OPS {
+            if db_is(mut t, q.1) {
+                op = q.1.clone()
+                how = q.0
+                break
+            }
+        }
+        if op == "" || how < least {
+            t.at = from
+            break
+        }
+        // The right side doesn't count, and must not do anything, if the left one decides.
+        let skip = op == "&&" && a == 0.0 || op == "||" && a != 0.0
+        if skip { t.mute += 1 }
+        let b = db_level(mut t, d, c, how + 1)
+        if skip { t.mute -= 1 }
+        let (x, y) = (db_int(a), db_int(b))
+        a = match op {
+            "||" => if a != 0.0 { a } else { b },
+            "&&" => if a == 0.0 { 0.0 } else { b },
+            "==" => db_flag(a == b),
+            "!=" => db_flag(a != b),
+            "<=" => db_flag(a <= b),
+            ">=" => db_flag(a >= b),
+            "<" => db_flag(a < b),
+            ">" => db_flag(a > b),
+            "<<" => (x << (y & 63)).to_f64(),
+            ">>" => (x >> (y & 63)).to_f64(),
+            "|" => (x | y).to_f64(),
+            "^" => (x ^ y).to_f64(),
+            "&" => (x & y).to_f64(),
+            "+" => a + b,
+            "-" => a - b,
+            "**" => std.f64.pow(a, b),
+            "*" => a * b,
+            "/" => a / b,
+            _ => if x == 0 && a != 0.0 || y == 0 || y == -1 { 0.0 } else { (x % y).to_f64() },
+        }
+    }
+    t.depth -= 1
+    a
+}
+fn db_unary(mut t: DbText, d: Db, c: Cpu) -> f64 needs { std.Unsafe, Pool } {
+    t.depth += 1
+    let v = 0.0
+    if t.depth > 60 { t.bad = true } else if db_is(mut t, "-") { v = 0.0 - db_unary(mut t, d, c) } else if db_is(mut t, "!") { v = db_flag(db_unary(mut t, d, c) == 0.0) } else if db_is(mut t, "~") {
+        v = (~db_int(db_unary(mut t, d, c))).to_f64()
+    } else if db_is(mut t, "(") {
+        v = db_level(mut t, d, c, 0)
+        if !db_is(mut t, ")") { t.bad = true }
+    } else { v = db_atom(mut t, d, c) }
+    t.depth -= 1
+    v
+}
+fn db_word(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == 95 || b == 46 || b == 58 || b == 36 || b >= 128 }
+/// Looks like an address: eight digits, the first of which says so.
+fn db_is_address(w: [u8]) -> bool {
+    if w.len() != 8 { return false }
+    for b in w { if db_digit(b) > 15 { return false } }
+    let q = db_digit(w[0])
+    q == 8 || q == 9 || q == 12 || q == 14
+}
+/// A number, register, symbol or call of a function.
+@overflow(wrap)
+fn db_atom(mut t: DbText, d: Db, c: Cpu) -> f64 needs { std.Unsafe, Pool } {
+    db_blank(mut t)
+    let from = t.at
+    while t.at < t.b.len() && db_word(t.b[t.at]) { t.at += 1 }
+    if t.at == from {
+        t.bad = true
+        return 0.0
+    }
+    let w: Vec<u8> = []
+    for k in from..t.at { w.push(t.b[k]) }
+    if db_is_address(w) {
+        let at: u64 = 0
+        return (db_number(w, mut at) ?? 0).to_f64()
+    }
+    let name = std.text.from_utf8_lossy(w)
+    if std.text.is_ascii_digit(w[0]) {
+        if w.len() > 2 && w[0] == 48 && (w[1] | 32) == 120 {
+            let at: u64 = 2
+            if db_number(w, mut at) is .Some(v) { if at == w.len() { return v.to_f64() } }
+            t.bad = true
+            return 0.0
+        }
+        return std.num.parse_f64(name) catch {
+            _ => {
+                t.bad = true
+                0.0
+            }
+        }
+    }
+    if db_is(mut t, "(") { return db_call(mut t, d, c, name) }
+    let low = std.text.ascii_lower_str(name)
+    if db_reg_named(low) is .Some(n) {
+        let from = t.at
+        if db_is(mut t, "=") && !db_is(mut t, "=") {
+            let v = db_level(mut t, d, c, 0)
+            if !t.bad && t.mute == 0 { db_set_reg(c, n, if n >= 32 && n < 64 || n >= 143 && n < 175 { v.to_bits() } else { db_u32(v).to_u64() }) }
+            return v
+        }
+        t.at = from
+        return if n >= 32 && n < 64 || n >= 143 && n < 175 { std.f64.from_bits(db_reg(c, n)) } else { db_reg(c, n).to_f64() }
+    }
+    if db_sym_named(d, name) is .Some(k) { return d.syms[k].at.to_f64() }
+    t.bad = true
+    0.0
+}
+/// Kinds of values in memory: letter, bytes.
+fn db_kind(s: str) -> Option<(u8, u64)> {
+    match s {
+        "u8" | "byte" => .Some((117, 1)),
+        "u16" => .Some((117, 2)),
+        "u32" => .Some((117, 4)),
+        "u64" => .Some((117, 8)),
+        "s8" => .Some((115, 1)),
+        "s16" => .Some((115, 2)),
+        "s32" => .Some((115, 4)),
+        "s64" => .Some((115, 8)),
+        "f32" => .Some((102, 4)),
+        "f64" => .Some((102, 8)),
+        _ => .None,
+    }
+}
+@overflow(wrap)
+fn db_signed_of(v: u64, n: u64) -> i64 { (v << (64 - n * 8).to_u32()).cast_signed() >> (64 - n * 8).to_i64() }
+/// `v`, `n` bytes from memory, as a number.
+fn db_as(kind: u8, n: u64, v: u64) -> f64 {
+    if kind == 102 { return if n == 8 { std.f64.from_bits(v) } else { std.f32.from_bits((v & 0xFFFF_FFFF).to_u32()).to_f64() } }
+    if kind == 115 { db_signed_of(v, n).to_f64() } else { v.to_f64() }
+}
+/// The bytes for a number, the reverse of `db_as`.
+fn db_raw(kind: u8, n: u64, v: f64) -> u64 {
+    let b = if kind == 102 { if n == 8 { v.to_bits() } else { v.to_f32().to_bits().to_u64() } } else { db_int(v).cast_unsigned() }
+    if n == 8 { b } else { b & ((1u64 << (n * 8).to_u32()) - 1) }
+}
+fn db_load(c: Cpu, ea: u32, n: u64) -> Option<u64> needs { std.Unsafe } {
+    let b = db_bytes(c, ea, n)
+    if b.len() != n { return .None }
+    let v: u64 = 0
+    for q in b { v = v << 8 | q.to_u64() }
+    .Some(v)
+}
+fn db_store(c: Cpu, ea: u32, n: u64, v: u64) -> bool needs { std.Unsafe } {
+    let b: Vec<u8> = []
+    for k in 0..n { b.push((v >> ((n - 1 - k) * 8).to_u32() & 255).to_u8()) }
+    db_poke(c, ea, b)
+}
+fn db_call(mut t: DbText, d: Db, c: Cpu, name: str) -> f64 needs { std.Unsafe, Pool } {
+    let args: Vec<f64> = []
+    let words: Vec<str> = []
+    while !t.bad && !db_is(mut t, ")") {
+        if args.len() != 0 && !db_is(mut t, ",") || args.len() == 4 {
+            t.bad = true
+            break
+        }
+        if db_is(mut t, "\"") {
+            let w: Vec<u8> = []
+            while t.at < t.b.len() && t.b[t.at] != 34 {
+                w.push(t.b[t.at])
+                t.at += 1
+            }
+            if !db_is(mut t, "\"") { t.bad = true }
+            words.push(std.text.from_utf8_lossy(w))
+            args.push(0.0)
+        } else {
+            words.push("")
+            args.push(db_level(mut t, d, c, 0))
+        }
+    }
+    if t.bad { return 0.0 }
+    if args.len() == 1 {
+        if name.starts_with("read_") { if db_kind(name[5..]) is .Some(k) { return db_as(k.0, k.1, db_load(c, db_u32(args[0]), k.1) ?? 0) } }
+        if db_kind(name) is .Some(k) { return db_as(k.0, k.1, db_raw(k.0, k.1, args[0])) }
+        if name == "callstack" {
+            for q in db_calls(c, get(c, O_PC), get(c, O_LR), gpr(c, 1)) {
+                if words[0] == "" { if q == db_u32(args[0]) { return 1.0 } } else if db_sym_at(d, q) is .Some(k) { if d.syms[k].name.contains(words[0]) { return 1.0 } }
+            }
+            return 0.0
+        }
+    }
+    if args.len() == 2 {
+        if name.starts_with("write_") {
+            // The value comes first, as in Dolphin.
+            if db_kind(name[6..]) is .Some(k) {
+                if t.mute == 0 { let _ = db_store(c, db_u32(args[1]), k.1, db_raw(k.0, k.1, args[0])) }
+                return args[0]
+            }
+        }
+        if name == "streq" { return db_flag(db_string(c, args[0], words[0]) == db_string(c, args[1], words[1])) }
+    }
+    t.bad = true
+    0.0
+}
+/// The text at an address, or `word` itself.
+@overflow(wrap)
+fn db_string(c: Cpu, at: f64, word: str) -> str needs { std.Unsafe } {
+    if word != "" { return word.clone() }
+    let b = db_bytes(c, db_u32(at), 256)
+    let n: u64 = 0
+    while n < b.len() && b[n] != 0 { n += 1 }
+    b.truncate(n)
+    std.text.from_utf8_lossy(b)
+}

@@ -342,6 +342,46 @@ static int guest_fault(uint64_t at, ucontext_t *u) {
   return 0;
 }
 
+// Names of the game's functions, if the debugger has them (db_sym.blood): a count, then sorted {address, size, offset
+// of the name}, then the names. A table is never freed, as a crash may be reading it.
+static const uint32_t *_Atomic names;
+void host_names(uint64_t table) { names = (const uint32_t *)table; }
+// Writes `name+offset` and returns its length, 0 if there is no name. Safe in a signal handler.
+int32_t host_name_of(uint32_t at, uint8_t *into, size_t room) {
+  const uint32_t *t = names;
+  if (!t || room < 16) return 0;
+  uint32_t lo = 0, hi = t[0];
+  while (lo < hi) {
+    uint32_t mid = (lo + hi) / 2;
+    if (t[2 + mid * 3] <= at) lo = mid + 1; else hi = mid;
+  }
+  for (int k = 0; k < 16 && lo > 0; k++) {
+    const uint32_t *e = t + 2 + --lo * 3;
+    uint32_t past = at - e[0];
+    if (past && past >= e[1]) continue;
+    const char *s = (const char *)t + e[2];
+    size_t n = 0;
+    while (s[n] && n < room - 12) { into[n] = (uint8_t)s[n]; n++; }
+    if (past) {
+      into[n++] = '+'; into[n++] = '0'; into[n++] = 'x';
+      int shift = 28;
+      while (!(past >> shift)) shift -= 4;
+      for (; shift >= 0; shift -= 4) into[n++] = (uint8_t)"0123456789abcdef"[past >> shift & 15];
+    }
+    return (int32_t)n;
+  }
+  return 0;
+}
+// The clock that the profiler's code reads (CNTVCT_EL0), or how often that counts in a second.
+uint64_t host_ticks(int32_t rate) {
+  uint64_t v = 0;
+#if defined(__aarch64__)
+  if (rate) __asm__ volatile("mrs %0, CNTFRQ_EL0" : "=r"(v));
+  else __asm__ volatile("mrs %0, CNTVCT_EL0" : "=r"(v));
+#endif
+  return v;
+}
+
 static struct sigaction before[32];
 static void on_crash(int sig, siginfo_t *info, void *context) {
   static volatile sig_atomic_t again;
@@ -370,6 +410,11 @@ static void on_crash(int sig, siginfo_t *info, void *context) {
     // Offsets from state.blood. Translated code keeps some registers elsewhere, so these can lag a little.
     const uint32_t *g = (const uint32_t *)log_state;
     say("  game: pc near %08x lr %08x ctr %08x msr %08x\n", g[0x2C0 / 4], g[0x2D0 / 4], g[0x2D4 / 4], g[0x2D8 / 4]);
+    uint8_t name[200];
+    for (int k = 0; k < 2; k++) {
+      int32_t n = host_name_of(g[k ? 0x2D0 / 4 : 0x2C0 / 4], name, sizeof name);
+      if (n > 0) say("  %s in %.*s\n", k ? "lr" : "pc", (int)n, name);
+    }
     for (int k = 0; k < 32; k += 8)
       say("  r%-2d %08x %08x %08x %08x %08x %08x %08x %08x\n", k, g[k], g[k + 1], g[k + 2], g[k + 3], g[k + 4], g[k + 5], g[k + 6], g[k + 7]);
     fsync(log_fd);

@@ -1,0 +1,157 @@
+/// Counts how often translated blocks run, and measures their time and cycles, as Dolphin's block profiler does.
+///
+/// While it is on, every block begins with code that ends the block before in the books and begins its own. Blocks
+/// jump to each other directly, so that is the one place all ways into a block share. Nothing of it is in the code
+/// while it is off. Time is the host's, with what the accesses to devices and other help of a block take, and with
+/// some of the bookkeeping, which weighs most in short blocks.
+namespace gekko
+
+// The table: the entry of the block that runs, the time at its beginning and the slice's cycles until then; from
+// 32 on entries of {runs, time, cycles, 1 + address}. The first is for everything outside of blocks, the rest are
+// found by a hash of the address.
+const DB_P_NOW: u64 = 0
+const DB_P_TIME: u64 = 8
+const DB_P_CYCLES: u64 = 16
+const DB_P_COUNT: u64 = 24 // entries in use
+const DB_P_MOST: u64 = 1 << 18
+const DB_P_SIZE: u64 = 32 + DB_P_MOST * 32
+
+/// The profiler's part of the block at `pc`, whose first code this is: x0 to x2 are free there.
+@overflow(wrap)
+fn db_prof_block(mut j: Jit, pc: u32) needs { std.Unsafe } {
+    let p = j.prof
+    // Several versions of a block share an entry.
+    let k = (pc >> 2).to_u64() * 0x9E37_79B9 >> 7 & DB_P_MOST - 1
+    while k == 0 || ld64(p + 32 + k * 32 + 24) != 0 && ld64(p + 32 + k * 32 + 24) != pc.to_u64() + 1 { k = k + 1 & DB_P_MOST - 1 }
+    if ld64(p + 32 + k * 32 + 24) == 0 {
+        // Some stay free, so that the search above ends.
+        if ld64(p + DB_P_COUNT) > DB_P_MOST / 2 { return }
+        st64(p + 32 + k * 32 + 24, pc.to_u64() + 1)
+        st64(p + DB_P_COUNT, ld64(p + DB_P_COUNT) + 1)
+    }
+    db_imm64(mut j, 0, p)
+    e(mut j, 0xD53B_E042) // mrs x2, cntvct_el0
+    e(mut j, a64.ldr_x(1, 0, DB_P_TIME))
+    e(mut j, a64.str_x(2, 0, DB_P_TIME))
+    e(mut j, a64.r3(a64.SUB | a64.X, 2, 2, 1))
+    e(mut j, a64.ldr_x(0, 0, DB_P_NOW))
+    e(mut j, a64.ldr_x(1, 0, 8))
+    e(mut j, a64.r3(a64.ADD | a64.X, 1, 1, 2))
+    e(mut j, a64.str_x(1, 0, 8))
+    // Cycles: those of the slice that are used up now, less those at the last beginning.
+    db_imm64(mut j, 1, p)
+    e(mut j, a64.ldr(2, ST, O_SLICE))
+    e(mut j, a64.r3(a64.SUB, 2, 2, DOWN))
+    e(mut j, a64.ldr(0, 1, DB_P_CYCLES))
+    e(mut j, a64.str(2, 1, DB_P_CYCLES))
+    e(mut j, a64.r3(a64.SUB, 2, 2, 0))
+    e(mut j, a64.ldr_x(0, 1, DB_P_NOW))
+    e(mut j, a64.ldr_x(1, 0, 16))
+    e(mut j, a64.r3(a64.ADD | a64.X, 1, 1, 2))
+    e(mut j, a64.str_x(1, 0, 16))
+    db_imm64(mut j, 0, p)
+    db_imm64(mut j, 1, p + 32 + k * 32)
+    e(mut j, a64.str_x(1, 0, DB_P_NOW))
+    e(mut j, a64.ldr_x(2, 1, 0))
+    e(mut j, 0x9100_0442) // add x2, x2, #1
+    e(mut j, a64.str_x(2, 1, 0))
+}
+fn db_imm64(mut j: Jit, d: u32, v: u64) needs { std.Unsafe } {
+    e(mut j, 0xD280_0000 | (v & 0xFFFF).to_u32() << 5 | d)
+    for k in 1..4u32 { if (v >> (k * 16) & 0xFFFF) != 0 { e(mut j, 0xF280_0000 | k << 21 | (v >> (k * 16) & 0xFFFF).to_u32() << 5 | d) } }
+}
+/// `enter` with the books begun before and closed after.
+@overflow(wrap)
+fn db_prof_enter(mut j: Jit) needs { std.Unsafe, Host, Code } {
+    let c = j.c
+    let p = j.prof
+    st64(p + DB_P_NOW, p + 32)
+    st32(p + DB_P_CYCLES, get(c, O_SLICE) - get(c, O_DOWN))
+    st64(p + DB_P_TIME, Host.ticks(0))
+    enter(mut j)
+    let now = Host.ticks(0)
+    let q = ld64(p + DB_P_NOW)
+    st64(q + 8, ld64(q + 8) + now - ld64(p + DB_P_TIME))
+    st64(q + 16, ld64(q + 16) + (get(c, O_SLICE) - get(c, O_DOWN) - ld32(p + DB_P_CYCLES)).to_u64())
+}
+
+pub fn db_prof_on(mut d: Db, mut j: Jit) needs { std.Unsafe, Host } {
+    d.on = true
+    if j.prof == 0 { j.prof = Host.zeroed(DB_P_SIZE) }
+    if j.prof == 0 { return }
+    db_prof_clear(j)
+    put(j.c, O_FLUSH, 1)
+}
+fn db_prof_clear(j: Jit) needs { std.Unsafe } {
+    let p = j.prof
+    for k in 0..DB_P_MOST { for q in 0..3u64 { st64(p + 32 + k * 32 + q * 8, 0) } }
+}
+
+/// The books as lines with tabs: the columns that Dolphin's block profile has and that mean something here. `by` is
+/// 0 runs, 1 time, 2 cycles; `most` 0 is all.
+fn db_prof_text(d: Db, j: Jit, by: u64, most: u64) -> str needs { std.Unsafe, Host } {
+    let p = j.prof
+    let rate = std.num.max(Host.ticks(1), 1).to_f64() / 1e9
+    let all = [0u64; 3]
+    let order: Vec<(u64, u64)> = []
+    for k in 0..DB_P_MOST {
+        for q in 0..3u64 { if k != 0 || q == 1 { all[q] += ld64(p + 32 + k * 32 + q * 8) } }
+        if k != 0 && ld64(p + 32 + k * 32) != 0 { order.push((~ld64(p + 32 + k * 32 + by * 8), k)) }
+    }
+    order.sort()
+    let out = "ppcAddress\trunCount\tcyclesSpent\tcyclesAverage\tcyclesPercent\ttimeSpent(ns)\ttimeAverage(ns)\ttimePercent\tsymbol\n"
+    let shown: u64 = 0
+    for q in order {
+        if most != 0 && shown == most { break }
+        shown += 1
+        let e = p + 32 + q.1 * 32
+        let (runs, time, cycles) = (ld64(e), ld64(e + 8), ld64(e + 16))
+        let ns = time.to_f64() / rate
+        let at = (ld64(e + 24) - 1).to_u32()
+        out.push("${hex8(at)}\t$runs\t$cycles\t${db_f(cycles.to_f64() / runs.to_f64())}\t${db_f(100.0 * cycles.to_f64() / std.num.max(all[2], 1).to_f64())}\t${db_int(ns)}\t${db_f(ns / runs.to_f64())}\t${db_f(100.0 * time.to_f64() / std.num.max(all[1], 1).to_f64())}\t${db_named(d, at)}\n")
+    }
+    out
+}
+fn db_f(v: f64) -> str { std.text.fmt_f64_fixed(v, 3) }
+
+fn db_profile(mut d: Db, mut j: Jit, w: [str]) -> str needs { std.Unsafe, Host, Pool, std.sys.Fs } {
+    let one = if w.len() > 1 { w[1].clone() } else { "" }
+    if one == "on" {
+        if j.prof == 0 { db_prof_on(mut d, mut j) }
+        return if j.prof == 0 { "no memory for that\n" } else { "" }
+    }
+    if j.prof == 0 { return "profile on begins it\n" }
+    match one {
+        "off" => {
+            Host.unmap(j.prof, DB_P_SIZE)
+            j.prof = 0
+            put(j.c, O_FLUSH, 1)
+            return ""
+        }
+        "clear" => {
+            db_prof_clear(j)
+            return ""
+        }
+        "save" if w.len() > 2 => return db_write(d, db_rest(w, 2), std.bytes.of_str(db_prof_text(d, j, 1, 0))),
+        "list" => {
+            let by: u64 = 1
+            let n: u64 = 20
+            for q in w[2..] {
+                match q {
+                    "runs" => by = 0,
+                    "time" => by = 1,
+                    "cycles" => by = 2,
+                    _ => n = std.num.parse_u64(q) catch { _ => return db_what(q) },
+                }
+            }
+            return "${db_prof_text(d, j, by, std.num.min(n, 1000))}"
+        }
+        _ => (),
+    }
+    "profile on | off | clear | list [COUNT] [time|runs|cycles] | save FILE\n"
+}
+/// Writes the books to a file at the end.
+pub fn db_prof_save(d: Db, j: Jit, path: str) -> str needs { std.Unsafe, Host, std.sys.Fs } {
+    if j.prof == 0 { return "no profile" }
+    std.text.trim(db_write(d, path, std.bytes.of_str(db_prof_text(d, j, 1, 0))))
+}

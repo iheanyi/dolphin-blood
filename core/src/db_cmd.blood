@@ -1,17 +1,744 @@
-/// The debugger's commands: gdb's `monitor ...` and the prompt of `gekko --debug`.
+/// The debugger's commands: gdb's and lldb's `monitor ...` and the prompt of `gekko --debug`.
 namespace gekko
 
+const DB_HELP: str = "Addresses and values are expressions of numbers, registers and symbols, such as r3+0x10, main or read_u32(r4); without spaces, except after `if`.
+  help                           this
+  print EXPRESSION               its value; with = it changes a register
+  regs [all|float|NAME]          the processor's registers
+  dis [ADDRESS [COUNT]]          the game's code as text
+  dsp [ADDRESS [COUNT]]          the sound processor's registers and code
+  bt [THREAD]                    who called whom, of the console's thread at that address if given
+  threads                        the threads of the console's operating system
+  thread ADDRESS                 what is kept of one of them
+  mem ADDRESS [COUNT]            bytes of memory
+  poke TYPE ADDRESS VALUE        changes memory; types are u8 u16 u32 u64 s8 s16 s32 s64 f32 f64
+  fill ADDRESS COUNT BYTE        the same byte everywhere
+  break ADDRESS [log] [go] [once] [if CONDITION]
+                                 stops there; log writes a line, go doesn't stop, once removes it after the first stop
+  watch r|w|rw ADDRESS [COUNT] [log] [go] [if CONDITION]
+                                 stops before that memory is read or written
+  breaks, delete N|all, enable N, disable N
+  search new TYPE [any] [FROM COUNT]
+                                 begins a search of memory, `any` also where the address isn't a multiple of the size
+  search =|!=|<|<=|>|>= [VALUE]  keeps what compares so with VALUE, or without one with what was there last
+  search all | list [COUNT] | end
+  dump ram|aram|tmem FILE, dump ADDRESS COUNT FILE
+  gfx [bp|cp|xf] [NAME]          the graphics registers that begin so, or all that aren't 0
+  hw NAME [VALUE]                the devices' registers that begin so, or writes one
+  state save|load FILE           the whole machine
+  sym load FILE [other]          names from a map, an ELF file or Dolphin's signatures (.dsy); `other` for a map
+                                 of another version of the game
+  sym find | list [PART] | at ADDRESS | save FILE.map | save FILE.dsy | clear
+  profile on|off|clear|list [COUNT] [time|runs|cycles]|save FILE
+  cycles                         how many the processor ran
+"
+const DB_HELP_PROMPT: str = "At the prompt also:
+  c                              go on; Enter stops the machine again
+  s [COUNT], n, out              one instruction or more, one but whole calls, to the end of this function
+  q                              ends the program
+"
+
+fn db_wide(s: str, n: u64) -> str {
+    let o = s.clone()
+    while o.len() < n { o.push(" ") }
+    o
+}
+fn db_words(line: str) -> Vec<str> {
+    let b = std.bytes.of_str(line)
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let w = db_next(b, mut at, b.len())
+        if w.len() != 0 { out.push(std.text.from_utf8_lossy(w)) }
+    }
+    out
+}
+/// Word `k` of a command as an address; `other` if there is none.
+fn db_arg(d: Db, c: Cpu, w: [str], k: u64, other: u32) -> Option<u32> needs { std.Unsafe, Pool } {
+    if k >= w.len() { return .Some(other) }
+    if db_value(d, c, w[k]) is .Some(v) { .Some(db_u32(v)) } else { .None }
+}
+fn db_what(w: str) -> str { "$w means nothing here\n" }
+
+/// Writes a file, unless a fuzzer is asking.
+fn db_write(d: Db, path: str, b: [u8]) -> str needs { std.sys.Fs } {
+    if !d.mild { std.sys.Fs.write(path, b.to_vec()) catch { _ => return "could not write $path\n" } }
+    "wrote ${b.len()} bytes to $path\n"
+}
+fn db_read(d: Db, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if d.mild { return .None }
+    let b = std.sys.Fs.read(path) catch { _ => return .None }
+    .Some(b)
+}
+/// The end of a command from word `k` on, for names with spaces.
+fn db_rest(w: [str], k: u64) -> str {
+    let o = ""
+    for q in k..w.len() {
+        if q != k { o.push(" ") }
+        o.push(w[q])
+    }
+    o
+}
+
 /// Runs a command and returns what it has to say.
-fn db_command(mut d: Db, mut j: Jit, line: str) -> str needs { std.Unsafe, Host, Pool } {
-    let w = line.trim().split(" ")
+@overflow(wrap)
+fn db_command(mut d: Db, mut j: Jit, line: str) -> str needs { std.Unsafe, Host, Pool, std.sys.Fs } {
+    let c = j.c
+    let w = db_words(line)
+    if w.len() == 0 { return "" }
+    let one = if w.len() > 1 { w[1].clone() } else { "" }
     match w[0] {
-        "cycles" => "${cycles(j.c)}\n",
-        _ => "no command ${w[0]}\n",
+        "help" | "h" => return "$DB_HELP${if d.prompt { DB_HELP_PROMPT } else { "" }}",
+        "cycles" => return "${cycles(c)}\n",
+        "print" | "p" => {
+            let said = db_rest(w, 1)
+            let .Some(v) = db_value(d, c, said) else { return db_what(said) }
+            let whole = v == db_int(v).to_f64()
+            return "$v${if whole { "  0x${std.text.fmt_hex_u64(db_int(v).cast_unsigned(), if v >= 0.0 && v < 4294967296.0 { 8 } else { 16 })}${db_named_after(d, db_u32(v), "  ", "")}" } else { "" }}\n"
+        }
+        "regs" => return db_regs_text(d, c, one),
+        "dis" => {
+            let .Some(at) = db_arg(d, c, w, 1, get(c, O_PC)) else { return db_what(one) }
+            let .Some(n) = db_arg(d, c, w, 2, 10) else { return db_what(w[2]) }
+            return db_dis_text(d, c, at & ~3u32, std.num.min(n, 2000))
+        }
+        "dsp" => {
+            // Its addresses have four digits, and nobody writes them any other way than as here.
+            let four = std.bytes.of_str(one)
+            let from = ["", if four.len() == 4 && db_hex_word(four) { "0x$one" } else { one.clone() }]
+            let .Some(at) = db_arg(d, c, from[0..if one == "" { 1u64 } else { 2 }], 1, g16(c.st, D_PC)) else { return db_what(one) }
+            let .Some(n) = db_arg(d, c, w, 2, 10) else { return db_what(w[2]) }
+            return db_dsp_dis(c, at & 0xFFFF, std.num.min(n, 2000), w.len() < 2)
+        }
+        "bt" => {
+            if one == "" { return db_calls_text(d, c, get(c, O_PC), get(c, O_LR), gpr(c, 1)) }
+            let .Some(t) = db_arg(d, c, w, 1, 0) else { return db_what(one) }
+            if !db_is_thread(c, t) { return "no thread at ${hex8(t)}\n" }
+            return db_calls_text(d, c, db_at(c, t + 0x198), db_at(c, t + 0x84), db_at(c, t + 4))
+        }
+        "threads" => return db_threads(d, c),
+        "thread" => {
+            let .Some(t) = db_arg(d, c, w, 1, db_peek32(c, 0x8000_00E4, false) ?? 0) else { return db_what(one) }
+            return db_thread(d, c, t)
+        }
+        "mem" => {
+            let .Some(at) = db_arg(d, c, w, 1, gpr(c, 1)) else { return db_what(one) }
+            let .Some(n) = db_arg(d, c, w, 2, 64) else { return db_what(w[2]) }
+            return db_mem_text(c, at, std.num.min(n, 0x4000))
+        }
+        "poke" => {
+            if w.len() < 4 { return "poke TYPE ADDRESS VALUE\n" }
+            let .Some(k) = db_kind(one) else { return db_what(one) }
+            let .Some(at) = db_arg(d, c, w, 2, 0) else { return db_what(w[2]) }
+            let .Some(v) = db_value(d, c, db_rest(w, 3)) else { return db_what(db_rest(w, 3)) }
+            return if db_store(c, at, k.1, db_raw(k.0, k.1, v)) { "" } else { "no memory at ${hex8(at)}\n" }
+        }
+        "fill" => {
+            if w.len() != 4 { return "fill ADDRESS COUNT BYTE\n" }
+            let .Some(at) = db_arg(d, c, w, 1, 0) else { return db_what(one) }
+            let .Some(n) = db_arg(d, c, w, 2, 0) else { return db_what(w[2]) }
+            let .Some(v) = db_arg(d, c, w, 3, 0) else { return db_what(w[3]) }
+            if n > RAM_SIZE { return "too much\n" }
+            let b: Vec<u8> = []
+            for _ in 0..n { b.push((v & 255).to_u8()) }
+            return if db_poke(c, at, b) { "" } else { "no memory at ${hex8(at)}, or not enough\n" }
+        }
+        "break" | "b" | "watch" => return db_set(mut d, mut j, w),
+        "breaks" => return db_breaks(d),
+        "delete" | "enable" | "disable" => {
+            let n: u32 = 0
+            if one != "all" {
+                n = std.num.parse_u32(one) catch { _ => 0u32 }
+                if n == 0 { return db_what(one) }
+            }
+            return if db_point_by(mut d, mut j, n, w[0]) { "" } else { "no breakpoint $one\n" }
+        }
+        "search" => return db_search(mut d, c, w),
+        "dump" => {
+            if w.len() < 3 { return "dump ram|aram|tmem FILE, or dump ADDRESS COUNT FILE\n" }
+            match one {
+                "ram" => return db_write(d, db_rest(w, 2), bytes_at(c.mem, RAM_SIZE.to_u64())),
+                "aram" => return db_write(d, db_rest(w, 2), bytes_at(c.st + ARAM, ARAM_SIZE.to_u64())),
+                "tmem" => {
+                    gpu_wait(c)
+                    return db_write(d, db_rest(w, 2), bytes_at(c.st + G_TMEM, 0x10_0000))
+                }
+                _ => (),
+            }
+            let .Some(at) = db_arg(d, c, w, 1, 0) else { return db_what(one) }
+            let .Some(n) = db_arg(d, c, w, 2, 0) else { return db_what(w[2]) }
+            if w.len() < 4 { return "dump ADDRESS COUNT FILE\n" }
+            let b = db_bytes(c, at, std.num.min(n, 0x400_0000).to_u64())
+            return if b.len() == 0 { "no memory at ${hex8(at)}\n" } else { db_write(d, db_rest(w, 3), b) }
+        }
+        "gfx" => {
+            gpu_wait(c)
+            let group = one == "bp" || one == "cp" || one == "xf"
+            return db_gfx_text(c, if group { one.clone() } else { "" }, if group { if w.len() > 2 { w[2].clone() } else { "" } } else { one.clone() })
+        }
+        "hw" => {
+            if w.len() < 3 { return db_hw_text(c, one) }
+            let .Some(v) = db_arg(d, c, w, 2, 0) else { return db_what(w[2]) }
+            for q in DB_HW { if q.2 == std.text.ascii_upper_str(one) {
+                mmio_write(c, 0xCC00_0000 | q.0, v, q.1)
+                return ""
+            } }
+            return "no register is called $one\n"
+        }
+        "state" => {
+            if w.len() < 3 { return "state save|load FILE\n" }
+            let path = db_rest(w, 2)
+            if one == "save" { return if d.mild { "" } else { db_write(d, path, save_state(c)) } }
+            if one != "load" { return db_what(one) }
+            let .Some(b) = db_read(d, path) else { return "could not read $path\n" }
+            let ok = load_state(c, b)
+            d.told = get(c, O_PC)
+            return if ok { "at ${hex8(get(c, O_PC))}\n" } else { "$path isn't a state of this game and version\n" }
+        }
+        "sym" => return db_symbols(mut d, c, w),
+        "profile" => return db_profile(mut d, mut j, w),
+        _ => (),
+    }
+    "no command ${w[0]}; try help\n"
+}
+
+// ---- Looking -----------------------------------------------------------------------------------
+
+fn db_regs_text(d: Db, c: Cpu, which: str) -> str needs { std.Unsafe } {
+    let out = ""
+    if which != "" && which != "all" && which != "float" {
+        let .Some(n) = db_reg_named(which) else { return db_what(which) }
+        let v = db_reg(c, n)
+        return if db_reg_about(n).1 == 8 { "$which ${hex(v >> 32)}${hex(v & 0xFFFF_FFFF)}  ${std.f64.from_bits(v)}\n" } else { "$which ${hex(v)}${db_named_after(d, (v & 0xFFFF_FFFF).to_u32(), "  ", "")}\n" }
+    }
+    if which != "float" {
+        for k in 0..32u32 { out.push("${db_wide("r$k", 4)}${hex8(gpr(c, k))}${if k % 4 == 3 { "\n" } else { "   " }}") }
+        for n in 64..71u32 { out.push("${db_reg_about(n).0} ${hex(db_reg(c, n))}${if n == 70 { "\n" } else { "  " }}") }
+        out.push("pc in ${db_named(d, get(c, O_PC))}, lr in ${db_named(d, get(c, O_LR))}\n")
+    }
+    if which == "all" {
+        let k: u32 = 0
+        for n in 71..DB_REGS {
+            let q = db_reg_about(n)
+            if q.1 != 4 { continue }
+            k += 1
+            out.push("${db_wide(q.0, 8)}${hex(db_reg(c, n))}${if k % 4 == 0 { "\n" } else { "   " }}")
+        }
+        out.push("\n")
+    }
+    if which != "" { for k in 0..32u32 { out.push("${db_wide("f$k", 4)}${std.f64.from_bits(ps0b(c, k))}, ${std.f64.from_bits(ps1b(c, k))}\n") } }
+    out
+}
+/// One instruction: address, word, text, and the name of where it goes.
+fn db_dis_line(d: Db, c: Cpu, at: u32) -> str needs { std.Unsafe } {
+    let .Some(i) = db_peek32(c, at, true) else { return "${hex8(at)}  no memory\n" }
+    let q = db_ppc(i, at)
+    let goes = if q.2 is .Some(to) { db_named_after(d, to, " <", ">") } else { "" }
+    "${if at == get(c, O_PC) { ">" } else if db_stop_at(d, at) { "*" } else { " " }}${hex8(at)}  ${hex8(i)}  ${if q.1 == "" { q.0.clone() } else { "${db_wide("${q.0} ", 8)}${q.1}" }}$goes\n"
+}
+@overflow(wrap)
+fn db_dis_text(d: Db, c: Cpu, from: u32, n: u32) -> str needs { std.Unsafe } {
+    let out = ""
+    let at = from
+    for _ in 0..n {
+        if db_sym_at(d, at) is .Some(k) { if d.syms[k].at == at || at == from { out.push("${db_named(d, at)}:\n") } }
+        out.push(db_dis_line(d, c, at))
+        at += 4
+    }
+    out
+}
+@overflow(wrap)
+fn db_dsp_dis(c: Cpu, from: u32, n: u32, regs: bool) -> str needs { std.Unsafe, Pool } {
+    let s = c.st
+    let out = ""
+    if regs {
+        out.push(if hle_active(c) { "the sound program is emulated by what it does, so this stands still; --dsp lle runs it\n" } else { "" })
+        for k in 0..32u32 { out.push("${db_wide(DB_DSP_REGS[k.to_u64()], 8)}${db_hex4(g16(s, reg_at(k)))}${if k % 8 == 7 { "\n" } else { "  " }}") }
+    }
+    let at = from
+    for _ in 0..n {
+        // Code is only in the two memories.
+        if at >= 0x1000 && at < 0x8000 || at >= 0x9000 {
+            out.push(" ${db_hex4(at)}  no memory\n")
+            break
+        }
+        let one = imem(s, at)
+        let q = db_dsp_text(one, imem(s, at + 1 & 0xFFFF))
+        out.push("${if at == g16(s, D_PC) { ">" } else { " " }}${db_hex4(at)}  ${db_hex4(one)} ${if q.1 == 2 { db_hex4(imem(s, at + 1 & 0xFFFF)) } else { "    " }}  ${q.0}\n")
+        at = at + q.1 & 0xFFFF
+    }
+    out
+}
+@overflow(wrap)
+fn db_mem_text(c: Cpu, from: u32, n: u32) -> str needs { std.Unsafe } {
+    let b = db_bytes(c, from, n.to_u64())
+    if b.len() == 0 { return "no memory at ${hex8(from)}\n" }
+    let out = ""
+    let k: u64 = 0
+    while k < b.len() {
+        out.push("${hex8(from + k.to_u32())} ")
+        let end = std.num.min(k + 16, b.len())
+        for q in k..k + 16 { out.push("${if q % 4 == 0 { " " } else { "" }}${if q < end { hex8(b[q].to_u32())[6..8].clone() } else { "  " }}") }
+        out.push("  ")
+        for q in k..end { out.push(if b[q] >= 32 && b[q] < 127 { std.text.from_scalar(b[q].to_u32()) } else { "." }) }
+        out.push("\n")
+        k = end
+    }
+    out
+}
+
+/// Where the calls were made that led here: by LR, then by what each function on the stack kept.
+@overflow(wrap)
+fn db_calls(c: Cpu, pc: u32, lr: u32, sp: u32) -> Vec<u32> needs { std.Unsafe } {
+    let out: Vec<u32> = []
+    if lr == 0 || db_peek32(c, sp, false) is .None { return out }
+    out.push(lr - 4)
+    let at = db_peek32(c, sp, false) ?? 0
+    for _ in 0..40u32 {
+        if at == 0 || at == 0xFFFF_FFFF || (at & 3) != 0 { break }
+        let .Some(from) = db_peek32(c, at + 4, false) else { break }
+        if from == 0 { break }
+        out.push(from - 4)
+        at = db_peek32(c, at, false) ?? 0
+    }
+    out
+}
+fn db_calls_text(d: Db, c: Cpu, pc: u32, lr: u32, sp: u32) -> str needs { std.Unsafe } {
+    let out = "pc    ${hex8(pc)}${db_named_after(d, pc, "  ", "")}\n"
+    let first = true
+    for q in db_calls(c, pc, lr, sp) {
+        out.push("${if first { "lr    " } else { "from  " }}${hex8(q)}${db_named_after(d, q, "  ", "")}\n")
+        first = false
+    }
+    out
+}
+
+/// A word of memory, 0 where there is none.
+fn db_at(c: Cpu, at: u32) -> u32 needs { std.Unsafe } { db_peek32(c, at, false) ?? 0 }
+
+/// Whether the operating system keeps a thread at `at`, as Dolphin decides it.
+@overflow(wrap)
+fn db_is_thread(c: Cpu, at: u32) -> bool needs { std.Unsafe } {
+    let .Some(end) = db_peek32(c, at + 0x308, false) else { return false }
+    (at & 3) == 0 && (db_peek32(c, end, false) ?? 0) == 0xDEAD_BABE
+}
+@overflow(wrap)
+fn db_threads(d: Db, c: Cpu) -> str needs { std.Unsafe } {
+    let now = db_at(c, 0x8000_00E4)
+    let out = "current context ${hex8(db_at(c, 0x8000_00D4))}, thread ${hex8(now)}, default ${hex8(db_at(c, 0x8000_00D8))}, list ${hex8(db_at(c, 0x8000_00DC))} to ${hex8(db_at(c, 0x8000_00E0))}\n"
+    let at = db_at(c, 0x8000_00DC)
+    if !db_is_thread(c, at) { return "${out}no threads: not a program with Nintendo's operating system, or not yet\n" }
+    out.push("  thread    state     prio  pc        lr        sp        stack\n")
+    // The list's head may be in the middle of it.
+    for _ in 0..1000u32 {
+        let q = db_at(c, at + 0x300)
+        if q == 0 || !db_is_thread(c, q) { break }
+        at = q
+    }
+    for _ in 0..1000u32 {
+        if at == 0 || !db_is_thread(c, at) { break }
+        let state = match db_at(c, at + 0x2C8) >> 16 {
+            1 => "ready",
+            2 => "running",
+            4 => "waiting",
+            8 => "dying",
+            v => "$v",
+        }
+        if db_at(c, at + 0x2CC).to_i32() > 0 { state = "$state*" }
+        out.push("${if at == now { ">" } else { " " }} ${hex8(at)}  ${db_wide(state, 8)}  ${db_wide("${db_at(c, at + 0x2D0).to_i32()}", 4)}  ${hex8(db_at(c, at + 0x198))}  ${hex8(db_at(c, at + 0x84))}  ${hex8(db_at(c, at + 4))}  ${hex8(db_at(c, at + 0x308))}-${hex8(db_at(c, at + 0x304))}${db_named_after(d, db_at(c, at + 0x198), "  ", "")}\n")
+        at = db_at(c, at + 0x2FC)
+    }
+    "$out* is suspended; > runs now, so its registers here are old\n"
+}
+@overflow(wrap)
+fn db_thread(d: Db, c: Cpu, t: u32) -> str needs { std.Unsafe } {
+    if !db_is_thread(c, t) { return "no thread at ${hex8(t)}\n" }
+    let out = ""
+    for k in 0..32u32 { out.push("${db_wide("r$k", 4)}${hex8(db_at(c, t + k * 4))}${if k % 4 == 3 { "\n" } else { "   " }}") }
+    out.push("pc ${hex8(db_at(c, t + 0x198))}  msr ${hex8(db_at(c, t + 0x19C))}  cr ${hex8(db_at(c, t + 0x80))}  lr ${hex8(db_at(c, t + 0x84))}  ctr ${hex8(db_at(c, t + 0x88))}  xer ${hex8(db_at(c, t + 0x8C))}  fpscr ${hex8(db_at(c, t + 0x194))}\n")
+    out.push("priority ${db_at(c, t + 0x2D0).to_i32()} (own ${db_at(c, t + 0x2D4).to_i32()}), suspended ${db_at(c, t + 0x2CC).to_i32()}, ${if (db_at(c, t + 0x2C8) & 0xFFFF) != 0 { "detached" } else { "joinable" }}, exit value ${hex8(db_at(c, t + 0x2D8))}, waits in ${hex8(db_at(c, t + 0x2DC))}, for mutex ${hex8(db_at(c, t + 0x2F0))}, holds ${hex8(db_at(c, t + 0x2F4))}, last error ${db_at(c, t + 0x30C).to_i32()}\n")
+    "$out${db_calls_text(d, c, db_at(c, t + 0x198), db_at(c, t + 0x84), db_at(c, t + 4))}"
+}
+
+// ---- Breakpoints -------------------------------------------------------------------------------
+
+fn db_set(mut d: Db, mut j: Jit, w: [str]) -> str needs { std.Unsafe, Pool } {
+    let c = j.c
+    let k: u64 = 1
+    let how: u32 = 0
+    if w[0] == "watch" {
+        how = match if w.len() > 1 { w[1].clone() } else { "" } {
+            "r" => DB_READ,
+            "w" => DB_WRITE,
+            "rw" => DB_READ | DB_WRITE,
+            _ => return "watch r|w|rw ADDRESS [COUNT] [log] [go] [if CONDITION]\n",
+        }
+        k = 2
+    }
+    if k >= w.len() && how != 0 { return "where?\n" }
+    let .Some(at) = db_arg(d, c, w, k, get(c, O_PC)) else { return db_what(w[k]) }
+    k += 1
+    let len: u32 = 4
+    let (log, go, once) = (false, false, false)
+    let cond = ""
+    while k < w.len() {
+        match w[k] {
+            "log" => log = true,
+            "go" => go = true,
+            "once" if how == 0 => once = true,
+            "if" => {
+                cond = db_rest(w, k + 1)
+                // Tried now, without changing anything, so that mistakes are told here.
+                let t = DbText { b: std.bytes.of_str(cond), at: 0, bad: cond.len() > 1000 || cond == "", depth: 0, mute: 1 }
+                if !t.bad { let _ = db_level(mut t, d, c, 0) }
+                db_blank(mut t)
+                if t.bad || t.at != t.b.len() { return db_what(cond) }
+                break
+            }
+            _ => {
+                if how == 0 { return db_what(w[k]) }
+                let .Some(n) = db_arg(d, c, w, k, 0) else { return db_what(w[k]) }
+                len = n
+            }
+        }
+        k += 1
+    }
+    let id = if how != 0 { db_watch(mut d, at, len, how, false) } else { db_break(mut d, mut j, at & ~3u32, false) }
+    if id == 0 { return "there are too many, or it has no length\n" }
+    if how != 0 {
+        let n = d.watches.len() - 1
+        d.watches[n].log = log
+        d.watches[n].halt = !go
+        d.watches[n].cond = cond
+    } else {
+        let n = d.stops.len() - 1
+        d.stops[n].log = log
+        d.stops[n].halt = !go
+        d.stops[n].once = once
+        d.stops[n].cond = cond
+    }
+    "$id at ${hex8(at)}${db_named_after(d, at, "  ", "")}\n"
+}
+fn db_more(on: bool, log: bool, halt: bool, remote: bool, hits: u64, cond: str) -> str {
+    "${if on { "" } else { ", off" }}${if log { ", logs" } else { "" }}${if halt { "" } else { ", goes on" }}${if remote { ", from the debugger" } else { "" }}, hit $hits times${if cond == "" { "" } else { ", if $cond" }}\n"
+}
+fn db_breaks(d: Db) -> str {
+    let out = ""
+    for s in d.stops { out.push("${s.id}  break ${hex8(s.at)}${db_named_after(d, s.at, " ", "")}${if s.once { ", once" } else { "" }}${db_more(s.on, s.log, s.halt, s.remote, s.hits, s.cond)}") }
+    for s in d.watches { out.push("${s.id}  watch ${if s.how == DB_READ { "r" } else if s.how == DB_WRITE { "w" } else { "rw" }} ${hex8(s.at)} ${s.len}${db_named_after(d, s.at, " ", "")}${db_more(s.on, s.log, s.halt, s.remote, s.hits, s.cond)}") }
+    if out == "" { "none\n" } else { out }
+}
+/// Removes, or turns on or off, breakpoint `id`, or all of ours if that is 0.
+fn db_point_by(mut d: Db, mut j: Jit, id: u32, what: str) -> bool needs { std.Unsafe } {
+    let found = id == 0
+    let stops: Vec<DbStop> = []
+    for s in move std.mem.take(mut d.stops) {
+        let it = s.id == id || id == 0 && !s.remote
+        found = found || it
+        if it && what == "delete" { continue }
+        if it { s.on = what == "enable" }
+        stops.push(s)
+    }
+    d.stops = stops
+    let watches: Vec<DbWatch> = []
+    for s in move std.mem.take(mut d.watches) {
+        let it = s.id == id || id == 0 && !s.remote
+        found = found || it
+        if it && what == "delete" { continue }
+        if it { s.on = what == "enable" }
+        watches.push(s)
+    }
+    d.watches = watches
+    db_changed(d, mut j)
+    found
+}
+/// A line from a breakpoint that logs: the first arguments and who called, as Dolphin does.
+fn db_log_stop(mut d: Db, c: Cpu, k: u64) needs { std.Unsafe, Host, std.sys.Stdio, Pool } {
+    let pc = d.stops[k].at
+    let args = ""
+    for r in 3..13u32 { args.push(" ${hex8(gpr(c, r))}") }
+    db_tell(mut d, c, "break ${d.stops[k].id}: ${hex8(pc)}${db_named_after(d, pc, " ", "")} (r3-r12$args) lr ${hex8(get(c, O_LR))}${db_named_after(d, get(c, O_LR), " ", "")}\n")
+}
+fn db_log_watch(mut d: Db, c: Cpu, k: u64) needs { std.Unsafe, Host, std.sys.Stdio, Pool } {
+    let pc = get(c, O_PC)
+    let i = db_peek32(c, pc, true) ?? 0
+    let (how, ea, n) = db_access(c, i)
+    let there = ""
+    for b in db_bytes(c, ea, std.num.min(n, 32).to_u64()) { there.push(hex8(b.to_u32())[6..8]) }
+    let q = db_ppc(i, pc)
+    db_tell(mut d, c, "watch ${d.watches[k].id}: ${hex8(pc)}${db_named_after(d, pc, " ", "")} ${if how == DB_READ { "reads" } else { "writes" }} $n at ${hex8(ea)}${db_named_after(d, ea, " ", "")}, ${if how == DB_READ { "holding" } else { "which held" }} $there: ${q.0} ${q.1}\n")
+}
+/// Says something while the game runs: to who debugs, and to the log.
+fn db_tell(mut d: Db, c: Cpu, s: str) needs { std.Unsafe, Host, std.sys.Stdio, Pool } {
+    log_line(std.text.trim(s))
+    if d.prompt { std.sys.Stdio.write_out(std.bytes.of_str(s)) catch { _ => () } } else if d.peer >= 0 && d.running {
+        db_console(mut d, s)
+        // Little by little, or a busy breakpoint fills memory.
+        if d.out.len() > 0x1000 { let _ = db_push(mut d) }
+    } else { std.sys.Stdio.eprintln(std.text.trim(s)) }
+}
+
+// ---- Searching ---------------------------------------------------------------------------------
+
+/// A search as Dolphin's cheat search: `map` has a bit for every address that is still in it, `old` what was there.
+struct DbFind { kind: u8, n: u64, step: u64, from: u32, len: u64, old: u64, map: u64, left: u64 }
+
+/// -1, 0 or 1 as `a` is less than, equal to or greater than `b`, 2 if they can't be compared.
+fn db_compare(kind: u8, n: u64, a: u64, b: u64) -> i32 {
+    if kind == 102 {
+        let (x, y) = (db_as(kind, n, a), db_as(kind, n, b))
+        return if x < y { -1 } else if x > y { 1 } else if x == y { 0 } else { 2 }
+    }
+    if kind == 115 {
+        let (x, y) = (db_signed_of(a, n), db_signed_of(b, n))
+        return if x < y { -1 } else if x > y { 1 } else { 0 }
+    }
+    if a < b { -1 } else if a > b { 1 } else { 0 }
+}
+fn db_show(kind: u8, n: u64, v: u64) -> str { if kind == 102 { "${db_as(102, n, v)}" } else if kind == 115 { "${db_signed_of(v, n)}" } else { "$v" } }
+@inline(always) @overflow(wrap)
+fn db_big(p: u64, n: u64) -> u64 needs { std.Unsafe } {
+    match n {
+        1 => ld8(p).to_u64(),
+        2 => ld16(p).swap_bytes().to_u64(),
+        4 => ld32(p).swap_bytes().to_u64(),
+        _ => ld64(p).swap_bytes(),
     }
 }
-/// Whether a breakpoint's condition holds. None at all does.
-fn db_true(d: Db, c: Cpu, cond: str) -> bool needs { std.Unsafe } { true }
-fn db_log_stop(mut d: Db, c: Cpu, k: u64) needs { std.Unsafe } { }
-fn db_log_watch(mut d: Db, c: Cpu, k: u64) needs { std.Unsafe } { }
-/// A command for `db_fuzz_talk` to spoil.
-fn db_fuzz_command(mut r: Rng) -> str { "cycles" }
+@overflow(wrap)
+fn db_search(mut d: Db, c: Cpu, w: [str]) -> str needs { std.Unsafe, Host, Pool } {
+    let one = if w.len() > 1 { w[1].clone() } else { "" }
+    if one == "new" {
+        let .Some(k) = db_kind(if w.len() > 2 { w[2] } else { "" }) else { return "search new TYPE [any] [FROM COUNT]\n" }
+        let any = w.len() > 3 && w[3] == "any"
+        let at: u64 = if any { 4 } else { 3 }
+        let .Some(from) = db_arg(d, c, w, at, 0x8000_0000) else { return db_what(w[at]) }
+        let .Some(len) = db_arg(d, c, w, at + 1, RAM_SIZE) else { return db_what(w[at + 1]) }
+        db_search_end(mut d)
+        // Only main memory, which lies in one piece.
+        let base = from & 0x3FFF_FFFF
+        if from < 0x8000_0000 || from >= 0xE000_0000 || base >= RAM_SIZE || len == 0 || len > RAM_SIZE - base { return "that isn't all main memory\n" }
+        let step = if any { 1 } else { k.1 }
+        if !any && from.to_u64() % k.1 != 0 { return "that doesn't begin at a multiple of ${k.1}\n" }
+        let f = DbFind { kind: k.0, n: k.1, step, from, len: len.to_u64(), old: Host.zeroed(len.to_u64() + 8), map: Host.zeroed(len.to_u64() / 8 + 8), left: 0 }
+        if f.old == 0 || f.map == 0 { return "no memory for that\n" }
+        let p = c.mem + base.to_u64()
+        for q in 0..f.len / 8 + 1 { st64(f.old + q * 8, ld64(p + q * 8)) }
+        let q: u64 = 0
+        while q + f.n <= f.len {
+            st8(f.map + q / 8, ld8(f.map + q / 8) | (1u8 << (q & 7).to_u8()))
+            f.left += 1
+            q += step
+        }
+        d.find = f
+        return "${d.find.left} addresses\n"
+    }
+    if d.find.map == 0 { return "no search yet; try search new u32\n" }
+    if one == "end" {
+        db_search_end(mut d)
+        return ""
+    }
+    let base = c.mem + (d.find.from & 0x3FFF_FFFF).to_u64()
+    if one == "list" {
+        let .Some(most) = db_arg(d, c, w, 2, 20) else { return db_what(w[2]) }
+        let out = "${d.find.left} addresses\n"
+        let shown: u32 = 0
+        let q: u64 = 0
+        while q < d.find.len && shown < std.num.min(most, 1000) {
+            if (q & 7) == 0 && ld8(d.find.map + q / 8) == 0 {
+                q += 8
+                continue
+            }
+            if (ld8(d.find.map + q / 8) >> (q & 7).to_u8() & 1) != 0 {
+                let at = d.find.from + q.to_u32()
+                out.push("${hex8(at)}  ${db_show(d.find.kind, d.find.n, db_big(base + q, d.find.n))}  was ${db_show(d.find.kind, d.find.n, db_big(d.find.old + q, d.find.n))}${db_named_after(d, at, "  ", "")}\n")
+                shown += 1
+            }
+            q += 1
+        }
+        return out
+    }
+    let op = match one {
+        "=" | "==" => 0u32,
+        "!=" => 1,
+        "<" => 2,
+        "<=" => 3,
+        ">" => 4,
+        ">=" => 5,
+        "all" => 6,
+        _ => return db_what(one),
+    }
+    let given: Option<u64> = .None
+    if w.len() > 2 && op != 6 {
+        let .Some(v) = db_value(d, c, db_rest(w, 2)) else { return db_what(db_rest(w, 2)) }
+        given = .Some(db_raw(d.find.kind, d.find.n, v))
+    }
+    let left: u64 = 0
+    let q: u64 = 0
+    let (kind, n, map, old) = (d.find.kind, d.find.n, d.find.map, d.find.old)
+    while q < d.find.len {
+        if (q & 7) == 0 && ld8(map + q / 8) == 0 {
+            q += 8
+            continue
+        }
+        let bit = 1u8 << (q & 7).to_u8()
+        if (ld8(map + q / 8) & bit) != 0 {
+            let r = db_compare(kind, n, db_big(base + q, n), given ?? db_big(old + q, n))
+            let keep = match op {
+                0 => r == 0,
+                1 => r != 0,
+                2 => r == -1,
+                3 => r == -1 || r == 0,
+                4 => r == 1,
+                5 => r == 1 || r == 0,
+                _ => true,
+            }
+            if keep { left += 1 } else { st8(map + q / 8, ld8(map + q / 8) & ~bit) }
+        }
+        q += 1
+    }
+    for q in 0..d.find.len / 8 + 1 { st64(old + q * 8, ld64(base + q * 8)) }
+    d.find.left = left
+    "$left addresses\n"
+}
+fn db_search_end(mut d: Db) needs { Host } {
+    if d.find.old != 0 { Host.unmap(d.find.old, d.find.len + 8) }
+    if d.find.map != 0 { Host.unmap(d.find.map, d.find.len / 8 + 8) }
+    d.find = db_find_none()
+}
+fn db_find_none() -> DbFind { DbFind { kind: 0, n: 0, step: 0, from: 0, len: 0, old: 0, map: 0, left: 0 } }
+
+// ---- Symbols -----------------------------------------------------------------------------------
+
+fn db_symbols(mut d: Db, c: Cpu, w: [str]) -> str needs { std.Unsafe, Host, Pool, std.sys.Fs } {
+    let one = if w.len() > 1 { w[1].clone() } else { "" }
+    let path = db_rest(w, 2)
+    match one {
+        "load" => {
+            let bad = w.len() > 3 && w[w.len() - 1] == "other"
+            if bad { path = db_rest(w[0..w.len() - 1], 2) }
+            let .Some(b) = db_read(d, path) else { return "could not read $path\n" }
+            return db_syms_from(mut d, c, b, bad)
+        }
+        "find" => return "${db_functions(mut d, c)} functions found\n",
+        "list" => {
+            let out = ""
+            let n: u64 = 0
+            for q in d.syms { if q.name.contains(path) {
+                n += 1
+                if n <= 200 { out.push("${hex8(q.at)} ${hex8(q.size)} ${if q.code { "code" } else { "data" }}  ${q.name}${if q.object == "" { "" } else { "  ${q.object}" }}\n") }
+            } }
+            return "$out$n of ${d.syms.len()} symbols${if n > 200 { ", the first 200 shown" } else { "" }}\n"
+        }
+        "at" => {
+            let .Some(at) = db_arg(d, c, w, 2, get(c, O_PC)) else { return db_what(w[2]) }
+            let s = db_named(d, at)
+            return "${hex8(at)}  ${if s == "" { "no name" } else { s }}\n"
+        }
+        "save" if path != "" => return db_write(d, path, if path.ends_with(".dsy") { db_signatures(d, c) } else { std.bytes.of_str(db_map_text(d)) }),
+        "clear" => {
+            d.syms.clear()
+            db_syms_done(mut d)
+            return ""
+        }
+        _ => (),
+    }
+    "sym load FILE [other] | find | list [PART] | at ADDRESS | save FILE.map | save FILE.dsy | clear\n"
+}
+/// Symbols from a file given at the start.
+pub fn db_symbols_file(mut d: Db, c: Cpu, path: str) -> str needs { std.Unsafe, Host, Pool, std.sys.Fs } {
+    let .Some(b) = db_read(d, path) else { return "could not read $path" }
+    std.text.trim(db_syms_from(mut d, c, b, false))
+}
+
+// ---- The prompt --------------------------------------------------------------------------------
+
+pub fn db_open_prompt(mut d: Db) {
+    d.on = true
+    d.prompt = true
+}
+/// Whether there is something to read on the standard input within `ms`.
+fn db_typed(ms: i32) -> bool needs { Pool } {
+    let q: [u8; 8] = [0, 0, 0, 0, 1, 0, 0, 0]
+    Pool.pe_poll(mut q, 1, ms) > 0
+}
+/// Reads what was typed; false at its end.
+fn db_type(mut d: Db) -> bool needs { Host } {
+    let b: [u8; 1024] = [0; 1024]
+    let n = Host.typed(0, mut b)
+    if n <= 0 { return false }
+    for k in 0..n.to_u64() { d.typed.push(b[k]) }
+    true
+}
+/// While the machine runs: Enter stops it. Lines of a script wait until it stops by itself.
+fn db_prompt_poll(mut d: Db, c: Cpu) needs { std.Unsafe, Host, Pool, std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(0) || !db_typed(0) { return }
+    let _ = db_type(mut d)
+    d.typed.clear()
+    db_halt(mut d, c, .Asked)
+}
+fn db_put(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str(s)) catch { _ => () } }
+/// While it stands still: one command, if there is one within a moment.
+@overflow(wrap)
+fn db_prompt(mut d: Db, mut j: Jit) needs { std.Unsafe, Host, Pool, std.sys.Stdio, std.sys.Fs } {
+    let c = j.c
+    if d.fresh || d.asked == 0 {
+        let why = match d.why {
+            .Start | .Step => "",
+            .Asked => "stopped\n",
+            .Break { at } => "breakpoint at ${hex8(at)}\n",
+            .Watch { at, how } => "${if how == DB_READ { "read" } else if how == DB_WRITE { "write" } else { "access" }} of ${hex8(at)}\n",
+            .Ended => "the program ended\n",
+        }
+        db_put("$why${db_dis_text(d, c, get(c, O_PC), 1)}")
+        d.fresh = false
+        d.asked = 2
+    }
+    let end = std.bytes.find(d.typed, 0, d.typed.len(), [10u8])
+    if end == d.typed.len() {
+        if d.asked != 1 {
+            if std.sys.Stdio.is_tty(0) { db_put("(gekko) ") }
+            d.asked = 1
+        }
+        if !db_typed(if d.patient { 100 } else { 4 }) { return }
+        // At the end of a script a last line may lack its end.
+        if !db_type(mut d) { if d.typed.len() == 0 { d.gone = true } else { d.typed.push(10) } }
+        return
+    }
+    let line = std.text.trim(std.text.from_utf8_lossy(d.typed[0..end].to_vec()))
+    let rest: Vec<u8> = []
+    for k in end + 1..d.typed.len() { rest.push(d.typed[k]) }
+    d.typed = rest
+    d.asked = 2
+    if !std.sys.Stdio.is_tty(0) { db_put("(gekko) $line\n") }
+    let w = db_words(line)
+    if w.len() == 0 { return }
+    let ended = d.why is .Ended
+    match w[0] {
+        "q" | "quit" => d.gone = true,
+        "c" | "continue" | "s" | "step" | "n" | "next" | "out" if ended => db_put("the program ended\n"),
+        "c" | "continue" => db_go(mut d, c, 0),
+        "s" | "step" => {
+            let .Some(n) = db_arg(d, c, w, 1, 1) else {
+                db_put(db_what(w[1]))
+                return
+            }
+            if n != 0 { db_go(mut d, c, n.to_u64()) }
+        }
+        "n" | "next" => {
+            let i = db_peek32(c, get(c, O_PC), true) ?? 0
+            let op = i >> 26
+            if (i & 1) != 0 && (op == 16 || op == 18 || op == 19 && ((i >> 1 & 0x3FF) == 16 || (i >> 1 & 0x3FF) == 528)) {
+                db_go(mut d, c, 0)
+                d.level = .Some(0)
+                d.over = true
+            } else { db_go(mut d, c, 1) }
+        }
+        "out" => {
+            db_go(mut d, c, 0)
+            d.level = .Some(0)
+            d.over = false
+        }
+        _ => db_put(db_command(mut d, mut j, line)),
+    }
+}

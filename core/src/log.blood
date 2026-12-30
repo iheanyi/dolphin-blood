@@ -94,7 +94,7 @@ pub fn log_field(c: Cpu) needs { std.Unsafe, Host } {
     for k in 0..get(c, N_COUNT).to_u64() {
         let r = N_RING + k * 24
         let often = if get(c, r + 20) > 1 { " (${get(c, r + 20)} times)" } else { "" }
-        log_line("field ${get(c, H_FRAMES)}: ${describe(get(c, r), get(c, r + 4), get(c, r + 8))}$often; pc near ${hex8(get(c, r + 12))} lr ${hex8(get(c, r + 16))}")
+        log_line("field ${get(c, H_FRAMES)}: ${describe(get(c, r), get(c, r + 4), get(c, r + 8))}$often; pc near ${hex8(get(c, r + 12))}${db_log_name(get(c, r + 12))} lr ${hex8(get(c, r + 16))}${db_log_name(get(c, r + 16))}")
     }
     put(c, N_COUNT, 0)
     let field = get(c, H_FRAMES)
@@ -110,7 +110,7 @@ pub fn log_field(c: Cpu) needs { std.Unsafe, Host } {
     let ms = now - get64(c, N_LAST)
     let should = field_cycles(c) * fields.to_u64() / 486_000
     let draws = get(c, G_DRAWS)
-    log_line("field $field: $fields fields in $ms ms (${should * 100 / std.num.max(ms, 1)}% speed), ${draws - get(c, N_DRAWS)} draws${gl_log(c, fields)}; pc ${hex8(get(c, O_PC))} lr ${hex8(get(c, O_LR))} msr ${hex8(get(c, O_MSR))}")
+    log_line("field $field: $fields fields in $ms ms (${should * 100 / std.num.max(ms, 1)}% speed), ${draws - get(c, N_DRAWS)} draws${gl_log(c, fields)}; pc ${hex8(get(c, O_PC))}${db_log_name(get(c, O_PC))} lr ${hex8(get(c, O_LR))}${db_log_name(get(c, O_LR))} msr ${hex8(get(c, O_MSR))}")
     put64(c, N_LAST, now)
     put(c, N_FIELD, field)
     put(c, N_DRAWS, draws)

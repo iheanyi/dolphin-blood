@@ -1,0 +1,261 @@
+/// Writes the processor's instructions as text, in the way of GNU's tools, with which `check_db.py` compares it.
+namespace gekko
+
+/// Instructions by primary opcode, extended opcode and how many bits of that there are. How the operands are written:
+///   r S A B  register in the target, source, A and B field    Z  A, where 0 is no register
+///   d a b c  float registers                                  i u  signed and unsigned constant
+///   m  constant(A)    s  shift    M E  mask    C K  condition fields    x y z  condition bits
+/// Then what may follow the name: 1 for `.`, 2 for `o`; 4 if neither, but the bit doesn't matter.
+const DB_PPC: [(u32, u32, u32, str, str, u32); 191] = [
+    (4, 0, 10, "ps_cmpu0", "Cab", 0), (4, 32, 10, "ps_cmpo0", "Cab", 0), (4, 64, 10, "ps_cmpu1", "Cab", 0), (4, 96, 10, "ps_cmpo1", "Cab", 0), (4, 40, 10, "ps_neg", "db", 1),
+    (4, 72, 10, "ps_mr", "db", 1), (4, 136, 10, "ps_nabs", "db", 1), (4, 264, 10, "ps_abs", "db", 1), (4, 528, 10, "ps_merge00", "dab", 1), (4, 560, 10, "ps_merge01", "dab", 1),
+    (4, 592, 10, "ps_merge10", "dab", 1), (4, 624, 10, "ps_merge11", "dab", 1), (4, 1014, 10, "dcbz_l", "ZB", 0), (4, 10, 5, "ps_sum0", "dacb", 1), (4, 11, 5, "ps_sum1", "dacb", 1),
+    (4, 12, 5, "ps_muls0", "dac", 1), (4, 13, 5, "ps_muls1", "dac", 1), (4, 14, 5, "ps_madds0", "dacb", 1), (4, 15, 5, "ps_madds1", "dacb", 1), (4, 18, 5, "ps_div", "dab", 1),
+    (4, 20, 5, "ps_sub", "dab", 1), (4, 21, 5, "ps_add", "dab", 1), (4, 23, 5, "ps_sel", "dacb", 1), (4, 24, 5, "ps_res", "db", 1), (4, 25, 5, "ps_mul", "dac", 1),
+    (4, 26, 5, "ps_rsqrte", "db", 1), (4, 28, 5, "ps_msub", "dacb", 1), (4, 29, 5, "ps_madd", "dacb", 1), (4, 30, 5, "ps_nmsub", "dacb", 1), (4, 31, 5, "ps_nmadd", "dacb", 1),
+    (7, 0, 0, "mulli", "rAi", 0), (8, 0, 0, "subfic", "rAi", 0), (12, 0, 0, "addic", "rAi", 0), (13, 0, 0, "addic.", "rAi", 0), (14, 0, 0, "addi", "rAi", 0), (15, 0, 0, "addis", "rAi", 0),
+    (24, 0, 0, "ori", "ASu", 0), (25, 0, 0, "oris", "ASu", 0), (26, 0, 0, "xori", "ASu", 0), (27, 0, 0, "xoris", "ASu", 0), (28, 0, 0, "andi.", "ASu", 0), (29, 0, 0, "andis.", "ASu", 0),
+    (32, 0, 0, "lwz", "rm", 0), (33, 0, 0, "lwzu", "rm", 0), (34, 0, 0, "lbz", "rm", 0), (35, 0, 0, "lbzu", "rm", 0), (36, 0, 0, "stw", "rm", 0), (37, 0, 0, "stwu", "rm", 0),
+    (38, 0, 0, "stb", "rm", 0), (39, 0, 0, "stbu", "rm", 0), (40, 0, 0, "lhz", "rm", 0), (41, 0, 0, "lhzu", "rm", 0), (42, 0, 0, "lha", "rm", 0), (43, 0, 0, "lhau", "rm", 0),
+    (44, 0, 0, "sth", "rm", 0), (45, 0, 0, "sthu", "rm", 0), (46, 0, 0, "lmw", "rm", 0), (47, 0, 0, "stmw", "rm", 0), (48, 0, 0, "lfs", "dm", 0), (49, 0, 0, "lfsu", "dm", 0),
+    (50, 0, 0, "lfd", "dm", 0), (51, 0, 0, "lfdu", "dm", 0), (52, 0, 0, "stfs", "dm", 0), (53, 0, 0, "stfsu", "dm", 0), (54, 0, 0, "stfd", "dm", 0), (55, 0, 0, "stfdu", "dm", 0),
+    (19, 0, 10, "mcrf", "CK", 0), (19, 33, 10, "crnor", "xyz", 0), (19, 50, 10, "rfi", "", 0), (19, 129, 10, "crandc", "xyz", 0), (19, 150, 10, "isync", "", 0), (19, 193, 10, "crxor", "xyz", 0),
+    (19, 225, 10, "crnand", "xyz", 0), (19, 257, 10, "crand", "xyz", 0), (19, 289, 10, "creqv", "xyz", 0), (19, 417, 10, "crorc", "xyz", 0), (19, 449, 10, "cror", "xyz", 0),
+    (31, 8, 9, "subfc", "rAB", 3), (31, 10, 9, "addc", "rAB", 3), (31, 11, 9, "mulhwu", "rAB", 1), (31, 40, 9, "subf", "rAB", 3), (31, 75, 9, "mulhw", "rAB", 1), (31, 104, 9, "neg", "rA", 3),
+    (31, 136, 9, "subfe", "rAB", 3), (31, 138, 9, "adde", "rAB", 3), (31, 200, 9, "subfze", "rA", 3), (31, 202, 9, "addze", "rA", 3), (31, 232, 9, "subfme", "rA", 3), (31, 234, 9, "addme", "rA", 3),
+    (31, 235, 9, "mullw", "rAB", 3), (31, 266, 9, "add", "rAB", 3), (31, 459, 9, "divwu", "rAB", 3), (31, 491, 9, "divw", "rAB", 3), (31, 19, 10, "mfcr", "r", 0), (31, 20, 10, "lwarx", "rZB", 0),
+    (31, 23, 10, "lwzx", "rZB", 0), (31, 24, 10, "slw", "ASB", 1), (31, 26, 10, "cntlzw", "AS", 1), (31, 28, 10, "and", "ASB", 1), (31, 54, 10, "dcbst", "ZB", 0), (31, 55, 10, "lwzux", "rAB", 0),
+    (31, 60, 10, "andc", "ASB", 1), (31, 83, 10, "mfmsr", "r", 0), (31, 86, 10, "dcbf", "ZB", 0), (31, 87, 10, "lbzx", "rZB", 0), (31, 119, 10, "lbzux", "rAB", 0), (31, 124, 10, "nor", "ASB", 1),
+    (31, 146, 10, "mtmsr", "r", 0), (31, 151, 10, "stwx", "rZB", 0), (31, 183, 10, "stwux", "rAB", 0), (31, 215, 10, "stbx", "rZB", 0), (31, 242, 10, "mtsrin", "rB", 0), (31, 246, 10, "dcbtst", "ZB", 0),
+    (31, 247, 10, "stbux", "rAB", 0), (31, 278, 10, "dcbt", "ZB", 0), (31, 279, 10, "lhzx", "rZB", 0), (31, 284, 10, "eqv", "ASB", 1), (31, 306, 10, "tlbie", "B", 0), (31, 310, 10, "eciwx", "rZB", 0),
+    (31, 311, 10, "lhzux", "rAB", 0), (31, 316, 10, "xor", "ASB", 1), (31, 343, 10, "lhax", "rZB", 0), (31, 375, 10, "lhaux", "rAB", 0), (31, 407, 10, "sthx", "rZB", 0), (31, 412, 10, "orc", "ASB", 1),
+    (31, 438, 10, "ecowx", "rZB", 0), (31, 439, 10, "sthux", "rAB", 0), (31, 444, 10, "or", "ASB", 1), (31, 470, 10, "dcbi", "ZB", 0), (31, 476, 10, "nand", "ASB", 1), (31, 512, 10, "mcrxr", "C", 0),
+    (31, 533, 10, "lswx", "rZB", 0), (31, 534, 10, "lwbrx", "rZB", 0), (31, 535, 10, "lfsx", "dZB", 0), (31, 536, 10, "srw", "ASB", 1), (31, 566, 10, "tlbsync", "", 0), (31, 567, 10, "lfsux", "dAB", 0),
+    (31, 598, 10, "sync", "", 0), (31, 599, 10, "lfdx", "dZB", 0), (31, 631, 10, "lfdux", "dAB", 0), (31, 659, 10, "mfsrin", "rB", 0), (31, 661, 10, "stswx", "rZB", 0), (31, 662, 10, "stwbrx", "rZB", 0),
+    (31, 663, 10, "stfsx", "dZB", 0), (31, 695, 10, "stfsux", "dAB", 0), (31, 727, 10, "stfdx", "dZB", 0), (31, 758, 10, "dcba", "ZB", 0), (31, 759, 10, "stfdux", "dAB", 0), (31, 790, 10, "lhbrx", "rZB", 0),
+    (31, 792, 10, "sraw", "ASB", 1), (31, 824, 10, "srawi", "ASs", 1), (31, 854, 10, "eieio", "", 0), (31, 918, 10, "sthbrx", "rZB", 0), (31, 922, 10, "extsh", "AS", 1), (31, 954, 10, "extsb", "AS", 1),
+    (31, 982, 10, "icbi", "ZB", 0), (31, 983, 10, "stfiwx", "dZB", 0), (31, 1014, 10, "dcbz", "ZB", 0),
+    (59, 18, 5, "fdivs", "dab", 1), (59, 20, 5, "fsubs", "dab", 1), (59, 21, 5, "fadds", "dab", 1), (59, 24, 5, "fres", "db", 1), (59, 25, 5, "fmuls", "dac", 1), (59, 28, 5, "fmsubs", "dacb", 1),
+    (59, 29, 5, "fmadds", "dacb", 1), (59, 30, 5, "fnmsubs", "dacb", 1), (59, 31, 5, "fnmadds", "dacb", 1), (63, 0, 10, "fcmpu", "Cab", 0), (63, 32, 10, "fcmpo", "Cab", 0), (63, 12, 10, "frsp", "db", 1),
+    (63, 14, 10, "fctiw", "db", 1), (63, 15, 10, "fctiwz", "db", 1), (63, 40, 10, "fneg", "db", 1), (63, 72, 10, "fmr", "db", 1), (63, 136, 10, "fnabs", "db", 1), (63, 264, 10, "fabs", "db", 1),
+    (63, 64, 10, "mcrfs", "CK", 0), (63, 583, 10, "mffs", "d", 1), (63, 18, 5, "fdiv", "dab", 1), (63, 20, 5, "fsub", "dab", 1), (63, 21, 5, "fadd", "dab", 1), (63, 23, 5, "fsel", "dacb", 1),
+    (63, 25, 5, "fmul", "dac", 1), (63, 26, 5, "frsqrte", "db", 1), (63, 28, 5, "fmsub", "dacb", 1), (63, 29, 5, "fmadd", "dacb", 1), (63, 30, 5, "fnmsub", "dacb", 1), (63, 31, 5, "fnmadd", "dacb", 1),
+    (17, 1, 0, "sc", "", 0), (31, 595, 10, "mfsr", "rn", 0), (31, 210, 10, "mtsr", "nr", 0),
+]
+const DB_TEST: [str; 8] = ["ge", "le", "ne", "ns", "lt", "gt", "eq", "so"]
+
+/// `v` as decimal with a sign.
+@overflow(wrap)
+fn db_signed(v: u32) -> str { if v >> 31 != 0 { "-${0 - v}" } else { "$v" } }
+/// Name of condition register bit `b`.
+fn db_cr_bit(b: u32) -> str { if b < 4 { DB_TEST[(4 + b).to_u64()].clone() } else { "4*cr${b >> 2}+${DB_TEST[(4 + (b & 3)).to_u64()]}" } }
+
+/// Instruction `i` at address `pc`: its name, its operands and where it jumps to, if it says.
+@overflow(wrap)
+fn db_ppc(i: u32, pc: u32) -> (str, str, Option<u32>) {
+    let op = i >> 26
+    let d = rd(i)
+    let a = ra(i)
+    let b = rb(i)
+    let dot = if (i & 1) != 0 { "." } else { "" }
+    match op {
+        3 | 31 if op == 3 || (i >> 1 & 0x3FF) == 4 && (i & 1) == 0 => {
+            let when = match d {
+                16 => "lt",
+                20 => "le",
+                4 => "eq",
+                12 => "ge",
+                8 => "gt",
+                24 => "ne",
+                2 => "llt",
+                6 => "lle",
+                1 => "lgt",
+                5 => "lge",
+                31 => "u",
+                _ => "",
+            }
+            if i == 0x7FE0_0008 { return ("trap", "", .None) }
+            let args = if op == 3 { "r$a,${db_signed(sx16(i))}" } else { "r$a,r$b" }
+            if when == "" || op == 31 && d == 31 { args = "$d,$args" } else { return ("tw${when}${if op == 3 { "i" } else { "" }}", args, .None) }
+            return (if op == 3 { "twi" } else { "tw" }, args, .None)
+        }
+        10 | 11 | 31 if op != 31 || ((i >> 1 & 0x3FF) == 0 || (i >> 1 & 0x3FF) == 32) && (i & 1) == 0 => {
+            let logical = op == 10 || op == 31 && (i >> 1 & 0x3FF) == 32
+            let name = "cmp${if logical { "l" } else { "" }}${if (d & 1) != 0 { "" } else { "w" }}${if op == 31 { "" } else { "i" }}"
+            let field = if d >> 2 == 0 && (d & 1) == 0 { "" } else { "cr${d >> 2}," }
+            let width = if (d & 1) != 0 { "1," } else { "" }
+            return (name, "$field${width}r$a,${if op == 31 { "r$b" } else if logical { "${i & 0xFFFF}" } else { db_signed(sx16(i)) }}", .None)
+        }
+        16 | 18 | 19 if op != 19 || (i >> 1 & 0x3FF) == 16 || (i >> 1 & 0x3FF) == 528 => return db_ppc_branch(i, pc),
+        20 | 21 | 23 => {
+            let mb = rc(i)
+            let me = i >> 1 & 31
+            if op == 23 {
+                if mb == 0 && me == 31 { return ("rotlw$dot", "r$a,r$d,r$b", .None) }
+                return ("rlwnm$dot", "r$a,r$d,r$b,$mb,$me", .None)
+            }
+            let last = "r$a,r$d"
+            if op == 21 {
+                if mb == 0 && me == 31 { return ("rotlwi$dot", "$last,$b", .None) }
+                if mb == 0 && b != 0 && me == 31 - b { return ("slwi$dot", "$last,$b", .None) }
+                if me == 31 && b != 0 && mb == 32 - b { return ("srwi$dot", "$last,$mb", .None) }
+                if me == 31 && b == 0 { return ("clrlwi$dot", "$last,$mb", .None) }
+                if mb == 0 && b == 0 { return ("clrrwi$dot", "$last,${31 - me}", .None) }
+            }
+            return (if op == 20 { "rlwimi$dot" } else { "rlwinm$dot" }, "$last,$b,$mb,$me", .None)
+        }
+        56 | 57 | 60 | 61 => {
+            let v = ((i << 20).to_i32() >> 20).to_u32()
+            return (match op {
+                56 => "psq_l",
+                57 => "psq_lu",
+                60 => "psq_st",
+                _ => "psq_stu",
+            }, "f$d,${db_signed(v)}(r$a),${i >> 15 & 1},${i >> 12 & 7}", .None)
+        }
+        4 if (i >> 1 & 30) == 6 && (i & 1) == 0 => {
+            let name = "psq_${if (i & 2) != 0 { "st" } else { "l" }}${if (i & 64) != 0 { "u" } else { "" }}x"
+            return (name, "f$d,${if a == 0 && (i & 64) == 0 { "0" } else { "r$a" }},r$b,${i >> 10 & 1},${i >> 7 & 7}", .None)
+        }
+        31 => {
+            let x = i >> 1 & 0x3FF
+            let n = a | b << 5
+            if (i & 1) == 0 && (x == 339 || x == 467 || x == 371) { return db_ppc_spr(x, n, d) }
+            if (i & 1) == 0 && (x == 597 || x == 725) { return (if x == 597 { "lswi" } else { "stswi" }, "r$d,${if a == 0 { "0" } else { "r$a" }},${if b == 0 { 32 } else { b }}", .None) }
+            if (i & 1) == 0 && x == 144 {
+                let mask = i >> 12 & 255
+                if mask == 255 { return ("mtcr", "r$d", .None) }
+                return ("mtcrf", "$mask,r$d", .None)
+            }
+            if x == 444 && d == b { return ("mr$dot", "r$a,r$d", .None) }
+            if x == 124 && d == b { return ("not$dot", "r$a,r$d", .None) }
+        }
+        19 => {
+            let x = i >> 1 & 0x3FF
+            if x == 33 && a == b { return ("crnot", "${db_cr_bit(d)},${db_cr_bit(a)}", .None) }
+            if x == 449 && a == b { return ("crmove", "${db_cr_bit(d)},${db_cr_bit(a)}", .None) }
+            if x == 193 && a == b && a == d { return ("crclr", db_cr_bit(d), .None) }
+            if x == 289 && a == b && a == d { return ("crset", db_cr_bit(d), .None) }
+        }
+        63 => match i >> 1 & 0x3FF {
+            38 | 70 => return ("mtfsb${if (i >> 1 & 0x3FF) == 70 { "0" } else { "1" }}$dot", "$d", .None),
+            134 => return ("mtfsfi$dot", "${d >> 2},${i >> 12 & 15}", .None),
+            711 => return ("mtfsf$dot", "${i >> 17 & 255},f$b", .None),
+            _ => (),
+        },
+        14 | 15 if a == 0 => return (if op == 14 { "li" } else { "lis" }, "r$d,${db_signed(sx16(i))}", .None),
+        24 if i == 0x6000_0000 => return ("nop", "", .None),
+        _ => ()
+    }
+    for q in DB_PPC {
+        if q.0 != op { continue }
+        if q.2 != 0 && (i >> 1 & ((1 << q.2) - 1)) != q.1 { continue }
+        let name = q.3.clone()
+        if (q.5 & 2) != 0 && (i & 0x400) != 0 { name.push("o") }
+        if q.2 != 0 && (i & 1) != 0 {
+            if (q.5 & 1) == 0 { break }
+            name.push(".")
+        }
+        if q.2 == 9 && (q.5 & 2) == 0 && (i & 0x400) != 0 { break }
+        let args = ""
+        for k in std.bytes.of_str(q.4) {
+            if args != "" { args.push(",") }
+            args.push(match k {
+                114 | 83 => "r$d",
+                65 => "r$a",
+                66 => "r$b",
+                90 => if a == 0 { "0" } else { "r$a" },
+                100 => "f$d",
+                97 => "f$a",
+                98 => "f$b",
+                99 => "f${rc(i)}",
+                105 => db_signed(sx16(i)),
+                117 => "${i & 0xFFFF}",
+                109 => "${db_signed(sx16(i))}(${if a == 0 { "0" } else { "r$a" }})",
+                115 => "$b",
+                110 => "${a & 15}",
+                67 => "cr${d >> 2}",
+                75 => "cr${a >> 2}",
+                120 => db_cr_bit(d),
+                121 => db_cr_bit(a),
+                _ => db_cr_bit(b),
+            })
+        }
+        return (name, args, .None)
+    }
+    (".long", "0x${hex(i.to_u64())}", .None)
+}
+
+@overflow(wrap)
+fn db_ppc_branch(i: u32, pc: u32) -> (str, str, Option<u32>) {
+    let op = i >> 26
+    let end = "${if (i & 1) != 0 { "l" } else { "" }}${if (i & 2) != 0 && op != 19 { "a" } else { "" }}"
+    let from = if (i & 2) != 0 { 0 } else { pc }
+    if op == 18 {
+        let to = from + ((i << 6).to_i32() >> 6).to_u32() & ~3u32
+        return ("b$end", "0x${hex(to.to_u64())}", .Some(to))
+    }
+    let bo = rd(i)
+    let bi = ra(i)
+    let via = if op == 16 { "" } else if (i >> 1 & 0x3FF) == 16 { "lr" } else { "ctr" }
+    let to = from + (sx16(i) & ~3u32)
+    let args = ""
+    let name = "bc$via"
+    let field = false
+    if (bo & 20) == 20 {
+        // Without a condition there is a shorter name only through a register.
+        if op == 19 && bo == 20 && bi == 0 { name = "b$via" } else { args = "$bo,${db_cr_bit(bi)}" }
+    } else if (bo & 20) == 4 {
+        name = "b${DB_TEST[((bo >> 1 & 4) | (bi & 3)).to_u64()]}$via"
+        if bi > 3 { args = "cr${bi >> 2}" }
+        field = true
+    } else if via == "ctr" { args = "$bo,${db_cr_bit(bi)}" } else {
+        let zero = if (bo & 2) != 0 { "z" } else { "nz" }
+        if (bo & 16) != 0 {
+            if bi != 0 { args = "$bo,${db_cr_bit(bi)}" } else { name = "bd$zero$via" }
+        } else {
+            name = "bd$zero${if (bo & 8) != 0 { "t" } else { "f" }}$via"
+            args = db_cr_bit(bi)
+        }
+    }
+    // A set last bit of BO turns the processor's guess around: backwards jumps are taken.
+    let sign = if (bo & 1) == 0 || (bo & 20) == 20 { "" } else if op == 16 && (sx16(i) >> 31) != 0 { "-" } else { "+" }
+    if op == 19 { return ("$name${if (i & 1) != 0 { "l" } else { "" }}$sign", args, .None) }
+    if args != "" { args.push(",") }
+    ("$name$end$sign", "${args}0x${hex(to.to_u64())}", .Some(to))
+}
+
+fn db_ppc_spr(x: u32, n: u32, d: u32) -> (str, str, Option<u32>) {
+    if x == 371 {
+        return match n {
+            268 => ("mftb", "r$d", .None),
+            269 => ("mftbu", "r$d", .None),
+            _ => ("mftb", "r$d,$n", .None),
+        }
+    }
+    let to = x == 467
+    let way = if to { "mt" } else { "mf" }
+    // Those with a number of their own.
+    let one = if n >= 272 && n < 276 { ("sprg", n - 272) } else if n >= 912 && n < 920 { ("gqr", n - 912) } else if n >= 528 && n < 544 {
+        (match (n >> 3 & 1) * 2 + (n & 1) {
+            0 => "ibatu",
+            1 => "ibatl",
+            2 => "dbatu",
+            _ => "dbatl",
+        }, n >> 1 & 3)
+    } else { ("", 0u32) }
+    if one.0 != "" { return ("$way${one.0}", if to { "${one.1},r$d" } else { "r$d,${one.1}" }, .None) }
+    let name = match n {
+        1 => "xer",
+        8 => "lr",
+        9 => "ctr",
+        284 => if to { "tbl" } else { "" },
+        285 => if to { "tbu" } else { "" },
+        1011 => "hid4",
+        _ => "",
+    }
+    if name == "" { for q in DB_SPRS { if q.2 == n && n != 284 && n != 285 && n < 1024 && (n < 960 || n > 975) { name = q.1.clone() } } }
+    if n == 923 { name = "dmal" }
+    if name != "" { return ("$way$name", "r$d", .None) }
+    ("${way}spr", if to { "$n,r$d" } else { "r$d,$n" }, .None)
+}

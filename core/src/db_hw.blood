@@ -1,0 +1,113 @@
+/// Registers of the machine's devices by name, for the debugger. Names are those of Dolphin's sources where it has one.
+/// Looking at them changes nothing, unlike what a game's read of some of them does.
+namespace gekko
+
+/// Address after 0xCC000000, bytes, name.
+const DB_HW: [(u32, u32, str); 145] = [
+    (0x0000, 2, "CP_STATUS"), (0x0002, 2, "CP_CTRL"), (0x0004, 2, "CP_CLEAR"), (0x0006, 2, "CP_PERF_SELECT"), (0x0020, 4, "CP_FIFO_BASE"), (0x0024, 4, "CP_FIFO_END"),
+    (0x0028, 4, "CP_FIFO_HI_WATERMARK"), (0x002C, 4, "CP_FIFO_LO_WATERMARK"), (0x0030, 4, "CP_FIFO_RW_DISTANCE"), (0x0034, 4, "CP_FIFO_WRITE_POINTER"), (0x0038, 4, "CP_FIFO_READ_POINTER"), (0x003C, 4, "CP_FIFO_BP"),
+    (0x1000, 2, "PE_ZCONF"), (0x1002, 2, "PE_ALPHACONF"), (0x1004, 2, "PE_DSTALPHACONF"), (0x1006, 2, "PE_ALPHAMODE"), (0x1008, 2, "PE_ALPHAREAD"), (0x100A, 2, "PE_CTRL_REGISTER"),
+    (0x100E, 2, "PE_TOKEN_REG"), (0x1010, 2, "PE_BBOX_LEFT"), (0x1012, 2, "PE_BBOX_RIGHT"), (0x1014, 2, "PE_BBOX_TOP"), (0x1016, 2, "PE_BBOX_BOTTOM"),
+    (0x2000, 2, "VI_VERTICAL_TIMING"), (0x2002, 2, "VI_CONTROL_REGISTER"), (0x2004, 4, "VI_HORIZONTAL_TIMING_0"), (0x2008, 4, "VI_HORIZONTAL_TIMING_1"), (0x200C, 4, "VI_VBLANK_TIMING_ODD"), (0x2010, 4, "VI_VBLANK_TIMING_EVEN"),
+    (0x2014, 4, "VI_BURST_BLANKING_ODD"), (0x2018, 4, "VI_BURST_BLANKING_EVEN"), (0x201C, 4, "VI_FB_LEFT_TOP"), (0x2020, 4, "VI_FB_RIGHT_TOP"), (0x2024, 4, "VI_FB_LEFT_BOTTOM"), (0x2028, 4, "VI_FB_RIGHT_BOTTOM"),
+    (0x202C, 2, "VI_VERTICAL_BEAM_POSITION"), (0x202E, 2, "VI_HORIZONTAL_BEAM_POSITION"), (0x2030, 4, "VI_PRERETRACE"), (0x2034, 4, "VI_POSTRETRACE"), (0x2038, 4, "VI_DISPLAY_INTERRUPT_2"), (0x203C, 4, "VI_DISPLAY_INTERRUPT_3"),
+    (0x2040, 4, "VI_DISPLAY_LATCH_0"), (0x2044, 4, "VI_DISPLAY_LATCH_1"), (0x2048, 2, "VI_HSCALEW"), (0x204A, 2, "VI_HSCALER"), (0x204C, 4, "VI_FILTER_COEF_0"), (0x2050, 4, "VI_FILTER_COEF_1"),
+    (0x2054, 4, "VI_FILTER_COEF_2"), (0x2058, 4, "VI_FILTER_COEF_3"), (0x205C, 4, "VI_FILTER_COEF_4"), (0x2060, 4, "VI_FILTER_COEF_5"), (0x2064, 4, "VI_FILTER_COEF_6"), (0x2068, 4, "VI_UNK_AA_REG"),
+    (0x206C, 2, "VI_CLOCK"), (0x206E, 2, "VI_DTV_STATUS"), (0x2070, 2, "VI_FBWIDTH"), (0x2072, 2, "VI_BORDER_BLANK_END"), (0x2074, 2, "VI_BORDER_BLANK_START"),
+    (0x3000, 4, "PI_INTERRUPT_CAUSE"), (0x3004, 4, "PI_INTERRUPT_MASK"), (0x300C, 4, "PI_FIFO_BASE"), (0x3010, 4, "PI_FIFO_END"), (0x3014, 4, "PI_FIFO_WPTR"), (0x3018, 4, "PI_FIFO_RESET"),
+    (0x3024, 4, "PI_RESET_CODE"), (0x302C, 4, "PI_FLIPPER_REV"), (0x3030, 4, "PI_FLIPPER_UNK"),
+    (0x4000, 4, "MI_REGION0"), (0x4004, 4, "MI_REGION1"), (0x4008, 4, "MI_REGION2"), (0x400C, 4, "MI_REGION3"), (0x4010, 2, "MI_PROT_TYPE"), (0x401C, 2, "MI_IRQMASK"), (0x401E, 2, "MI_IRQFLAG"), (0x4020, 2, "MI_UNKNOWN1"),
+    (0x4022, 2, "MI_PROT_ADDR_LO"), (0x4024, 2, "MI_PROT_ADDR_HI"), (0x4032, 4, "MI_TIMER0"), (0x4036, 4, "MI_TIMER1"), (0x403A, 4, "MI_TIMER2"), (0x403E, 4, "MI_TIMER3"), (0x4042, 4, "MI_TIMER4"), (0x4046, 4, "MI_TIMER5"),
+    (0x404A, 4, "MI_TIMER6"), (0x404E, 4, "MI_TIMER7"), (0x4052, 4, "MI_TIMER8"), (0x4056, 4, "MI_TIMER9"), (0x405A, 2, "MI_UNKNOWN2"),
+    (0x5000, 4, "DSP_MAIL_TO_DSP"), (0x5004, 4, "DSP_MAIL_FROM_DSP"), (0x500A, 2, "DSP_CONTROL"), (0x5012, 2, "AR_INFO"), (0x5016, 2, "AR_MODE"), (0x501A, 2, "AR_REFRESH"),
+    (0x5020, 4, "AR_DMA_MMADDR"), (0x5024, 4, "AR_DMA_ARADDR"), (0x5028, 4, "AR_DMA_CNT"), (0x5030, 4, "AUDIO_DMA_START"), (0x5036, 2, "AUDIO_DMA_CONTROL_LEN"), (0x503A, 2, "AUDIO_DMA_BLOCKS_LEFT"),
+    (0x6000, 4, "DI_STATUS_REGISTER"), (0x6004, 4, "DI_COVER_REGISTER"), (0x6008, 4, "DI_COMMAND_0"), (0x600C, 4, "DI_COMMAND_1"), (0x6010, 4, "DI_COMMAND_2"), (0x6014, 4, "DI_DMA_ADDRESS_REGISTER"),
+    (0x6018, 4, "DI_DMA_LENGTH_REGISTER"), (0x601C, 4, "DI_DMA_CONTROL_REGISTER"), (0x6020, 4, "DI_IMMEDIATE_DATA_BUFFER"), (0x6024, 4, "DI_CONFIG_REGISTER"),
+    (0x6400, 4, "SI_CHANNEL_0_OUT"), (0x6404, 4, "SI_CHANNEL_0_IN_HI"), (0x6408, 4, "SI_CHANNEL_0_IN_LO"), (0x640C, 4, "SI_CHANNEL_1_OUT"), (0x6410, 4, "SI_CHANNEL_1_IN_HI"), (0x6414, 4, "SI_CHANNEL_1_IN_LO"),
+    (0x6418, 4, "SI_CHANNEL_2_OUT"), (0x641C, 4, "SI_CHANNEL_2_IN_HI"), (0x6420, 4, "SI_CHANNEL_2_IN_LO"), (0x6424, 4, "SI_CHANNEL_3_OUT"), (0x6428, 4, "SI_CHANNEL_3_IN_HI"), (0x642C, 4, "SI_CHANNEL_3_IN_LO"),
+    (0x6430, 4, "SI_POLL"), (0x6434, 4, "SI_COM_CSR"), (0x6438, 4, "SI_STATUS_REG"), (0x643C, 4, "SI_EXI_CLOCK_COUNT"),
+    (0x6800, 4, "EXI_0_STATUS"), (0x6804, 4, "EXI_0_DMA_ADDRESS"), (0x6808, 4, "EXI_0_DMA_LENGTH"), (0x680C, 4, "EXI_0_DMA_CONTROL"), (0x6810, 4, "EXI_0_IMM_DATA"),
+    (0x6814, 4, "EXI_1_STATUS"), (0x6818, 4, "EXI_1_DMA_ADDRESS"), (0x681C, 4, "EXI_1_DMA_LENGTH"), (0x6820, 4, "EXI_1_DMA_CONTROL"), (0x6824, 4, "EXI_1_IMM_DATA"),
+    (0x6828, 4, "EXI_2_STATUS"), (0x682C, 4, "EXI_2_DMA_ADDRESS"), (0x6830, 4, "EXI_2_DMA_LENGTH"), (0x6834, 4, "EXI_2_DMA_CONTROL"), (0x6838, 4, "EXI_2_IMM_DATA"),
+    (0x6C00, 4, "AI_CONTROL_REGISTER"), (0x6C04, 4, "AI_VOLUME_REGISTER"), (0x6C08, 4, "AI_SAMPLE_COUNTER"), (0x6C0C, 4, "AI_INTERRUPT_TIMING"),
+]
+/// What a game would read from a device's register, without what else reading it does.
+@overflow(wrap)
+fn db_hw_look(c: Cpu, o: u32, n: u32) -> u32 needs { std.Unsafe, Pool } {
+    match o {
+        0x0000 => return cp_status(c),
+        0x0020 | 0x0024 | 0x0028 | 0x002C | 0x0030 | 0x0034 | 0x0038 | 0x003C => return r16(c, o + 2) << 16 | r16(c, o),
+        0x1010 | 0x1012 | 0x1014 | 0x1016 => return get(c, G_BBOX + ((o - 0x1010) * 2).to_u64()),
+        0x202C | 0x202E => return vi_beam(c, o),
+        0x3000 => return get(c, H_CAUSE),
+        0x5000 => return if hle_active(c) { get(c, HLE_CPU) } else { g32(c.st, D_MAIL) },
+        0x5004 => return if hle_active(c) { if hle_waiting(c) { get(c, HLE_MAILS + get(c, HLE_HEAD).to_u64() * 8) } else { get(c, HLE_LAST) } } else { g32(c.st, D_MAIL + 4) },
+        0x500A | 0x503A => return audio_read(c, o, 2),
+        0x6C00 | 0x6C08 => return ai_read(c, o),
+        _ => (),
+    }
+    if n == 2 { r16(c, o) } else { r32(c, o) }
+}
+/// The registers whose names begin with `part`, or the one that has it.
+fn db_hw_text(c: Cpu, part: str) -> str needs { std.Unsafe, Pool } {
+    let want = std.text.ascii_upper_str(part)
+    let out = ""
+    for q in DB_HW {
+        if q.2 == "" || !q.2.starts_with(want) { continue }
+        let v = db_hw_look(c, q.0, q.1)
+        out.push("cc00${db_hex4(q.0)}  ${db_wide(q.2, 28)}${if q.1 == 2 { "    ${db_hex4(v)}" } else { hex8(v) }}\n")
+    }
+    if out == "" { "no register's name begins with $part; try CP, PE, VI, PI, MI, DSP, AR, AUDIO, DI, SI, EXI or AI\n" } else { out }
+}
+
+/// Registers of the graphics chip: first number, how many of a kind, name.
+const DB_BP: [(u32, u32, str); 74] = [
+    (0x00, 1, "GENMODE"), (0x01, 4, "DISPLAYCOPYFILTER"), (0x06, 9, "IND_MTX"), (0x0F, 1, "IND_IMASK"), (0x10, 16, "IND_CMD"), (0x20, 1, "SCISSORTL"), (0x21, 1, "SCISSORBR"), (0x22, 1, "LINEPTWIDTH"),
+    (0x23, 1, "PERF0_TRI"), (0x24, 1, "PERF0_QUAD"), (0x25, 2, "RAS1_SS"), (0x27, 1, "IREF"), (0x28, 8, "TREF"), (0x30, 16, "SU_SSIZE_TSIZE"), (0x40, 1, "ZMODE"), (0x41, 1, "BLENDMODE"), (0x42, 1, "CONSTANTALPHA"),
+    (0x43, 1, "ZCOMPARE"), (0x44, 1, "FIELDMASK"), (0x45, 1, "SETDRAWDONE"), (0x46, 1, "BUSCLOCK0"), (0x47, 1, "PE_TOKEN_ID"), (0x48, 1, "PE_TOKEN_INT_ID"), (0x49, 1, "EFB_TL"), (0x4A, 1, "EFB_WH"), (0x4B, 1, "EFB_ADDR"),
+    (0x4D, 1, "MIPMAP_STRIDE"), (0x4E, 1, "COPYYSCALE"), (0x4F, 1, "CLEAR_AR"), (0x50, 1, "CLEAR_GB"), (0x51, 1, "CLEAR_Z"), (0x52, 1, "TRIGGER_EFB_COPY"), (0x53, 2, "COPYFILTER"), (0x55, 2, "CLEARBBOX"),
+    (0x57, 1, "CLEAR_PIXEL_PERF"), (0x58, 1, "REVBITS"), (0x59, 1, "SCISSOROFFSET"), (0x60, 1, "PRELOAD_ADDR"), (0x61, 1, "PRELOAD_TMEMEVEN"), (0x62, 1, "PRELOAD_TMEMODD"), (0x63, 1, "PRELOAD_MODE"),
+    (0x64, 2, "LOADTLUT"), (0x66, 1, "TEXINVALIDATE"), (0x67, 1, "PERF1"), (0x68, 1, "FIELDMODE"), (0x69, 1, "BUSCLOCK1"), (0x80, 4, "TX_SETMODE0_"), (0x84, 4, "TX_SETMODE1_"), (0x88, 4, "TX_SETIMAGE0_"),
+    (0x8C, 4, "TX_SETIMAGE1_"), (0x90, 4, "TX_SETIMAGE2_"), (0x94, 4, "TX_SETIMAGE3_"), (0x98, 4, "TX_SETTLUT_"), (0xA0, 4, "TX_SETMODE0_4_"), (0xA4, 4, "TX_SETMODE1_4_"), (0xA8, 4, "TX_SETIMAGE0_4_"),
+    (0xAC, 4, "TX_SETIMAGE1_4_"), (0xB0, 4, "TX_SETIMAGE2_4_"), (0xB4, 4, "TX_SETIMAGE3_4_"), (0xB8, 4, "TX_SETTLUT_4_"), (0xC0, 32, "TEV_ENV"), (0xE0, 8, "TEV_COLOR"), (0xE8, 6, "FOGRANGE"), (0xEE, 1, "FOGPARAM0"),
+    (0xEF, 1, "FOGBMAGNITUDE"), (0xF0, 1, "FOGBEXPONENT"), (0xF1, 1, "FOGPARAM3"), (0xF2, 1, "FOGCOLOR"), (0xF3, 1, "ALPHACOMPARE"), (0xF4, 1, "BIAS"), (0xF5, 1, "ZTEX2"), (0xF6, 8, "TEV_KSEL"), (0xFE, 1, "BP_MASK"), (0xFF, 0, ""),
+]
+/// The transform unit's, with `f` for those that hold floats.
+const DB_XF: [(u32, u32, str, bool); 24] = [
+    (0x000, 256, "MATRIX", true), (0x400, 96, "NORMAL_MATRIX", true), (0x500, 256, "POST_MATRIX", true), (0x600, 128, "LIGHT", true), (0x1000, 1, "ERROR", false), (0x1001, 1, "DIAGNOSTICS", false), (0x1002, 2, "STATE", false),
+    (0x1004, 1, "CLOCK", false), (0x1005, 1, "CLIPDISABLE", false), (0x1006, 2, "PERF", false), (0x1008, 1, "INVTXSPEC", false), (0x1009, 1, "NUMCHAN", false), (0x100A, 2, "AMBCOLOR", false), (0x100C, 2, "MATCOLOR", false),
+    (0x100E, 2, "COLORCTRL", false), (0x1010, 2, "ALPHACTRL", false), (0x1012, 1, "DUALTEX", false), (0x1018, 2, "MATRIXINDEX", false), (0x101A, 6, "VIEWPORT", true), (0x1020, 6, "PROJECTION", true), (0x1026, 1, "PROJECTION_TYPE", false),
+    (0x103F, 1, "NUMTEXGENS", false), (0x1040, 8, "TEXMTXINFO", false), (0x1050, 8, "POSTMTXINFO", false),
+]
+const DB_CP: [(u32, u32, str); 9] = [
+    (0x30, 1, "MATINDEX_A"), (0x40, 1, "MATINDEX_B"), (0x50, 1, "VCD_LO"), (0x60, 1, "VCD_HI"), (0x70, 8, "VAT_A"), (0x80, 8, "VAT_B"), (0x90, 8, "VAT_C"), (0xA0, 16, "ARRAY_BASE"), (0xB0, 16, "ARRAY_STRIDE"),
+]
+/// The graphics registers that aren't 0 of one group, or all whose names begin with `part`.
+fn db_gfx_text(c: Cpu, group: str, part: str) -> str needs { std.Unsafe } {
+    let want = std.text.ascii_upper_str(part)
+    let out = ""
+    if group == "" || group == "bp" {
+        for q in DB_BP { for k in 0..q.1 {
+            let name = if q.1 == 1 { q.2.clone() } else { "${q.2}$k" }
+            let v = bp(c, q.0 + k) & 0xFF_FFFF
+            if name.starts_with(want) && (v != 0 || part != "") { out.push("bp ${hex8(q.0 + k)[6..8]}    ${db_wide(name, 22)}${hex8(v)[2..8]}\n") }
+        } }
+    }
+    if group == "" || group == "cp" {
+        for q in DB_CP { for k in 0..q.1 {
+            let name = if q.1 == 1 { q.2.clone() } else { "${q.2}$k" }
+            let v = cp(c, q.0 + k)
+            if name.starts_with(want) && (v != 0 || part != "") { out.push("cp ${hex8(q.0 + k)[6..8]}    ${db_wide(name, 22)}${hex8(v)}\n") }
+        } }
+    }
+    if group == "" || group == "xf" {
+        for q in DB_XF { for k in 0..q.1 {
+            // The matrices only if asked for.
+            if q.0 < 0x1000 && part == "" { break }
+            let name = if q.1 == 1 { q.2.clone() } else { "${q.2}$k" }
+            let v = xf(c, q.0 + k)
+            if name.starts_with(want) && (v != 0 || part != "") { out.push("xf ${db_hex4(q.0 + k)}  ${db_wide(name, 22)}${hex8(v)}${if q.3 { "  ${std.f32.from_bits(v)}" } else { "" }}\n") }
+        } }
+    }
+    if out == "" { "nothing there, or all 0\n" } else { out }
+}

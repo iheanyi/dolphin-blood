@@ -43,12 +43,23 @@ pub struct Db {
     swbreak: bool
     running: bool // the other side waits for the machine to stop
     xml: Vec<u8>
+    met: bool // the first byte from the other side was one of the protocol's
+    // Commands, see db_cmd.blood.
+    mild: bool // files are left alone, for the fuzzer
+    prompt: bool
+    typed: Vec<u8>
+    asked: u32 // at the prompt: 0 says where the machine is, 1 waits for a line, 2 asks for one
+    level: Option<u32> // calls to come back from before stopping
+    over: bool // stops right after the last of them, or else after leaving the function
+    syms: Vec<DbSym>
+    find: DbFind
 }
 
 pub fn Db.new() -> Db {
     Db {
         on: false, gone: false, patient: true, halted: true, why: .Start, told: 0, steps: 0, pass: false, fresh: false, turns: 0, next: 1, stops: [], watches: [],
-        door: -1, peer: -1, port: 0, inbox: [], out: [], last: [], acks: true, swbreak: false, running: false, xml: []
+        door: -1, peer: -1, port: 0, inbox: [], out: [], last: [], acks: true, swbreak: false, running: false, xml: [], met: false,
+        mild: false, prompt: false, typed: [], asked: 0, level: .None, over: false, syms: [], find: db_find_none()
     }
 }
 
@@ -308,6 +319,7 @@ fn db_halt(mut d: Db, c: Cpu, move why: DbWhy) needs { std.Unsafe } {
     d.fresh = true
     d.why = why
     d.steps = 0
+    d.level = .None
     d.told = get(c, O_PC)
 }
 /// Lets the machine go on, for `steps` instructions or until something stops it.
@@ -318,19 +330,38 @@ fn db_go(mut d: Db, c: Cpu, steps: u64) needs { std.Unsafe } {
     d.steps = steps
 }
 
+/// While `level` counts calls: after instruction `i` ran at `pc`. A switch of threads on the way confuses it.
+@overflow(wrap)
+fn db_count(mut d: Db, c: Cpu, pc: u32, i: u32) needs { std.Unsafe } {
+    let .Some(n) = d.level else { return }
+    let op = i >> 26
+    let x = i >> 1 & 0x3FF
+    let gone = get(c, O_PC) != pc + 4 && (op == 16 || op == 18 || op == 19 && (x == 16 || x == 528))
+    if gone && (i & 1) != 0 { n += 1 } else if gone && op == 19 && x == 16 {
+        if n == 0 {
+            db_halt(mut d, c, .Step)
+            return
+        }
+        n -= 1
+    }
+    d.level = .Some(n)
+    if d.over && n == 0 { db_halt(mut d, c, .Step) }
+}
+
 /// At the start of a slice, as in `run_jit`.
-fn db_slice(mut d: Db, mut j: Jit) needs { std.Unsafe, Host, Pool } {
+fn db_slice(mut d: Db, mut j: Jit) needs { std.Unsafe, Host, Pool, std.sys.Stdio, std.sys.Fs } {
     let c = j.c
     next_slice(c)
     if get(c, H_LOG) != 0 { drain_log(c) }
     // Interprets ahead, which would run past anything that is set there.
-    if d.steps == 0 && !db_armed(d) { sp_skip(mut j.idle, c) }
+    if d.steps == 0 && d.level is .None && !db_armed(d) { sp_skip(mut j.idle, c) }
     d.turns = d.turns + 1 & 15
     if d.turns == 0 { db_poll(mut d, mut j) }
 }
 
 /// Whether to stop before the instruction at PC. Counts and logs what is hit there.
-fn db_hit(mut d: Db, c: Cpu) -> bool needs { std.Unsafe, Host, Pool, std.sys.Stdio } {
+fn db_hit(mut d: Db, mut j: Jit) -> bool needs { std.Unsafe, Host, Pool, std.sys.Stdio } {
+    let c = j.c
     let pc = get(c, O_PC)
     let why = DbWhy.Start
     let stop = false
@@ -360,7 +391,12 @@ fn db_hit(mut d: Db, c: Cpu) -> bool needs { std.Unsafe, Host, Pool, std.sys.Std
             at = db_watched(d, c, pc, w + 1)
         }
     }
-    if stop { db_halt(mut d, c, move why) }
+    if stop {
+        let once: Vec<u32> = []
+        for s in d.stops { if s.at == pc && s.once { once.push(s.id) } }
+        for id in once { let _ = db_point_by(mut d, mut j, id, "delete") }
+        db_halt(mut d, c, move why)
+    }
     stop
 }
 
@@ -381,29 +417,32 @@ pub fn db_run(mut d: Db, mut j: Jit, fields: u32) needs { std.Unsafe, Host, Code
         if d.pass {
             // Before anything else, or an interrupt might come first and the same stop again after it.
             d.pass = false
-            step(c)
-            db_stepped(mut d, c)
+            db_step(mut d, c)
             continue
         }
         if get(c, O_DOWN).to_i32() <= 0 {
             db_slice(mut d, mut j)
             if d.halted { continue }
         }
-        if db_armed(d) && db_hit(mut d, c) { continue }
-        if d.steps != 0 || d.watches.len() != 0 || db_stop_at(d, get(c, O_PC)) {
-            step(c)
-            db_stepped(mut d, c)
+        if db_armed(d) && db_hit(mut d, mut j) { continue }
+        if d.steps != 0 || d.level is .Some(_) || d.watches.len() != 0 || db_stop_at(d, get(c, O_PC)) {
+            db_step(mut d, c)
             continue
         }
         if get(c, O_FLUSH) != 0 || j.p - j.base > CODE_SIZE - 0x10_0000 { reset(mut j) }
-        enter(mut j)
+        if j.prof != 0 { db_prof_enter(mut j) } else { enter(mut j) }
     }
     if get(c, O_STOP) != 0 && !d.halted {
         db_halt(mut d, c, .Ended)
         db_report(mut d, mut j)
     }
 }
-fn db_stepped(mut d: Db, c: Cpu) needs { std.Unsafe } {
+/// Runs one instruction in the interpreter.
+fn db_step(mut d: Db, c: Cpu) needs { std.Unsafe, Pool } {
+    let pc = get(c, O_PC)
+    let i = if d.level is .Some(_) { db_peek32(c, pc, true) ?? 0 } else { 0 }
+    step(c)
+    if i != 0 { db_count(mut d, c, pc, i) }
     if d.steps == 0 { return }
     d.steps -= 1
     if d.steps == 0 { db_halt(mut d, c, .Step) }

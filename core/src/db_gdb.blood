@@ -82,23 +82,21 @@ pub fn db_open(mut d: Db, port: u32) -> bool needs { std.Unsafe, Host, Pool } {
     true
 }
 
-/// Sends what waits. A debugger that doesn't take it within a second is gone.
-fn db_flush(mut d: Db, mut j: Jit) needs { std.Unsafe, Pool } {
+/// Sends what waits; false if the debugger didn't take it within a second, and so is gone.
+fn db_push(mut d: Db) -> bool needs { Pool } {
     let out = std.mem.take(mut d.out)
-    if d.peer < 0 { return }
     let at: u64 = 0
-    while at < out.len() {
+    while d.peer >= 0 && at < out.len() {
         let v = d.peer.to_u32()
         let q: [u8; 8] = [(v & 255).to_u8(), (v >> 8 & 255).to_u8(), (v >> 16 & 255).to_u8(), (v >> 24).to_u8(), 4, 0, 0, 0]
         let ready = Pool.pe_poll(mut q, 1, 1000) > 0
         let n = if ready { Pool.pe_send(d.peer, out[at..], pe_at_once()) } else { -1i64 }
-        if n <= 0 {
-            db_lose(mut d, mut j)
-            return
-        }
+        if n <= 0 { return false }
         at += n.to_u64()
     }
+    true
 }
+fn db_flush(mut d: Db, mut j: Jit) needs { std.Unsafe, Pool } { if !db_push(mut d) { db_lose(mut d, mut j) } }
 /// The debugger went away: the game goes on without what it had set.
 fn db_lose(mut d: Db, mut j: Jit) needs { std.Unsafe, Pool } {
     pe_shut(d.peer)
@@ -113,6 +111,7 @@ fn db_meet(mut d: Db, c: Cpu) needs { std.Unsafe, Pool } {
     if d.peer >= 0 || d.door < 0 { return }
     d.peer = pe_answer(d.door)
     if d.peer < 0 { return }
+    d.met = false
     d.acks = true
     d.swbreak = false
     d.running = false
@@ -123,18 +122,23 @@ fn db_meet(mut d: Db, c: Cpu) needs { std.Unsafe, Pool } {
 }
 
 /// Now and then while the machine runs: is there a debugger, and does it want it to stop?
-fn db_poll(mut d: Db, mut j: Jit) needs { std.Unsafe, Host, Pool } {
+fn db_poll(mut d: Db, mut j: Jit) needs { std.Unsafe, Host, Pool, std.sys.Stdio, std.sys.Fs } {
+    if d.prompt { db_prompt_poll(mut d, j.c) }
     db_meet(mut d, j.c)
     if d.peer >= 0 { db_take(mut d, mut j, 0) }
 }
 /// While the machine stands still.
 fn db_listen(mut d: Db, mut j: Jit) needs { std.Unsafe, Host, Pool, std.sys.Stdio, std.sys.Fs } {
+    if d.prompt {
+        db_prompt(mut d, mut j)
+        return
+    }
     db_meet(mut d, j.c)
     db_report(mut d, mut j)
     let ms = if d.patient { 100 } else { 4 }
     if d.peer >= 0 { db_take(mut d, mut j, ms) } else if d.door >= 0 { let _ = pe_ready(d.door, ms) }
 }
-fn db_take(mut d: Db, mut j: Jit, ms: i32) needs { std.Unsafe, Host, Pool } {
+fn db_take(mut d: Db, mut j: Jit, ms: i32) needs { std.Unsafe, Host, Pool, std.sys.Fs } {
     // Everything that is there, as an answer may take several packets.
     let wait = ms
     while d.peer >= 0 {
@@ -143,6 +147,12 @@ fn db_take(mut d: Db, mut j: Jit, ms: i32) needs { std.Unsafe, Host, Pool } {
             return
         }
         if b.len() == 0 { return }
+        // A web page can make a browser connect here, but not say anything else first than a word like POST.
+        if !d.met && b[0] != 36 && b[0] != 43 && b[0] != 45 && b[0] != 3 {
+            db_lose(mut d, mut j)
+            return
+        }
+        d.met = true
         db_feed(mut d, mut j, b)
         db_flush(mut d, mut j)
         if !d.halted { return }
@@ -151,7 +161,7 @@ fn db_take(mut d: Db, mut j: Jit, ms: i32) needs { std.Unsafe, Host, Pool } {
 }
 
 /// Takes in bytes as they come: requests to stop, acknowledgements and packets, whole or in pieces.
-fn db_feed(mut d: Db, mut j: Jit, b: [u8]) needs { std.Unsafe, Host, Pool } {
+fn db_feed(mut d: Db, mut j: Jit, b: [u8]) needs { std.Unsafe, Host, Pool, std.sys.Fs } {
     for v in b {
         if d.inbox.len() == 0 || v == 36 {
             d.inbox.clear()
@@ -265,7 +275,7 @@ fn db_no(n: u32) -> Option<Vec<u8>> {
 
 /// What a packet does and the answer to it; none if that comes once the machine stops. An empty answer says
 /// that the packet isn't supported.
-fn db_answer(mut d: Db, mut j: Jit, p: [u8]) -> Option<Vec<u8>> needs { std.Unsafe, Host, Pool } {
+fn db_answer(mut d: Db, mut j: Jit, p: [u8]) -> Option<Vec<u8>> needs { std.Unsafe, Host, Pool, std.sys.Fs } {
     let c = j.c
     if p.len() == 0 { return .Some([]) }
     let at: u64 = 1
@@ -405,7 +415,7 @@ fn db_point(mut d: Db, mut j: Jit, p: [u8]) -> Option<Vec<u8>> needs { std.Unsaf
     db_ok()
 }
 
-fn db_query(mut d: Db, mut j: Jit, p: [u8]) -> Option<Vec<u8>> needs { std.Unsafe, Host, Pool } {
+fn db_query(mut d: Db, mut j: Jit, p: [u8]) -> Option<Vec<u8>> needs { std.Unsafe, Host, Pool, std.sys.Fs } {
     let o: Vec<u8> = []
     if db_begins(p, "qSupported") {
         d.swbreak = std.text.from_utf8_lossy(p.to_vec()).contains("swbreak+")
@@ -489,8 +499,9 @@ const DB_TALK: [str; 40] = [
 /// Feeds `rounds` messages with mistakes in them to the packet reader, as a hostile program might, and checks that
 /// every answer is a whole packet of allowed length. Everything else that could go wrong ends the program.
 @overflow(wrap)
-pub fn db_fuzz_talk(mut j: Jit, rounds: u64, seed: u64) -> bool needs { std.Unsafe, Host, Pool, std.sys.Stdio } {
+pub fn db_fuzz_talk(mut j: Jit, rounds: u64, seed: u64) -> bool needs { std.Unsafe, Host, Pool, std.sys.Stdio, std.sys.Fs } {
     let d = Db.new()
+    d.mild = true
     let r = Rng { s: seed * 2 + 1 }
     let answers: u64 = 0
     let refused: u64 = 0
@@ -555,6 +566,7 @@ pub fn db_fuzz_talk(mut j: Jit, rounds: u64, seed: u64) -> bool needs { std.Unsa
             db_unbreak(mut d, mut j, .None)
         }
     }
-    std.sys.Stdio.eprintln("fuzz ok: $answers answers to $rounds messages, $refused refused")
+    if !db_fuzz_files(j.c, rounds / 100, mut r) { return false }
+    std.sys.Stdio.eprintln("fuzz ok: $answers answers to $rounds messages, $refused refused; ${db_text_sums()}")
     true
 }
