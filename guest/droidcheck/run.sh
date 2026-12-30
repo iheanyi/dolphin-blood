@@ -26,6 +26,11 @@ for how in software fast; do
     for again in "" again; do
         GEKKO_VK=surface DYLD_LIBRARY_PATH=/opt/homebrew/lib java --enable-native-access=ALL-UNNAMED -Djava.library.path="$T" -cp "$T/stubs:$T/app" org.dolphinblood.Check "$PWD/guest/gxSprites.dol" "$T/files-$how" $how $again
     done
+    # The app hosts and the Mac's build joins, with another GPU's language where there is one.
+    [ -x out/gekko ] || continue
+    mkdir "$T/files-net-$how"
+    [ $how = fast ] && other=metal-fast || other=software
+    GEKKO_VK=surface DYLD_LIBRARY_PATH=/opt/homebrew/lib java --enable-native-access=ALL-UNNAMED -Djava.library.path="$T" -cp "$T/stubs:$T/app" org.dolphinblood.Check "$PWD/guest/gxSprites.dol" "$T/files-net-$how" $how "$PWD/out/gekko" $((27000 + $$ % 1000)) $other
 done
 # What the sound's output is told to do, by a program that plays music.
 mkdir "$T/files-sound"

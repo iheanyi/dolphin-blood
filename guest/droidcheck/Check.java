@@ -27,6 +27,9 @@ class GameActivity {
     native void pause(boolean on);
     native void disc(int fd);
     native void key(int scan, boolean down);
+    native void net(String what);
+    final LinkedBlockingQueue<String> pages = new LinkedBlockingQueue<>();
+    void page(String text) { pages.add(text); }
     final LinkedBlockingQueue<String> said = new LinkedBlockingQueue<>();
     void say(String text) { said.add(text); }
     void rumble(int port, boolean on) {}
@@ -203,6 +206,54 @@ class Check {
         g.stop();
     }
 
+    /** Waits for a page of netplay that begins with `number` and has `text` in it. */
+    static String page(GameActivity g, int number, String text) throws InterruptedException {
+        String last = "none";
+        for (long end = System.nanoTime() + 60_000_000_000L; System.nanoTime() < end; ) {
+            String p = g.pages.poll(1, TimeUnit.SECONDS);
+            if (p == null) continue;
+            last = p;
+            if (number < 0 ? p.equals(text) : p.startsWith(number + "\t") && p.contains(text)) { good++; return p; }
+        }
+        expect("a page", last, number + " with " + text);
+        return last;
+    }
+    /** Hosts a game that the Mac's `gekko` joins, by netplay's pages alone. */
+    static void netplay(String path, String gekko, String port, String renderer) throws Exception {
+        java.nio.file.Files.write(new File(Core.folder(c), "netplay.ini").toPath(), ("[Netplay]\nPort = " + port + "\n").getBytes());
+        GameActivity g = new GameActivity();
+        g.surface(new Surface());
+        g.net("start");
+        g.start(path, Core.folder(c), "game.dol");
+        page(g, 0, "Port to host on: " + port);
+        g.net("pick 0 2"); expect("a text to type", page(g, 20, "Your name").split("\t")[4], "Player");
+        g.net("type 20 Thor\u00e9 and more than fits"); page(g, 0, "Your name: Thor?? and more ");
+        // An answer to a page that is gone, and some that make no sense.
+        for (String s : new String[] {"pick 20 0", "pick 0 77", "pick 0 x", "pick", "", "back 5", "nothing 0 1"}) g.net(s);
+        g.net("pick 0 0"); page(g, 1, "nobody has joined yet");
+        Process p = new ProcessBuilder(gekko, "--netplay", "--join", "127.0.0.1:" + port, "--name", "Mac", "--renderer", renderer, "--fields", "8000", "--chat", "hello", "--press", "100", "30", "01008080", path).redirectErrorStream(true).start();
+        page(g, 1, "Mac: hello");
+        g.net("pick 1 6"); page(g, 6, "3 fields, 50 ms");
+        g.net("pick 6 2"); page(g, 1, "Delay of the buttons: 3 fields");
+        g.net("pick 1 0"); page(g, -1, "");
+        g.pad(0, true, 0x02008080, 0x80800000);
+        Thread.sleep(2000);
+        g.pause(true);
+        g.net("open"); page(g, 14, "Player 2: Mac");
+        g.net("pick 14 1"); page(g, 23, "Say something");
+        g.net("type 23 hi"); page(g, 14, ": hi");
+        g.net("pick 14 2"); page(g, -1, "");
+        g.pause(false);
+        Thread.sleep(3000);
+        g.net("open"); page(g, 14, "Mac");
+        g.net("pick 14 3"); page(g, -1, "leave");
+        g.stop();
+        String said = new String(p.getInputStream().readAllBytes());
+        expect("the Mac's side", p.waitFor() + " " + (said.contains("stopped the game for a moment") && said.contains("goes on") && said.contains("The host is gone") && !said.contains("Out of step")), "0 true");
+        if (bad != 0) System.out.println(said + g.said);
+        expect("nothing of one's own is touched", new File(Core.folder(c), "sram.raw").exists() + " " + new File(Core.folder(c), "card-a.raw").exists() + " " + new File(Core.folder(c), "netplay/program/card-a.raw").exists(), "false false true");
+    }
+
     // What include/aaudio.c shows, in its order.
     static final int OPENED = 0, CLOSED = 1, STATE = 2, ASKED = 3, PLAYED = 4, SOUNDING = 5, STARTS = 6, REFUSED = 7, SIZE = 8, UNPLUG = 9, LATE = 10;
     static final int STARTED = 4, PAUSED = 6;
@@ -280,7 +331,7 @@ class Check {
         new File(Core.folder(c)).mkdirs();
         // A process plays one game, as in the app.
         Core.set(c, "", "App.Renderer", a[2], false);
-        if (a.length > 4) sound(a[0], a[4]); else if (a.length > 3) resume(a[0]); else { controls(); game(a[0], !a[2].equals("software")); }
+        if (a.length > 5) netplay(a[0], a[3], a[4], a[5]); else if (a.length > 4) sound(a[0], a[4]); else if (a.length > 3) resume(a[0]); else { controls(); game(a[0], !a[2].equals("software")); }
         System.out.println(bad == 0 ? "ok: " + good + " things" : bad + " wrong");
         System.exit(bad == 0 ? 0 : 1);
     }

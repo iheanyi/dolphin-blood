@@ -48,6 +48,7 @@ public class MainActivity extends Activity {
         });
         LinearLayout row = new LinearLayout(this);
         button(row, "Open a game", () -> startActivityForResult(pick(), OPEN));
+        button(row, "Netplay", this::netplay);
         button(row, "Saves", this::saves);
         button(row, "Settings", () -> settings(""));
         button(row, "Share the log", () -> Log.share(this));
@@ -75,8 +76,8 @@ public class MainActivity extends Activity {
         view.setOnItemClickListener((p, v, i, id) -> play(games.get(i)));
         view.setOnItemLongClickListener((p, v, i, id) -> {
             Game g = games.get(i);
-            Ui.show(new AlertDialog.Builder(this).setTitle(g.name).setItems(new String[] {"Settings and controls for this game", "Remove it from the list"}, (d, k) -> {
-                if (k == 1) remove(g); else if (g.game == null || g.game.isEmpty()) say("Only discs have settings of their own."); else settings(g.game.substring(0, 6));
+            Ui.show(new AlertDialog.Builder(this).setTitle(g.name).setItems(new String[] {"Settings and controls for this game", "Netplay", "Remove it from the list"}, (d, k) -> {
+                if (k == 2) remove(g); else if (k == 1) play(g, true); else if (g.game == null || g.game.isEmpty()) say("Only discs have settings of their own."); else settings(g.game.substring(0, 6));
             }));
             return true;
         });
@@ -155,9 +156,20 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void play(Game g) {
+    /** Asks which game to play with others. */
+    private void netplay() {
+        if (games.isEmpty()) {
+            say("Open a game first. The others need the same one.");
+            return;
+        }
+        String[] names = new String[games.size()];
+        for (int i = 0; i < names.length; i++) names[i] = games.get(i).title == null || games.get(i).title.isEmpty() ? games.get(i).name : games.get(i).title;
+        Ui.show(new AlertDialog.Builder(this).setTitle("Play which game with others?").setItems(names, (d, i) -> play(games.get(i), true)));
+    }
+    private void play(Game g) { play(g, false); }
+    private void play(Game g, boolean netplay) {
         if (g.game == null) {
-            apart(() -> look(g, () -> play(g)));
+            apart(() -> look(g, () -> play(g, netplay)));
             return;
         }
         games.remove(g);
@@ -169,7 +181,7 @@ public class MainActivity extends Activity {
             if (g.game.isEmpty() || o.game == null || o.game.isEmpty() || !o.game.startsWith(g.game.substring(0, 6))) continue;
             discs.add(o.game.substring(6) + o.uri);
         }
-        startActivity(new Intent(this, GameActivity.class).setData(Uri.parse(g.uri)).putExtra("name", g.name)
+        startActivity(new Intent(this, GameActivity.class).setData(Uri.parse(g.uri)).putExtra("name", g.name).putExtra("netplay", netplay)
             .putExtra("game", g.game.isEmpty() ? "" : g.game.substring(0, 6)).putStringArrayListExtra("discs", discs)
             .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
     }
