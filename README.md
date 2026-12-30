@@ -150,7 +150,8 @@ not flushed, denormal double multiplicands are rounded as normals, and NaN paylo
 ## Credits
 
 Ported from [Dolphin](https://dolphin-emu.org) (GPL-2.0-or-later). `core/src/pgdata.blood` is made from its
-`Data/Sys/GameSettings` by `guest/mkgames.py`.
+`Data/Sys/GameSettings` by `guest/mkgames.py`, and `core/src/db_dspdata.blood` from its `DSPTables.cpp` by
+`guest/mkdsp.py`. The debugger follows its `GDBStub.cpp`, `Expression.cpp` and `PPCSymbolDB.cpp`.
 
 ## Layout
 

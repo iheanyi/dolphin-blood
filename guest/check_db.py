@@ -370,6 +370,12 @@ def checks(gekko, here, tmp, report):
             same('watch logs', len(logs), 4); has('watch log', logs[0], r'writes 4 at \w+ total, which held \w{8}: stw')
             t('disable all'); t('break outer once'); g.said = b''; g.go(); same('disabled', g.said, b'')
             t('delete all')
+            # One at a time, a condition on a watchpoint, and all with a number.
+            t('break leaf'); t('watch w total 4 if r3 == 0x7fffffff'); ids = re.findall(r'^ *(\d+)', t('breaks'), re.M)
+            same('two', len(ids), 2)
+            t('break outer'); t(f'disable {ids[0]}'); same('leaf is off', g.go()[1], at['outer'])
+            t(f'enable {ids[0]}'); same('leaf is on', g.go()[1], at['leaf']); t(f'delete {ids[0]}'); same('leaf is gone', g.go()[1], at['outer'])
+            t('delete all')
             # Stack, threads, registers.
             t('break leaf once'); g.go()
             has('bt', t('bt'), '^pc .* leaf$', r'^lr .* middle\+', r'^from .* outer\+', r'^from .* cmain\+')
@@ -379,6 +385,7 @@ def checks(gekko, here, tmp, report):
             regs = t('regs all')
             for k in (1, 3, 31): has('regs', regs, rf'r{k} +{g.reg(k):08x}')
             has('regs', regs, f'pc {g.reg(64):08x}', f'srr0 +{g.reg(112):08x}', 'f31')
+            same('regs float', [n for n in range(32) if not re.search(rf'\bf{n}\b', t('regs float'))], [])
             # Memory.
             a = 0x81200000
             t(f'poke u16 {a:08x} 0xbeef'); t(f'poke f32 {a + 4:08x} -1.5'); t(f'poke f64 {a + 8:08x} 0.1'); t(f'poke s32 {a + 16:08x} -2'); t(f'fill {a + 32:08x} 5 0xab')
@@ -393,7 +400,7 @@ def checks(gekko, here, tmp, report):
             t(f'dump {at["leaf"]:08x} 28 {f("part")}'); same('dump part', open(f('part'), 'rb').read(), g.read(at['leaf'], 28))
             # Devices.
             has('hw', t('hw VI_V'), rf'cc002000  VI_VERTICAL_TIMING +{0x0006:04x}'); t('hw VI_FB_LEFT_TOP 0x123400'); has('hw set', t('hw VI_FB_LEFT_TOP'), '00123400')
-            has('hw none', t('hw nothing'), 'no register'); has('gfx', t('gfx bp GENMODE'), 'bp 00 +GENMODE +000000'); has('gfx xf', t('gfx xf VIEWPORT'), 'xf 101f +VIEWPORT5')
+            has('hw none', t('hw nothing'), 'no register'); has('gfx', t('gfx bp GENMODE'), 'bp 00 +GENMODE +000000'); has('gfx cp', t('gfx cp VCD'), '^cp \\w+ +VCD'); has('gfx xf', t('gfx xf VIEWPORT'), 'xf 101f +VIEWPORT5')
             has('dsp', t('dsp 8000 1'), r"8000  0092 00ff  LRI         \$CR, #0x00ff")
             has('dis', t('dis hot 20'), '^hot:$', '^hot_loop:$', rf'xori +r3,r3,85', rf'bdnz +0x{at["hot_loop"]:08x} <hot_loop>')
             for q in ('nonsense', 'dis zork', 'delete 99', 'watch x', 'sym load /nowhere', 'state load /nowhere', 'poke u7 1 2', 'search < 1'):
@@ -437,6 +444,8 @@ def checks(gekko, here, tmp, report):
             g.ask(f'Z0,{at["outer"]:x},4'); g.go()
             g.tell('search new u32'); g.go(); g.tell('search >'); g.go(); g.tell('search >')
             if f'{at["rounds"]:08x}' not in g.tell('search list 100'): bad.append('rounds')
+            left = g.tell('search all'); again = g.tell('search all'); g.tell('search end')
+            if left != again or 'no search' not in g.tell('search list'): bad.append(('all, end', left, again))
         report('debugger memory search', not bad, f'{n} searches of {len(kinds)} types, {len(bad)} wrong {bad[:3]}')
 
     def states():
@@ -552,7 +561,16 @@ def checks(gekko, here, tmp, report):
             s.sendall(b'POST / HTTP/1.1\r\nHost: x\r\n\r\n' + evil); s.settimeout(5)
             try: said = s.recv(100)
             except OSError: said = b''
-            s.close(); g.join(); left = g.read(0x81000000, 4)
+            s.close()
+            # Only this computer can connect, not others by the network's address of this one.
+            probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); outside = ''
+            try: probe.connect(('192.0.2.1', 9)); outside = probe.getsockname()[0]
+            except OSError: pass
+            probe.close()
+            if outside and not outside.startswith('127.'):
+                try: socket.create_connection((outside, g.port), 2).close(); said = b'let in from outside'
+                except OSError: pass
+            g.join(); left = g.read(0x81000000, 4)
         report('debugger and strangers', said == b'' and left == b'\1\2\3\4', f'answered {said}, memory has {left.hex()}')
 
     def fuzz():
