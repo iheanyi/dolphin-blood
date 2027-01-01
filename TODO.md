@@ -1,5 +1,7 @@
 # To do
 
+- Android still waits for new shaders. In Metroid Prime that freezes the first Morph Ball for 6 s on a Mac with nothing kept (211 programs, 29 s
+  in the ten seconds around it), against none with "Use a general one meanwhile". Make that Android's default once it was tried on a real device.
 - Try with games: PAL60, progressive output, anything that needs the MMU, anything besides Metroid Prime and Twilight Princess's title.
 - Devices (`core/src/pe*.blood`): Dolphin's built-in Game Boy Advance, the triforce baseboard, the modem, the memory
   card slot's AD16, standard capacity SD cards. Save states don't hold what is on folders, cartridges and SD cards.

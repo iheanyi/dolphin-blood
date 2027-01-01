@@ -4,8 +4,9 @@ A port of [Dolphin](https://dolphin-emu.org)'s GameCube emulation to
 [Blood](https://github.com/anomalyco/blood), for macOS and Android on ARM64. An experiment.
 GPL-2.0-or-later, like Dolphin, whose code it is ported from.
 
-**Two commercial games have been tried.** Metroid Prime boots, saves to a memory card and reaches its first
-playable room; Twilight Princess has only been run through its title sequence. Metroid Prime's disc reads match Dolphin's apart from menu movies it picks at random; its picture was compared
+**Two commercial games have been tried.** Metroid Prime boots, saves to a memory card and was
+played on the Mac, with scripted buttons, through its first four rooms: shooting, locking on, missiles, scanning, doors, the map,
+the Morph Ball and five minutes of random play, without a crash. Twilight Princess has only been run through its title sequence. Metroid Prime's disc reads match Dolphin's apart from menu movies it picks at random; its picture was compared
 with Dolphin's only by eye.
 Everything below was checked with homebrew and test programs, and with those two games.
 It is not a complete port of Dolphin: Dolphin is about 500,000 lines and this is about 20,000.
